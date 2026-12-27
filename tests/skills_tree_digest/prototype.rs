@@ -4,7 +4,7 @@
 //! Isolated prototype of the Skills tree digest contract (octog/octog#64).
 //!
 //! This is not production code and nothing in `src/` calls it. It exists to prove that the
-//! contract in `CONTRACT.md` next to this file is implementable: a deterministic digest over a
+//! contract in RFC 0083 (`docs/rfcs/0083-skills-tree-digest.en.md`) is implementable: a deterministic digest over a
 //! normalized Skill tree, rejection of links at every level, and a read path that serves the
 //! verified snapshot instead of reopening the original paths.
 //!
@@ -175,7 +175,7 @@ impl std::fmt::Display for Limit {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExpectedDigestError {
     /// The tree has a digest other than the expected one: it was changed, or a multi-file
-    /// change was in progress while it was read (see `CONTRACT.md`, section 8).
+    /// change was in progress while it was read (RFC 0083, "Concurrent change").
     #[error("the skill tree digest differs from the expected digest")]
     DigestMismatch {
         /// The digest the caller expects.
@@ -269,14 +269,14 @@ impl SkillTree {
     ///
     /// This function returns a digest and never a snapshot. A digest says what was read, and
     /// only that: when several files are replaced one by one while the tree is read, the result
-    /// can be the digest of neither complete state (see `CONTRACT.md`, section 8). A digest to
+    /// can be the digest of neither complete state (RFC 0083, "Concurrent change"). A digest to
     /// keep as the expected digest of a Skill must be computed from a tree that is not being
     /// written. A snapshot is returned only by [`Self::verify_expected`], which refuses such a
     /// tree.
     ///
     /// A link at the root or at any level below it is rejected before anything it points to
     /// is read. Ancestors of `root` are not examined: that is the caller's boundary (see
-    /// `CONTRACT.md`, "Scope of the checks").
+    /// RFC 0083, "Scope of the checks").
     pub fn digest_of(root: &Path) -> Result<String, TreeDigestError> {
         Self::capture_with(root, &mut |_| {})
     }
@@ -310,10 +310,21 @@ impl SkillTree {
     /// gives [`ExpectedDigestError::Tree`]. Any other digest gives
     /// [`ExpectedDigestError::DigestMismatch`]. No failure returns content.
     pub fn verify_expected(root: &Path, expected: &str) -> Result<Self, ExpectedDigestError> {
+        Self::verify_expected_with(root, expected, &mut |_| {})
+    }
+
+    /// [`Self::verify_expected`] with the observer of [`Self::capture_with`].
+    ///
+    /// The observer exists for tests that change the real tree between the two passes.
+    pub(crate) fn verify_expected_with(
+        root: &Path,
+        expected: &str,
+        observer: &mut dyn FnMut(CaptureEvent),
+    ) -> Result<Self, ExpectedDigestError> {
         let (digest, manifest, contents, stored_bytes) =
-            Walk::new(root, true, 1, &mut |_| {}).run()?;
+            Walk::new(root, true, 1, observer).run()?;
         // The confirming pass keeps nothing: memory stays bounded by one snapshot.
-        let (confirmed, _, _, _) = Walk::new(root, false, 2, &mut |_| {}).run()?;
+        let (confirmed, _, _, _) = Walk::new(root, false, 2, observer).run()?;
         if confirmed != digest {
             return Err(ExpectedDigestError::Tree(
                 TreeDigestError::ConcurrentModification,

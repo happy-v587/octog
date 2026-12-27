@@ -11,10 +11,15 @@
 //! process, so the same tree would have different digests under `umask 022`, `002` and `077`.
 //! The fixtures do not depend on the umask. Tests about the creation mode create their file
 //! themselves.
+//!
+//! Every temporary root is registered while its fixture lives. The one path that ends the test
+//! process without running a destructor, the time limit of [`within_blocking_limit`], removes
+//! the registered roots first, so a failure leaves no temporary directory behind.
 
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::prototype::SkillTree;
 
@@ -28,16 +33,42 @@ pub type LinkCase = (&'static str, Box<dyn Fn(&Fixture, &Path)>);
 pub struct Fixture {
     /// Keeps the temporary directory alive for as long as the fixture lives.
     _keeper: tempfile::TempDir,
+    /// The temporary directory itself, registered for the removal before an abnormal exit.
+    temp: PathBuf,
     root: PathBuf,
+}
+
+/// The temporary directories of the fixtures that live now.
+static TEMP_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn temp_roots() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    TEMP_ROOTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let mut roots = temp_roots();
+        if let Some(index) = roots.iter().position(|path| path == &self.temp) {
+            roots.swap_remove(index);
+        }
+    }
 }
 
 impl Fixture {
     /// A temporary root holding an empty Skill directory.
     pub fn new() -> Self {
         let dir = tempfile::TempDir::new().expect("temp dir");
+        let temp = dir.path().to_path_buf();
         let root = dir.path().join("skill");
         create_root(&root);
-        Self { _keeper: dir, root }
+        temp_roots().push(temp.clone());
+        Self {
+            _keeper: dir,
+            temp,
+            root,
+        }
     }
 
     /// An independent temporary root whose Skill directory carries the given name, so equal
@@ -46,7 +77,12 @@ impl Fixture {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let root = dir.path().join(name);
         create_root(&root);
-        Self { _keeper: dir, root }
+        temp_roots().push(dir.path().to_path_buf());
+        Self {
+            temp: dir.path().to_path_buf(),
+            _keeper: dir,
+            root,
+        }
     }
 
     /// The Skill root.
@@ -217,14 +253,30 @@ fn set_mode(path: &Path, mode: u32) {
 /// A check that blocks on a file-system call does not fail on its own: the test binary waits
 /// forever, and the test suite hangs instead of reporting a failure. This happens when the
 /// prototype loses the check of the file type and opens a named pipe. The check runs on a
-/// second thread. When it has not returned in time, the process exits with a message. Other
+/// second thread. When it has not returned in time, the process writes a message to the
+/// standard error stream, removes the temporary directories of the fixtures and exits. Other
 /// tests of the same binary end with it.
+///
+/// Enforcement point for the diagnostics: the exit skips every destructor, and the test
+/// harness captures what `eprintln!` writes and discards it. The message is therefore written
+/// to the standard error stream directly, and the temporary directories are removed before the
+/// exit.
 #[cfg(unix)]
 pub fn within_blocking_limit<T: Send>(what: &str, check: impl FnOnce() -> T + Send) -> T {
+    use std::io::Write;
     use std::sync::mpsc;
     use std::time::Duration;
 
     const BLOCKING_LIMIT: Duration = Duration::from_secs(60);
+
+    /// Removes the registered temporary roots. A root that is gone counts as removed.
+    fn remove_temp_roots() -> usize {
+        let roots = std::mem::take(&mut *temp_roots());
+        roots
+            .iter()
+            .filter(|path| fs::remove_dir_all(path).is_ok())
+            .count()
+    }
     let (send, receive) = mpsc::channel();
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -233,8 +285,19 @@ pub fn within_blocking_limit<T: Send>(what: &str, check: impl FnOnce() -> T + Se
         match receive.recv_timeout(BLOCKING_LIMIT) {
             Ok(value) => value,
             Err(_) => {
-                eprintln!(
-                    "{what} did not return within {BLOCKING_LIMIT:?}: it blocks on a file-system call"
+                let message = format!(
+                    "{what} did not return within {BLOCKING_LIMIT:?}: it blocks on a file-system call\n"
+                );
+                // The raw stream: `eprintln!` output is captured by the test harness here.
+                let _ = std::io::stderr().write_all(message.as_bytes());
+                let _ = std::io::stderr().flush();
+                let removed = remove_temp_roots();
+                let _ = std::io::stderr().write_all(
+                    format!(
+                        "removed {} temporary root(s) of the fixtures before exit\n",
+                        removed
+                    )
+                    .as_bytes(),
                 );
                 std::process::exit(101);
             }

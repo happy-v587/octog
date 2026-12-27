@@ -5,7 +5,7 @@
 //! returned only for a tree that has the digest the caller expects.
 //!
 //! The tests that change the real tree at a known point of a pass do so through the observer of
-//! `capture_with`. One test runs a real second thread that keeps replacing three files while the
+//! `capture_with` and of `verify_expected_with`. One test runs a real second thread that keeps replacing three files while the
 //! tree is read again and again; its assertions hold for every interleaving.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -55,6 +55,43 @@ fn a09_a_change_between_the_passes_yields_no_digest() {
         Some(TreeDigestError::ConcurrentModification),
         "no digest of a tree that changed between the passes"
     );
+}
+
+/// The same for the entry point that returns a snapshot: when the tree changes between the
+/// two passes of `verify_expected`, the change is reported and no snapshot is returned, also
+/// when the content of the first pass has the expected digest.
+#[test]
+fn a09_a_change_between_the_passes_of_verify_expected_yields_no_snapshot() {
+    let fixture = Fixture::new();
+    fixture.standard();
+    let expected = fixture.digest();
+    let mut changed = false;
+    let result = SkillTree::verify_expected_with(fixture.root(), &expected, &mut |event| {
+        if let CaptureEvent::PassFinished { pass: 1 } = event
+            && !changed
+        {
+            changed = true;
+            fixture.replace("one.bin", b"y");
+        }
+    });
+    assert!(changed, "the observer must have run");
+    assert_eq!(
+        result.err(),
+        Some(ExpectedDigestError::Tree(
+            TreeDigestError::ConcurrentModification
+        )),
+        "no snapshot of a tree that changed between the passes"
+    );
+    // The tree is stable again: it has another digest now, and that one is accepted.
+    assert_eq!(
+        SkillTree::verify_expected(fixture.root(), &expected).err(),
+        Some(ExpectedDigestError::DigestMismatch {
+            expected,
+            actual: fixture.digest(),
+        })
+    );
+    let tree = fixture.verified();
+    assert_eq!(tree.read("one.bin"), Ok(&b"y"[..]));
 }
 
 /// A file changed before it was read, and the change is over before the second pass: both
