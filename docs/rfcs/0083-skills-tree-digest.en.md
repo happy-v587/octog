@@ -160,7 +160,9 @@ The rule has these consequences:
 - On Unix, `0644` against `0755` is a change of the digest.
 - The mode of every directory is part of the digest, including the Skill root.
 - The same tree gives the same digest on Windows and on Unix when every Unix file is `0644` and
-  every Unix directory is `0755`.
+  every Unix directory is `0755`. The golden vector is such a tree, and its digest was confirmed
+  on both platforms. A Unix file with another mode, such as `0755`, has no counterpart on
+  Windows: the same tree then has another digest on Unix.
 
 ### Content
 
@@ -193,9 +195,11 @@ answers that the path does not exist, so a Skill root with such a path is `RootN
 | Name length | 255 bytes | One path component. |
 
 The limits are checked before memory is reserved for a file. A file is read in steps of 64 KiB.
-The entry count is checked while a directory is listed: the walk reads at most 1025 names of
-one directory, and the 1025th name is the limit. The names of one directory are therefore held in
-memory only up to the limit.
+The entry count is checked while a directory is listed: the walk stops the listing when it
+holds 1024 names and finds one more entry. It fetches at most 1025 entries of one directory, and
+it holds at most 1024 names in memory. A directory that also holds a rejected name is refused in
+both cases: the entry count is checked during the listing and the name rule after it, so which
+of the two errors is reported depends on the order in which the file system returns the names.
 
 **Name length.** The limit is in UTF-8 bytes. APFS and ext4 do not accept a name of more than 255
 bytes, so a tree over this limit cannot be built on them and the check has no test there.
@@ -281,10 +285,19 @@ No error message contains an absolute path.
 | The two passes under "Digest" disagree. | `ConcurrentModification` |
 | A read, open or listing fails. This includes a path that is too long for the platform ("Limits"). | `Io { path, kind }` |
 
-A link is decided by what it is, with `symlink_metadata`, not by where it points. The target of a
-link is never read, and a link is never followed. A file is opened in a way that does not follow
-a link at its own path: with `O_NOFOLLOW` on Unix and with the reparse point opened instead of
-its target on Windows. The entry is checked again after the open and before anything is read.
+A link is decided by what it is, with `symlink_metadata`, not by where it points. A link that
+is in the tree is never followed and its target is never read. A file is opened in a way that
+does not follow a link at its own path: with `O_NOFOLLOW` on Unix and with the reparse point
+opened instead of its target on Windows. The entry is checked again after the open and before
+anything is read.
+
+One case is different: a directory that is replaced by a link while the tree is read. The open
+of a file is by path, and the protection of the open applies to the last component of the path
+only. A file below a directory that is a link at that moment is opened through the link, and its
+content is hashed in the pass that keeps it. The tree is then refused: the check of the
+directory, or the second pass, reports `Link { path }` or `ConcurrentModification`. No digest
+and no content are returned, but the target of that link is read. "Known limits of the
+prototype" states this limit.
 
 A file name can hold a line break or an escape sequence. Control characters in a name are
 escaped in an error message, so a log or a terminal that prints the message keeps its layout.
@@ -343,14 +356,25 @@ one.bin             0644  "x"
 references/        0755
 references/api.md  0644  "api\n"
 scripts/           0755
-scripts/deploy.sh  0755  "#!/bin/sh\necho deploy\n"
+scripts/deploy.sh  0644  "#!/bin/sh\necho deploy\n"
 ```
 
-The tree digest is:
+Every file is `0644` and every directory is `0755`. The tree digest is the same on Windows and
+on Unix:
+
+```
+13effa73ca3a01b83661f08efa037883c1b99ae1a9f2ac8a554d29f583790dc4
+```
+
+On Unix, the same tree with `scripts/deploy.sh` at `0755`, the state of a repository that
+keeps the executable bit, has this digest:
 
 ```
 5adbaa9d301a166e36bf92df35d834af5740b91d8c150787fa1b542fe9e5e807
 ```
+
+The second value has no counterpart on Windows. A tree is equal to a recorded digest only on
+the platform that has the modes of that tree.
 
 ## Known limits of the prototype
 
@@ -371,6 +395,13 @@ The tree digest is:
   the entry is checked again before the first byte is read, so a link that takes the place of a
   file between its check and its open is refused with `Link`. The open is not relative to the
   handle of the directory, which is what the Phase 19 directory adapter does on Unix.
+- **A directory that becomes a link during the capture.** The open of a file protects the last
+  component of its path only. When a directory is replaced by a link after the walk checked it,
+  a file below it is opened through that link and its content is hashed in the pass that keeps
+  it. The tree is refused with `Link { path }` or `ConcurrentModification`, and no digest and
+  no content are returned. The target of the link is read for the hash, which contradicts the
+  rule that the target of a link is never read. An open relative to the handle of the directory
+  closes this gap.
 - **Bytes read against size seen.** The comparison of the number of bytes read with the size
   seen before the read is a second line of defence behind the identity check after the read.
   It matters only for an in-place write that keeps the same size and the same modification
@@ -384,10 +415,13 @@ description of the RFC PR and not here, because they change with every change to
 
 One limit of the proposal as tested belongs here:
 
-- **Windows: not run.** No test was run on Windows. The Windows rules (the read-only attribute,
-  the mode mapping, the identity by size and time) and the Windows tests were not run, because
-  the workspace does not build for a Windows target on the machine where the prototype was
-  verified.
+- **Windows: run once by a maintainer, not by the author.** The author had no Windows machine.
+  A maintainer ran the prototype on Windows 11 with toolchain 1.95.0 for
+  `x86_64-pc-windows-msvc`, at commit `7332a07` of the RFC PR: `cargo test --locked --test
+  skills_tree_digest` gave 32 passed and 4 failed. All four failures came from the golden
+  vector, which had a file at `0755`, a mode a Windows file cannot carry. The golden vector now
+  has every file at `0644`, and the `0755` variant is a Unix-only value. The change was not run
+  on Windows when this text was written.
 
 # Drawbacks
 

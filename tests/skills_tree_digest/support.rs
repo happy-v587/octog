@@ -185,8 +185,12 @@ impl Fixture {
     /// references/        0755
     /// references/api.md  0644
     /// scripts/           0755
-    /// scripts/deploy.sh  0755
+    /// scripts/deploy.sh  0644
     /// ```
+    ///
+    /// Every file is `0644` and every directory is `0755`, which is the state in which a tree
+    /// has the same digest on Windows and on Unix. [`Self::standard_with_executable`]
+    /// builds the variant with an executable file, which exists on Unix only.
     pub fn standard(&self) {
         self.file(
             "SKILL.md",
@@ -197,11 +201,19 @@ impl Fixture {
         self.file("one.bin", b"x");
         self.file("references/api.md", b"api\n");
         self.file("scripts/deploy.sh", b"#!/bin/sh\necho deploy\n");
+    }
+
+    /// The standard tree with `scripts/deploy.sh` at `0755`: the state of a checked-out
+    /// repository that keeps the executable bit.
+    #[cfg(unix)]
+    pub fn standard_with_executable(&self) {
+        self.standard();
         self.set_mode("scripts/deploy.sh", 0o755);
     }
 
-    /// Sets the nine permission bits of a file or directory. No effect where POSIX modes do
-    /// not exist.
+    /// Sets the nine permission bits of a file or directory. Exists on Unix only: a Windows
+    /// file has the read-only attribute and nothing else.
+    #[cfg(unix)]
     pub fn set_mode(&self, relative: &str, mode: u32) {
         set_mode(&self.root.join(relative), mode);
     }
@@ -290,8 +302,10 @@ pub fn within_blocking_limit<T: Send>(what: &str, check: impl FnOnce() -> T + Se
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // The thread of the check ended without a result: the check panicked. That
                 // is a failure of the check and not a hang, so the process is not ended
-                // here and the temporary directories stay for the report of the failure.
-                // The message of the panic was printed by the thread that panicked.
+                // here. The temporary directories are removed on the way out: the fixture
+                // owns its directory and removes it when the stack unwinds, as for any
+                // failed test. The message of the panic was printed by the thread that
+                // panicked.
                 panic!("{what} ended without a result: the check panicked")
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {

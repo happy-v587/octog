@@ -13,7 +13,9 @@ use crate::prototype::{Limit, SkillTree, TreeDigestError};
 use crate::support::Fixture;
 
 /// The standard tree of `Fixture::standard`, as bytes of the digest stream:
-/// domain, then every entry in order. The root has mode `0755` and two children.
+/// domain, then every entry in order. The root has mode `0755` and two children. Every file
+/// is `0644`, so the value is the same on Windows and on Unix; a maintainer confirmed the
+/// Windows value at `7332a07` of the RFC PR.
 #[test]
 fn a01_the_standard_tree_has_the_pinned_digest() {
     let fixture = Fixture::new();
@@ -48,9 +50,8 @@ fn a01_identical_trees_have_the_identical_digest() {
     let first = Fixture::new();
     first.standard();
     let second = Fixture::new_named("a-much-longer-skill-directory-name");
-    // Built from the last entry to the first, with the modes `standard` sets.
+    // Built from the last entry to the first.
     second.file("scripts/deploy.sh", b"#!/bin/sh\necho deploy\n");
-    second.set_mode("scripts/deploy.sh", 0o755);
     second.file("references/api.md", b"api\n");
     second.file("one.bin", b"x");
     second.file("empty.bin", b"");
@@ -304,9 +305,8 @@ fn a02_depth_is_bounded() {
 /// A-02: a long path (the longest component the file systems share, at the deepest level) has
 /// a defined digest, 317 bytes below the root. The limits of the contract are upper bounds:
 /// a platform stores this path only within its own path limit. Linux and macOS store it under
-/// a temporary directory at the usual depth. Windows stores it only when long paths are
-/// enabled, as the default limit is 260 characters; this test was not run on Windows for this
-/// pull request.
+/// a temporary directory at the usual depth. A maintainer ran this test on Windows 11 for
+/// `x86_64-pc-windows-msvc` at `7332a07` of the RFC PR, and it passed there.
 #[test]
 fn a02_a_long_path_is_defined() {
     let fixture = Fixture::new();
@@ -325,7 +325,8 @@ fn a02_a_long_path_is_defined() {
 
 /// A-02 on Windows: a name can be 255 UTF-16 code units and more than 255 UTF-8 bytes there.
 /// The limit of the contract is in bytes, so such a name is refused. Each `\u{20ac}` is one
-/// code unit and three bytes. Not run for this pull request: Windows was not available.
+/// code unit and three bytes. A maintainer ran this test on Windows 11 for
+/// `x86_64-pc-windows-msvc` at `7332a07` of the RFC PR, and it passed there.
 #[cfg(windows)]
 #[test]
 fn a02_a_name_over_the_limit_is_refused() {
@@ -452,7 +453,8 @@ fn a03_an_unreadable_file_is_an_error_not_empty_content() {
 }
 
 /// A-03 on Windows: the read-only attribute is the only permission state, and it changes the
-/// digest.
+/// digest. A maintainer ran this test on Windows 11 for `x86_64-pc-windows-msvc` at `7332a07`
+/// of the RFC PR, and it passed there.
 #[cfg(windows)]
 #[test]
 fn a03_windows_read_only_state_changes_the_digest() {
@@ -511,8 +513,17 @@ fn a05_single_file_digest_and_link_predicate_are_unchanged() {
 /// The SHA-256 of the empty input, in the lowercase hex the Skill digests use.
 pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-/// The digest of `Fixture::standard`. It is the golden vector of the contract.
+/// The digest of `Fixture::standard`, where every file is `0644` and every directory is
+/// `0755`. It is the golden vector of the contract, and it is the same on Windows and on Unix.
+/// On Windows a file is `0644` or `0444` only, so a tree with every file at `0644` is the
+/// only standard tree that has one digest on both platforms.
 pub const STANDARD_DIGEST: &str =
+    "13effa73ca3a01b83661f08efa037883c1b99ae1a9f2ac8a554d29f583790dc4";
+
+/// The digest of the standard tree with `scripts/deploy.sh` at `0755`. A Windows file cannot
+/// carry this mode, so the value exists on Unix only.
+#[cfg(unix)]
+pub const EXECUTABLE_STANDARD_DIGEST: &str =
     "5adbaa9d301a166e36bf92df35d834af5740b91d8c150787fa1b542fe9e5e807";
 
 /// A-02: the limits of the contract are upper bounds. The path limit of the platform applies
@@ -580,5 +591,37 @@ fn a02_the_platform_path_limit_applies_before_the_contract_limit() {
         tree.read(&format!("{path}SKILL.md"))
             .expect("the deepest file is read"),
         b"---\nname: X\ndescription: d\n---\nb\n"
+    );
+}
+
+/// A-01 on Unix: the standard tree with one executable file has its own pinned digest. A
+/// Windows file cannot carry `0755`, so this tree has a digest on Unix only. The test also
+/// pins that the executable bit alone moves the digest away from the golden vector.
+#[cfg(unix)]
+#[test]
+fn a01_the_standard_tree_with_an_executable_file_has_the_pinned_digest() {
+    let fixture = Fixture::new();
+    fixture.standard_with_executable();
+    let tree = fixture.verified();
+    assert_eq!(tree.digest(), EXECUTABLE_STANDARD_DIGEST);
+    assert_ne!(tree.digest(), STANDARD_DIGEST);
+    let deploy = tree
+        .manifest()
+        .iter()
+        .find(|entry| entry.path == "scripts/deploy.sh")
+        .expect("the tree has the script");
+    assert_eq!(deploy.mode, 0o755);
+
+    let plain = Fixture::new();
+    plain.standard();
+    let plain = plain.verified();
+    let deploy = plain
+        .manifest()
+        .iter()
+        .find(|entry| entry.path == "scripts/deploy.sh")
+        .expect("the tree has the script");
+    assert_eq!(
+        deploy.mode, 0o644,
+        "the golden vector has no executable file"
     );
 }

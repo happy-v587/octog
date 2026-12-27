@@ -410,8 +410,8 @@ fn a12_the_open_refuses_a_link_and_does_not_wait_on_a_pipe() {
 }
 
 /// A junction is a link under this contract, like any other reparse point. It is created with
-/// the system tool, as the standard library has no call for it. Not run for this pull
-/// request: Windows was not available.
+/// the system tool, as the standard library has no call for it. A maintainer ran this test on
+/// Windows 11 for `x86_64-pc-windows-msvc` at `7332a07` of the RFC PR, and it passed there.
 #[cfg(windows)]
 #[test]
 fn a12_a_windows_junction_is_rejected_as_a_link() {
