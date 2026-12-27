@@ -532,7 +532,9 @@ pub const EXECUTABLE_STANDARD_DIGEST: &str =
 ///
 /// The directories above the root exist. Only the length of the path of the root makes the
 /// platform refuse it, so the result is not the one for a missing root. Measured on macOS:
-/// `Io { path: ".", kind: "InvalidFilename" }`. Not measured on Linux when this was written.
+/// `Io { path: ".", kind: "InvalidFilename" }`. The same value was measured on Linux, where
+/// the limit is 4096 bytes: the `test` job on Ubuntu of CI run 52069221685 of the RFC PR
+/// passed this test at `be0794b`.
 #[cfg(unix)]
 #[test]
 fn a02_a_path_too_long_for_the_platform_is_reported() {
