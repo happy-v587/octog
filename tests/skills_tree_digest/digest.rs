@@ -302,7 +302,11 @@ fn a02_depth_is_bounded() {
 }
 
 /// A-02: a long path (the longest component the file systems share, at the deepest level) has
-/// a defined digest.
+/// a defined digest, 317 bytes below the root. The limits of the contract are upper bounds:
+/// a platform stores this path only within its own path limit. Linux and macOS store it under
+/// a temporary directory at the usual depth. Windows stores it only when long paths are
+/// enabled, as the default limit is 260 characters; this test was not run on Windows for this
+/// pull request.
 #[test]
 fn a02_a_long_path_is_defined() {
     let fixture = Fixture::new();
@@ -456,11 +460,20 @@ fn a03_windows_read_only_state_changes_the_digest() {
     fixture.file("f", b"x");
     let writable = fixture.verified();
     assert_eq!(writable.manifest()[1].mode, 0o644);
-    let mut permissions = std::fs::metadata(fixture.root().join("f"))
-        .expect("metadata")
-        .permissions();
+    // Gives the mode of the file back when the test ends, also when an assertion fails: the
+    // removal of a directory with a read-only file leaves the directory behind on Windows.
+    struct Restore(std::path::PathBuf, std::fs::Permissions);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, self.1.clone());
+        }
+    }
+    let path = fixture.root().join("f");
+    let original = std::fs::metadata(&path).expect("metadata").permissions();
+    let _restore = Restore(path.clone(), original.clone());
+    let mut permissions = original;
     permissions.set_readonly(true);
-    std::fs::set_permissions(fixture.root().join("f"), permissions).expect("read only");
+    std::fs::set_permissions(&path, permissions).expect("read only");
     let read_only = fixture.verified();
     assert_eq!(read_only.manifest()[1].mode, 0o444);
     assert_ne!(read_only.digest(), writable.digest());
@@ -501,3 +514,71 @@ pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934c
 /// The digest of `Fixture::standard`. It is the golden vector of the contract.
 pub const STANDARD_DIGEST: &str =
     "5adbaa9d301a166e36bf92df35d834af5740b91d8c150787fa1b542fe9e5e807";
+
+/// A-02: the limits of the contract are upper bounds. The path limit of the platform applies
+/// first: a root whose path is longer than the platform stores is refused with the error of the
+/// platform. The error kind is the one the platform answers: macOS answers that the path does
+/// not exist, which is `RootNotFound`; Linux answers that the file name is too long, which is
+/// `Io`. The test derives the expected error from what the platform answers here.
+#[cfg(unix)]
+#[test]
+fn a02_a_path_too_long_for_the_platform_is_reported() {
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    // Far longer than `PATH_MAX` of any Unix system, in components a file system accepts.
+    let root = temp
+        .path()
+        .join("x".repeat(200))
+        .join("y".repeat(200))
+        .join("skill");
+    let answered = std::fs::metadata(&root).expect_err("the platform refuses the path");
+    let expected = match answered.kind() {
+        std::io::ErrorKind::NotFound => TreeDigestError::RootNotFound,
+        kind => TreeDigestError::Io {
+            path: ".".to_string(),
+            kind: format!("{kind:?}"),
+        },
+    };
+    assert_eq!(SkillTree::digest_of(&root).err(), Some(expected));
+}
+
+/// A-02: the deepest tree the contract allows is stored only where the path of the platform
+/// is long enough. A directory is created at each level with a long name until the platform
+/// refuses the next one; the refusal is the error of the platform, and the tree at the
+/// deepest level that exists has a digest.
+#[cfg(unix)]
+#[test]
+fn a02_the_platform_path_limit_applies_before_the_contract_limit() {
+    use crate::prototype::MAX_DEPTH;
+    let fixture = Fixture::new();
+    let name = "d".repeat(200);
+    let mut path = String::new();
+    let mut refused = None;
+    for _ in 1..MAX_DEPTH {
+        let next = format!("{path}{name}");
+        match std::fs::create_dir(fixture.root().join(&next)) {
+            Ok(()) => path = format!("{next}/"),
+            Err(error) => {
+                refused = Some(error);
+                break;
+            }
+        }
+    }
+    if let Some(error) = refused {
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::InvalidFilename,
+            "the platform refused the path"
+        );
+    }
+    assert!(!path.is_empty(), "the first level exists on every platform");
+    fixture.file(
+        &format!("{path}SKILL.md"),
+        b"---\nname: X\ndescription: d\n---\nb\n",
+    );
+    let tree = fixture.verified();
+    assert_eq!(
+        tree.read(&format!("{path}SKILL.md"))
+            .expect("the deepest file is read"),
+        b"---\nname: X\ndescription: d\n---\nb\n"
+    );
+}

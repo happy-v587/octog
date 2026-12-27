@@ -285,7 +285,15 @@ pub fn within_blocking_limit<T: Send>(what: &str, check: impl FnOnce() -> T + Se
         });
         match receive.recv_timeout(BLOCKING_LIMIT) {
             Ok(value) => value,
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // The thread of the check ended without a result: the check panicked or
+                // returned through a second channel. That is a failure of the check, not a
+                // hang, so the process is not ended here.
+                panic!(
+                    "{what} ended without a result: the check panicked, and its message is in the output above"
+                )
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 // The raw stream: `eprintln!` output is captured by the test harness here.
                 write_stderr(&format!(
                     "{what} did not return within {BLOCKING_LIMIT:?}: it blocks on a file-system call\n"

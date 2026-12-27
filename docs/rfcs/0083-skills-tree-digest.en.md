@@ -74,7 +74,13 @@ returned, and neither is the verified content once the tree has changed.
   root has the empty relative path; an error reports it as `"."`.
 - **Link**: a symbolic link, a junction, a mount point or any other reparse point. The prototype
   decides with the existing `is_link_metadata` helper: the reparse-point attribute on Windows,
-  the symbolic-link file type elsewhere.
+  the symbolic-link file type elsewhere. On Unix the helper sees symbolic links only. A mount
+  point there is a directory of another file system and is an ordinary directory under this
+  contract; a bind mount or a mounted file system inside a Skill root is not detected.
+- **Hard link**: a second name of one file. A hard link is a regular file and is an ordinary
+  file under this contract. A hard link to a file outside the Skill root puts the content of
+  that file into the digest of the tree, and a writer of the other name can change the content
+  through it.
 - **Snapshot**: the content of every file of one capture, held in memory with the manifest.
 - **Expected digest**: the tree digest a caller has on record for the Skill.
 - **Complete state**: a state of the tree in which every file belongs to the same version of the
@@ -95,6 +101,13 @@ The tree has two kinds of nodes: regular files and directories. Every other entr
 - A name that is not valid UTF-8 is refused. It cannot be written as a relative path, so no
   read could address it. This matches the path policy of RFC 0268, which refuses such a path as
   malformed.
+- A name is refused when the existing read path cannot address it. The rule is the existing
+  `is_valid_segment` helper of the Skill read path, unchanged. It refuses a name that holds one
+  of the characters `: < > " | ? *` or a control character, a name that ends with a dot or a
+  space, and a reserved device name of Windows with or without an extension (`CON`, `NUL`,
+  `COM1`, `LPT1`, `CONIN$`, `CONOUT$` and the like). The rule is the same on every platform,
+  so a tree that is accepted on one platform can be copied to another. When a directory holds
+  more than one such name, the first one in digest order is reported.
 - `/` is the only separator in a relative path. The separator is not part of a name.
 
 ### Order
@@ -163,6 +176,14 @@ hashed. Two copies of one tree have one digest.
 
 A tree over a limit is refused. The limits bound the memory a snapshot holds.
 
+The limits are upper bounds of the contract. The path limit of the platform applies first: a
+tree that the limits allow can be impossible to store on a platform. A path of 32 components of
+255 bytes has a relative path of 8 KiB. macOS accepts a path of 1024 bytes, so with a Skill
+root in a temporary directory it cannot store the deepest levels of such a tree. A root or an entry whose path the platform
+refuses is reported with the error of the platform. A path that is too long is `Io { path, kind }`
+where `kind` is what the platform answers, `InvalidFilename` on Linux. On macOS the system
+answers that the path does not exist, so a Skill root with such a path is `RootNotFound`.
+
 | Limit | Value | Meaning |
 | --- | --- | --- |
 | Depth | 32 | Components below the Skill root. |
@@ -172,6 +193,9 @@ A tree over a limit is refused. The limits bound the memory a snapshot holds.
 | Name length | 255 bytes | One path component. |
 
 The limits are checked before memory is reserved for a file. A file is read in steps of 64 KiB.
+The entry count is checked while a directory is listed: the walk reads at most 1025 names of
+one directory, and the 1025th name is the limit. The names of one directory are therefore held in
+memory only up to the limit.
 
 **Name length.** The limit is in UTF-8 bytes. APFS and ext4 do not accept a name of more than 255
 bytes, so a tree over this limit cannot be built on them and the check has no test there.
@@ -251,13 +275,19 @@ No error message contains an absolute path.
 | A link is the Skill root, a directory, or a file, at any level. This includes a link that points outside the Skill root, to a parent, to a path that does not exist, or to itself. | `Link { path }` |
 | A named pipe, a socket, a character device, a block device, or any other entry that is neither a regular file nor a directory. | `UnsupportedEntry { path, kind }` |
 | A name that is not valid UTF-8. | `UnrepresentableName { path }` |
+| A name that the Skill read path rejects: one of the characters `: < > " | ? *`, a control character, a trailing dot or space, or a reserved device name ("Names"). | `InvalidName { path }` |
 | An entry is gone, or is not the same object, between the check and the read. | `ChangedDuringCapture { path }` |
 | A limit under "Limits" is exceeded. | `LimitExceeded { limit }` |
 | The two passes under "Digest" disagree. | `ConcurrentModification` |
-| A read, open or listing fails. | `Io { path, kind }` |
+| A read, open or listing fails. This includes a path that is too long for the platform ("Limits"). | `Io { path, kind }` |
 
 A link is decided by what it is, with `symlink_metadata`, not by where it points. The target of a
-link is never read, and a link is never followed.
+link is never read, and a link is never followed. A file is opened in a way that does not follow
+a link at its own path: with `O_NOFOLLOW` on Unix and with the reparse point opened instead of
+its target on Windows. The entry is checked again after the open and before anything is read.
+
+A file name can hold a line break or an escape sequence. Control characters in a name are
+escaped in an error message, so a log or a terminal that prints the message keeps its layout.
 
 ### Scope of the checks
 
@@ -332,9 +362,15 @@ The tree digest is:
   test without a mount.
 - **A special file swapped in during the capture.** The type check comes before the open, so a
   tree that holds a named pipe is refused and never opened. A pipe that replaces a file between
-  its check and its open blocks the open. An open relative to the directory handle with
-  `O_NOFOLLOW` and `O_NONBLOCK`, as the Phase 19 directory adapter does on Unix, refuses and
-  does not block.
+  its check and its open is opened, and nothing is read: the open uses `O_NONBLOCK`, the check
+  after the open refuses the entry, and an open that waits is not possible. The flags
+  `O_NOFOLLOW` and `O_NONBLOCK` are the values of the C library of macOS, Linux, the BSDs and
+  Solaris/illumos. On another Unix system they are `0`: the open follows a link there and the
+  checks after the open are the only guard.
+- **The open is by path.** The walk opens a file by its full path. The open refuses a link and
+  the entry is checked again before the first byte is read, so a link that takes the place of a
+  file between its check and its open is refused with `Link`. The open is not relative to the
+  handle of the directory, which is what the Phase 19 directory adapter does on Unix.
 - **Bytes read against size seen.** The comparison of the number of bytes read with the size
   seen before the read is a second line of defence behind the identity check after the read.
   It matters only for an in-place write that keeps the same size and the same modification

@@ -10,8 +10,11 @@
 //!
 //! Nothing here changes `SkillCatalog`, `SkillFilePort`, the evolution Skill write path, the
 //! single-file digests or the existing link rejection. The prototype reuses `sha2` and the
-//! existing helpers `is_link_metadata` and `validate_relative_path`; a file's content digest
-//! equals `digest_bytes` of its content. It adds no dependency.
+//! existing helpers `is_link_metadata`, `is_valid_segment` and `validate_relative_path`; a
+//! file's content digest equals `digest_bytes` of its content. It adds no dependency.
+//!
+//! A file the walk accepts is a file a read can address: the walk applies `is_valid_segment`,
+//! the name rule of the read path, to every name. A file is opened without following a link.
 //!
 //! Limits: a snapshot holds the tree in memory, bounded by [`MAX_TOTAL_BYTES`] and
 //! [`MAX_ENTRIES`]. Every read repeats one digest-only pass over the tree, so a read costs a
@@ -31,7 +34,7 @@ use std::time::UNIX_EPOCH;
 
 use sha2::{Digest, Sha256};
 
-use octog::adapters::skills::paths::{is_link_metadata, validate_relative_path};
+use octog::adapters::skills::paths::{is_link_metadata, is_valid_segment, validate_relative_path};
 
 /// Domain separation: the first bytes hashed, so a tree digest can never equal a digest of
 /// bare file content.
@@ -62,14 +65,14 @@ pub enum TreeDigestError {
     /// The Skill root exists but is not a directory.
     #[error("skill root is not a directory")]
     RootNotDirectory,
-    /// A link (symbolic link, junction or any other reparse point) at `path`.
-    #[error("link at {path}")]
+    /// A link at `path`: a symbolic link, or on Windows a junction or any other reparse point.
+    #[error("link at {}", escaped(path))]
     Link {
         /// Relative path of the link.
         path: String,
     },
     /// An entry that is neither a regular file nor a directory.
-    #[error("unsupported entry at {path}: {kind}")]
+    #[error("unsupported entry at {}: {kind}", escaped(path))]
     UnsupportedEntry {
         /// Relative path of the entry.
         path: String,
@@ -77,16 +80,24 @@ pub enum TreeDigestError {
         kind: EntryKind,
     },
     /// The entry at `path` is not the object it was when the walk decided to read it.
-    #[error("entry changed while it was read: {path}")]
+    #[error("entry changed while it was read: {}", escaped(path))]
     ChangedDuringCapture {
         /// Relative path of the entry.
         path: String,
     },
     /// A path component that is not valid UTF-8. It cannot be written as a relative path, so
     /// no read could ever address it.
-    #[error("file name is not valid UTF-8 at {path}")]
+    #[error("file name is not valid UTF-8 at {}", escaped(path))]
     UnrepresentableName {
         /// The parent directory and the name shown with replacement characters.
+        path: String,
+    },
+    /// A name the read path rejects (`is_valid_segment`): it holds one of the characters
+    /// `: < > " | ? *` or a control character, it ends with a dot or a space, or it is a
+    /// reserved device name. A read could not address the file, so the tree is refused.
+    #[error("file name is not allowed at {}", escaped(path))]
+    InvalidName {
+        /// The relative path of the entry with the rejected name.
         path: String,
     },
     /// A contract limit was exceeded.
@@ -99,8 +110,9 @@ pub enum TreeDigestError {
     /// verified, so no snapshot is returned.
     #[error("tree changed while it was verified")]
     ConcurrentModification,
-    /// A read, open or directory listing failed. `kind` is the I/O error kind only.
-    #[error("i/o error at {path}: {kind}")]
+    /// A read, open or directory listing failed. `kind` is the I/O error kind only. A path that
+    /// is too long for the platform is reported here.
+    #[error("i/o error at {}: {kind}", escaped(path))]
     Io {
         /// Relative path of the entry.
         path: String,
@@ -124,7 +136,8 @@ pub enum EntryKind {
     /// A block device.
     #[cfg(unix)]
     BlockDevice,
-    /// Anything else that is not a regular file or a directory.
+    /// Anything else that is not a regular file or a directory. On Unix the walk names every
+    /// file type the platform has, so this variant is reached only on Windows.
     Other,
 }
 
@@ -155,7 +168,8 @@ pub enum Limit {
     FileBytes,
     /// More than [`MAX_TOTAL_BYTES`] of file content.
     TotalBytes,
-    /// A path component longer than [`MAX_NAME_BYTES`].
+    /// A path component longer than [`MAX_NAME_BYTES`]. APFS and ext4 refuse a longer name
+    /// before the walk can see it, so this limit applies on a file system that allows one.
     NameBytes,
 }
 
@@ -251,13 +265,26 @@ pub enum CaptureEvent {
 /// The object is produced only by [`Self::verify_expected`]. A read serves the content kept
 /// here, never a path that is opened again. There is no entry point that returns a snapshot of a
 /// tree whose digest the caller did not state first.
-#[derive(Debug)]
+///
+/// [`Debug`] shows the digest, the number of entries and the number of stored bytes. It shows
+/// neither the path of the Skill root nor the name or the content of a file.
 pub struct SkillTree {
     root: PathBuf,
     digest: String,
     manifest: Vec<ManifestEntry>,
     contents: BTreeMap<String, Vec<u8>>,
     stored_bytes: u64,
+}
+
+impl std::fmt::Debug for SkillTree {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SkillTree")
+            .field("digest", &self.digest)
+            .field("entries", &self.manifest.len())
+            .field("stored_bytes", &self.stored_bytes)
+            .finish()
+    }
 }
 
 impl SkillTree {
@@ -481,11 +508,17 @@ impl<'a> Walk<'a> {
                 }
             });
         }
-        let mut children = Vec::new();
+        let mut children: Vec<String> = Vec::new();
         let mut read = fs::read_dir(&full).map_err(|error| self.map_missing(&error, path))?;
-        // Every entry must be read: an error in the middle of the listing must not look like
-        // a shorter directory.
         for child in read.by_ref() {
+            // Enforcement point for memory: the count is checked while the names are read,
+            // so the names of a directory with a great number of entries are not held in
+            // memory first. At most `MAX_ENTRIES + 1` names are read from one directory.
+            if children.len() >= MAX_ENTRIES {
+                return Err(TreeDigestError::LimitExceeded {
+                    limit: Limit::Entries,
+                });
+            }
             let child = child.map_err(|error| self.map_missing(&error, path))?;
             let name = child.file_name();
             let Some(name) = name.to_str() else {
@@ -505,11 +538,20 @@ impl<'a> Walk<'a> {
         // nothing open that a replacement of the directory has to share with.
         drop(read);
         children.sort();
+        // Enforcement point for names: a name the read path rejects is refused here, in
+        // digest order, so every file of an accepted tree can be addressed by a read.
+        for name in &children {
+            if !is_valid_segment(name) {
+                return Err(TreeDigestError::InvalidName {
+                    path: join(path, name),
+                });
+            }
+        }
         (self.observer)(CaptureEvent::DirectoryListed { path: shown(path) });
         // The listing follows the path, so the directory must still be the same object now.
         self.same_object(&full, path, &before)?;
 
-        self.hash_entry(path, true, mode(&before), children.len() as u64, "")?;
+        self.hash_entry(path, true, mode(&before), children.len() as u64, "");
         for name in children {
             let child_path = join(path, &name);
             let depth = depth + 1;
@@ -556,10 +598,23 @@ impl<'a> Walk<'a> {
         }
         let capacity = usize::try_from(len).unwrap_or(usize::MAX);
         let mut content = Vec::with_capacity(if self.keep_content { capacity } else { 0 });
-        let mut file = fs::File::open(full).map_err(|error| self.map_missing(&error, path))?;
+        // Enforcement point for links at the open: the file is opened without following a
+        // link, so a link that took the place of the path after its check is not read.
+        let mut file = match open_without_following(full) {
+            Ok(file) => file,
+            Err(error) => {
+                // The entry is checked first: a path that is no longer the entry that was
+                // decided to be read is reported as what it is now.
+                self.same_object(full, path, before)?;
+                return Err(self.map_missing(&error, path));
+            }
+        };
         (self.observer)(CaptureEvent::FileOpened {
             path: path.to_string(),
         });
+        // Nothing is read before the entry is confirmed again: the open of a reparse point
+        // on Windows gives the reparse point itself, not what it points to.
+        self.same_object(full, path, before)?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; READ_CHUNK];
         let mut read_total = 0u64;
@@ -588,7 +643,8 @@ impl<'a> Walk<'a> {
             }
         }
         drop(file);
-        // The open follows the path, so the file must still be the same object now.
+        // The bytes that were read belong to the object that was opened: it must still be at
+        // the path now.
         self.same_object(full, path, before)?;
         if read_total != len {
             return Err(TreeDigestError::ChangedDuringCapture {
@@ -597,7 +653,7 @@ impl<'a> Walk<'a> {
         }
         self.total_bytes += len;
         let digest = hex(&hasher.finalize());
-        self.hash_entry(path, false, mode(before), len, &digest)?;
+        self.hash_entry(path, false, mode(before), len, &digest);
         if self.keep_content {
             self.contents.insert(path.to_string(), content);
         }
@@ -643,7 +699,7 @@ impl<'a> Walk<'a> {
         mode: u32,
         count_or_len: u64,
         content_digest: &str,
-    ) -> Result<(), TreeDigestError> {
+    ) {
         let mut bytes = Vec::new();
         push_entry(
             &mut bytes,
@@ -664,7 +720,6 @@ impl<'a> Walk<'a> {
             });
         }
         (self.observer)(CaptureEvent::Entry { path: shown(path) });
-        Ok(())
     }
 
     fn full_path(&self, path: &str) -> PathBuf {
@@ -818,4 +873,77 @@ fn join(parent: &str, name: &str) -> String {
     } else {
         format!("{parent}/{name}")
     }
+}
+
+/// Opens a file for reading without following a link at the last component of the path.
+///
+/// On Unix the open refuses a symbolic link with `ELOOP` and does not wait on a named
+/// pipe or a socket. On Windows it opens the reparse point itself, so the caller must
+/// confirm the entry again before it reads.
+pub(crate) fn open_without_following(full: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(NO_FOLLOW_FLAGS);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(full)
+}
+
+/// `O_NOFOLLOW | O_NONBLOCK` of the platform, the values of the C library headers. On a Unix
+/// system that is not listed here both are `0`: the open then follows a link and waits on a
+/// named pipe, and the check after the open is the only guard.
+#[cfg(unix)]
+const NO_FOLLOW_FLAGS: i32 = {
+    #[allow(unused_assignments, unused_variables)]
+    let mut flags = 0;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "visionos"
+    ))]
+    {
+        flags = 0x100 | 0x4;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        flags = 0o400_000 | 0o4000;
+    }
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        flags = 0x100 | 0x4;
+    }
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    {
+        flags = 0x20000 | 0x80;
+    }
+    flags
+};
+
+/// The path in an error message, with control characters escaped. A file name can hold a line
+/// break or an escape sequence; shown as it is, it would change the layout of a log or a
+/// terminal that prints the message.
+fn escaped(path: &str) -> String {
+    path.chars()
+        .map(|character| {
+            if character.is_control() {
+                character.escape_debug().collect::<String>()
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
 }

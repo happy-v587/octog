@@ -72,9 +72,12 @@ fn a10_the_entry_count_is_bounded() {
 }
 
 /// A tree with many files: verification and one read complete, and the kept content is the
-/// sum of the file sizes, under the limit. Run under `/usr/bin/time -l` for the memory note.
+/// sum of the file sizes, under the limit.
+///
+/// This test states what is kept, not what the process uses: the peak memory of the test
+/// binary is measured outside the test suite and recorded in the pull request.
 #[test]
-fn a10_a_tree_of_many_files_is_verified_with_bounded_memory() {
+fn a10_a_tree_of_many_files_is_verified_and_keeps_the_sum_of_file_sizes() {
     const FILES: usize = 1000;
     const SIZE: usize = 16 * 1024;
     let fixture = Fixture::new();
