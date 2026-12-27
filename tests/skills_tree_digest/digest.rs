@@ -527,29 +527,54 @@ pub const EXECUTABLE_STANDARD_DIGEST: &str =
     "5adbaa9d301a166e36bf92df35d834af5740b91d8c150787fa1b542fe9e5e807";
 
 /// A-02: the limits of the contract are upper bounds. The path limit of the platform applies
-/// first: a root whose path is longer than the platform stores is refused with the error of the
-/// platform. The error kind is the one the platform answers: macOS answers that the path does
-/// not exist, which is `RootNotFound`; Linux answers that the file name is too long, which is
-/// `Io`. The test derives the expected error from what the platform answers here.
+/// first: a Skill root whose path is longer than the platform stores is refused with the error
+/// of the platform.
+///
+/// The directories above the root exist. Only the length of the path of the root makes the
+/// platform refuse it, so the result is not the one for a missing root. Measured on macOS:
+/// `Io { path: ".", kind: "InvalidFilename" }`. Not measured on Linux when this was written.
 #[cfg(unix)]
 #[test]
 fn a02_a_path_too_long_for_the_platform_is_reported() {
     let temp = tempfile::TempDir::new().expect("temp dir");
-    // Far longer than `PATH_MAX` of any Unix system, in components a file system accepts.
-    let root = temp
-        .path()
-        .join("x".repeat(200))
-        .join("y".repeat(200))
-        .join("skill");
-    let answered = std::fs::metadata(&root).expect_err("the platform refuses the path");
-    let expected = match answered.kind() {
-        std::io::ErrorKind::NotFound => TreeDigestError::RootNotFound,
-        kind => TreeDigestError::Io {
+    // Forty levels of 200 bytes are longer than the path limit of every Unix system.
+    const LEVELS: usize = 40;
+    const LEVEL_BYTES: usize = 200;
+    let name = "d".repeat(LEVEL_BYTES);
+    let mut parent = temp.path().to_path_buf();
+    let mut refused = None;
+    for _ in 0..LEVELS {
+        let next = parent.join(&name);
+        match std::fs::create_dir(&next) {
+            Ok(()) => parent = next,
+            Err(error) => {
+                refused = Some(error);
+                break;
+            }
+        }
+    }
+    let refused = refused.expect("the platform refuses a path of forty levels");
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::InvalidFilename,
+        "the platform refuses the path because it is too long"
+    );
+    // The parent of the root exists. The root itself is one level below it.
+    let root = parent.join(&name);
+    assert!(root.as_os_str().len() > LEVEL_BYTES);
+    assert_eq!(
+        SkillTree::digest_of(&root).err(),
+        Some(TreeDigestError::Io {
             path: ".".to_string(),
-            kind: format!("{kind:?}"),
-        },
-    };
-    assert_eq!(SkillTree::digest_of(&root).err(), Some(expected));
+            kind: "InvalidFilename".to_string()
+        })
+    );
+    // Control: a root that does not exist below a directory that exists is reported as
+    // missing, which is another error.
+    assert_eq!(
+        SkillTree::digest_of(&temp.path().join("missing")).err(),
+        Some(TreeDigestError::RootNotFound)
+    );
 }
 
 /// A-02: the deepest tree the contract allows is stored only where the path of the platform

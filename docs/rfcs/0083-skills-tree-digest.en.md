@@ -183,8 +183,11 @@ tree that the limits allow can be impossible to store on a platform. A path of 3
 255 bytes has a relative path of 8 KiB. macOS accepts a path of 1024 bytes, so with a Skill
 root in a temporary directory it cannot store the deepest levels of such a tree. A root or an entry whose path the platform
 refuses is reported with the error of the platform. A path that is too long is `Io { path, kind }`
-where `kind` is what the platform answers, `InvalidFilename` on Linux. On macOS the system
-answers that the path does not exist, so a Skill root with such a path is `RootNotFound`.
+where `kind` is what the platform answers. Measured on macOS: a Skill root whose directory
+above exists and whose path is longer than 1024 bytes is refused with `ENAMETOOLONG`, and the
+prototype reports `Io { path: ".", kind: "InvalidFilename" }`. `RootNotFound` is reported only
+for a path that is missing, also when that path is long. The same value is expected on Linux,
+where the limit is 4096 bytes; it was not measured when this text was written.
 
 | Limit | Value | Meaning |
 | --- | --- | --- |
