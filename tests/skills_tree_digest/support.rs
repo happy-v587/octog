@@ -280,18 +280,19 @@ pub fn within_blocking_limit<T: Send>(what: &str, check: impl FnOnce() -> T + Se
     }
     let (send, receive) = mpsc::channel();
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        // `move` is required: the sender must be dropped when the thread of the check ends,
+        // or a panic in the check would look like a timeout until the limit passes.
+        scope.spawn(move || {
             let _ = send.send(check());
         });
         match receive.recv_timeout(BLOCKING_LIMIT) {
             Ok(value) => value,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                // The thread of the check ended without a result: the check panicked or
-                // returned through a second channel. That is a failure of the check, not a
-                // hang, so the process is not ended here.
-                panic!(
-                    "{what} ended without a result: the check panicked, and its message is in the output above"
-                )
+                // The thread of the check ended without a result: the check panicked. That
+                // is a failure of the check and not a hang, so the process is not ended
+                // here and the temporary directories stay for the report of the failure.
+                // The message of the panic was printed by the thread that panicked.
+                panic!("{what} ended without a result: the check panicked")
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // The raw stream: `eprintln!` output is captured by the test harness here.
@@ -315,4 +316,20 @@ pub fn within_blocking_limit<T: Send>(what: &str, check: impl FnOnce() -> T + Se
             }
         }
     })
+}
+
+/// A panic inside the time limit is a panic. It is reported by the test that ran the check,
+/// not as a timeout that ends the whole test binary.
+///
+/// Enforcement point: the sender of the result is moved into the thread of the check, so it
+/// is dropped when that thread ends, also when the check panics.
+#[cfg(unix)]
+#[test]
+fn a_panic_inside_the_time_limit_is_reported_as_a_panic() {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        within_blocking_limit("the probe of the time limit", || -> u8 {
+            panic!("the probe failed on purpose")
+        })
+    }));
+    assert!(result.is_err(), "the panic reached the caller of the check");
 }
