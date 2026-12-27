@@ -5,13 +5,12 @@
 //! root that is not a directory are rejected with one specific error. No digest and no content
 //! is returned, and no link target is read.
 
-use std::path::Path;
-
-use crate::prototype::{EntryKind, SkillTree, TreeDigestError};
+use crate::prototype::{SkillTree, TreeDigestError};
 use crate::support::Fixture;
 
 /// Every error message stays free of the absolute root: it names a relative path only.
-fn assert_relative(error: &TreeDigestError, root: &Path) {
+#[cfg(unix)]
+fn assert_relative(error: &TreeDigestError, root: &std::path::Path) {
     let text = error.to_string();
     assert!(!text.contains(&root.display().to_string()), "{text}");
 }
@@ -22,13 +21,13 @@ fn a04_the_root_must_be_a_real_directory() {
     let fixture = Fixture::new();
     let missing = fixture.root().join("missing");
     assert_eq!(
-        SkillTree::verify(&missing).err(),
+        SkillTree::digest_of(&missing).err(),
         Some(TreeDigestError::RootNotFound)
     );
     let file = fixture.root().join("a-file");
     std::fs::write(&file, b"not a directory").expect("write");
     assert_eq!(
-        SkillTree::verify(&file).err(),
+        SkillTree::digest_of(&file).err(),
         Some(TreeDigestError::RootNotDirectory)
     );
 }
@@ -107,7 +106,7 @@ fn a12_links_at_every_level_are_rejected_by_what_they_are() {
     for (path, make) in &cases {
         let fixture = Fixture::new_named("skill");
         make(&fixture, outside.root());
-        let error = SkillTree::verify(fixture.root())
+        let error = SkillTree::digest_of(fixture.root())
             .err()
             .unwrap_or_else(|| panic!("{path}: a tree with a link has no digest"));
         assert_eq!(
@@ -134,7 +133,7 @@ fn a04_a_linked_root_is_rejected_before_its_target_is_read() {
     std::fs::remove_dir(fixture.root()).expect("remove the empty directory");
     std::os::unix::fs::symlink(outside.root(), fixture.root()).expect("symlink");
     assert_eq!(
-        SkillTree::verify(fixture.root()).err(),
+        SkillTree::digest_of(fixture.root()).err(),
         Some(TreeDigestError::Link {
             path: ".".to_string()
         })
@@ -146,6 +145,8 @@ fn a04_a_linked_root_is_rejected_before_its_target_is_read() {
 #[cfg(unix)]
 #[test]
 fn a04_special_files_are_rejected_with_their_kind() {
+    use crate::prototype::EntryKind;
+    use crate::support::within_blocking_limit;
     let fixture = Fixture::new();
     fixture.file("SKILL.md", b"---\nname: X\ndescription: d\n---\nb\n");
     fixture.dir("pipes");
@@ -155,7 +156,9 @@ fn a04_special_files_are_rejected_with_their_kind() {
         .expect("mkfifo");
     assert!(status.success(), "mkfifo failed");
     assert_eq!(
-        SkillTree::verify(fixture.root()).err(),
+        within_blocking_limit("verify a tree with a named pipe", || {
+            SkillTree::digest_of(fixture.root()).err()
+        }),
         Some(TreeDigestError::UnsupportedEntry {
             path: "pipes/channel".to_string(),
             kind: EntryKind::Fifo,
@@ -168,7 +171,9 @@ fn a04_special_files_are_rejected_with_their_kind() {
     let socket = fixture.root().join("socket");
     let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind socket");
     assert_eq!(
-        SkillTree::verify(fixture.root()).err(),
+        within_blocking_limit("verify a tree with a socket", || {
+            SkillTree::digest_of(fixture.root()).err()
+        }),
         Some(TreeDigestError::UnsupportedEntry {
             path: "socket".to_string(),
             kind: EntryKind::Socket,
@@ -189,7 +194,7 @@ fn a04_a_name_that_is_not_utf8_is_rejected() {
     let name = OsStr::from_bytes(b"bad\xffname");
     std::fs::write(fixture.root().join(name), b"x").expect("write");
     assert_eq!(
-        SkillTree::verify(fixture.root()).err(),
+        SkillTree::digest_of(fixture.root()).err(),
         Some(TreeDigestError::UnrepresentableName {
             path: "bad\u{FFFD}name".to_string()
         })
@@ -200,6 +205,8 @@ fn a04_a_name_that_is_not_utf8_is_rejected() {
 #[cfg(unix)]
 #[test]
 fn a04_the_first_rejected_entry_in_digest_order_is_named() {
+    use crate::prototype::EntryKind;
+    use crate::support::within_blocking_limit;
     let outside = Fixture::new_named("outside");
     let fixture = Fixture::new_named("skill");
     fixture.file("SKILL.md", b"---\nname: X\ndescription: d\n---\nb\n");
@@ -212,7 +219,9 @@ fn a04_the_first_rejected_entry_in_digest_order_is_named() {
     fixture.dir("b");
     fixture.symlink("b/link", outside.root());
     assert_eq!(
-        SkillTree::verify(fixture.root()).err(),
+        within_blocking_limit("verify a tree with a named pipe and a link", || {
+            SkillTree::digest_of(fixture.root()).err()
+        }),
         Some(TreeDigestError::UnsupportedEntry {
             path: "a/channel".to_string(),
             kind: EntryKind::Fifo,
@@ -221,7 +230,7 @@ fn a04_the_first_rejected_entry_in_digest_order_is_named() {
     );
     std::fs::remove_file(fixture.root().join("a").join("channel")).expect("remove");
     assert_eq!(
-        SkillTree::verify(fixture.root()).err(),
+        SkillTree::digest_of(fixture.root()).err(),
         Some(TreeDigestError::Link {
             path: "b/link".to_string()
         })

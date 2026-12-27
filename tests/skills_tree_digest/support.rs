@@ -5,13 +5,23 @@
 //!
 //! Every tree is written below a `tempfile::TempDir`. No test reads the developer's home
 //! directory or touches a Skill directory outside its own temporary root.
+//!
+//! Every builder sets the permission bits of what it creates: a file is `0644`, a directory is
+//! `0755`. A file created without an explicit mode gets `0666` masked by the umask of the
+//! process, so the same tree would have different digests under `umask 022`, `002` and `077`.
+//! The fixtures do not depend on the umask. Tests about the creation mode create their file
+//! themselves.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+
+use crate::prototype::SkillTree;
 
 /// A change applied to a fixture.
 pub type Change = Box<dyn Fn(&Fixture)>;
 /// A link case: the relative path the error must name, and the closure that creates the link.
+#[cfg(unix)]
 pub type LinkCase = (&'static str, Box<dyn Fn(&Fixture, &Path)>);
 
 /// One temporary root holding one Skill directory named `skill`.
@@ -44,30 +54,67 @@ impl Fixture {
         &self.root
     }
 
-    /// Creates a directory and every missing parent.
+    /// Creates a directory and every missing directory above it, each with mode `0755`.
+    /// Directories that exist keep their mode.
     pub fn dir(&self, relative: &str) {
-        let path = self.root.join(relative);
-        fs::create_dir_all(&path).expect("create dir");
-        set_mode(&self.root, 0o755);
-        set_mode(&path, 0o755);
+        self.ensure_dir(&self.root.join(relative));
     }
 
-    /// Writes a regular file and every missing parent.
+    /// Writes a regular file with mode `0644` and every missing directory above it with mode
+    /// `0755`.
     pub fn file(&self, relative: &str, bytes: &[u8]) {
         let path = self.root.join(relative);
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create parent");
+            self.ensure_dir(parent);
         }
-        fs::write(&path, bytes).expect("write file");
+        write_with_mode(&path, bytes, FILE_MODE);
     }
 
     /// Replaces a file atomically: the new content is written beside the target and renamed
-    /// over it, the same way the Skill write path replaces a file.
+    /// over it, the same way the Skill write path replaces a file. The file keeps the mode of
+    /// the file it replaces, or gets `0644` when there was no file.
     pub fn replace(&self, relative: &str, bytes: &[u8]) {
         let path = self.root.join(relative);
         let temp = path.with_extension("tmp-replace");
-        fs::write(&temp, bytes).expect("write temp");
+        // Only a regular file passes its mode on. A link at the path is not followed for that.
+        let mode = fs::symlink_metadata(&path)
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| mode_of(&metadata))
+            .unwrap_or(FILE_MODE);
+        write_with_mode(&temp, bytes, mode);
         fs::rename(&temp, &path).expect("rename over target");
+    }
+
+    /// The digest of the tree as it is now, from the digest-only entry point of the prototype.
+    pub fn digest(&self) -> String {
+        SkillTree::digest_of(&self.root).expect("the tree has a digest")
+    }
+
+    /// The snapshot of the tree as it is now.
+    ///
+    /// A snapshot exists only for a tree that was accepted against an expected digest. This
+    /// helper states the digest first and then asks for the snapshot, which is what a caller
+    /// does the first time it sees a Skill. No test changes the tree between the two calls.
+    pub fn verified(&self) -> SkillTree {
+        let digest = self.digest();
+        SkillTree::verify_expected(&self.root, &digest)
+            .expect("the tree has the digest just computed")
+    }
+
+    /// Creates `path`, which must be the root or below it, one level at a time, so that each
+    /// new directory gets its mode explicitly.
+    fn ensure_dir(&self, path: &Path) {
+        let mut current = self.root.clone();
+        for component in path.strip_prefix(&self.root).expect("path below the root") {
+            current.push(component);
+            match fs::create_dir(&current) {
+                Ok(()) => set_mode(&current, DIR_MODE),
+                // A directory that exists keeps its mode: a test may have set it on purpose.
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create dir: {error}"),
+            }
+        }
     }
 
     /// Removes a file.
@@ -115,9 +162,6 @@ impl Fixture {
         self.file("references/api.md", b"api\n");
         self.file("scripts/deploy.sh", b"#!/bin/sh\necho deploy\n");
         self.set_mode("scripts/deploy.sh", 0o755);
-        for relative in ["SKILL.md", "empty.bin", "one.bin", "references/api.md"] {
-            self.set_mode(relative, 0o644);
-        }
     }
 
     /// Sets the nine permission bits of a file or directory. No effect where POSIX modes do
@@ -127,9 +171,33 @@ impl Fixture {
     }
 }
 
+const FILE_MODE: u32 = 0o644;
+const DIR_MODE: u32 = 0o755;
+
 fn create_root(root: &Path) {
-    fs::create_dir_all(root).expect("create root");
-    set_mode(root, 0o755);
+    create_dir(root);
+}
+
+fn create_dir(path: &Path) {
+    fs::create_dir(path).expect("create dir");
+    set_mode(path, DIR_MODE);
+}
+
+fn write_with_mode(path: &Path, bytes: &[u8], mode: u32) {
+    fs::write(path, bytes).expect("write file");
+    set_mode(path, mode);
+}
+
+#[cfg(unix)]
+fn mode_of(metadata: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o777
+}
+
+#[cfg(not(unix))]
+fn mode_of(metadata: &fs::Metadata) -> u32 {
+    let _ = metadata;
+    FILE_MODE
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -142,4 +210,34 @@ fn set_mode(path: &Path, mode: u32) {
     {
         let _ = (path, mode);
     }
+}
+
+/// Runs `check` and fails the test process when it does not return within one minute.
+///
+/// A check that blocks on a file-system call does not fail on its own: the test binary waits
+/// forever, and the test suite hangs instead of reporting a failure. This happens when the
+/// prototype loses the check of the file type and opens a named pipe. The check runs on a
+/// second thread. When it has not returned in time, the process exits with a message. Other
+/// tests of the same binary end with it.
+#[cfg(unix)]
+pub fn within_blocking_limit<T: Send>(what: &str, check: impl FnOnce() -> T + Send) -> T {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const BLOCKING_LIMIT: Duration = Duration::from_secs(60);
+    let (send, receive) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = send.send(check());
+        });
+        match receive.recv_timeout(BLOCKING_LIMIT) {
+            Ok(value) => value,
+            Err(_) => {
+                eprintln!(
+                    "{what} did not return within {BLOCKING_LIMIT:?}: it blocks on a file-system call"
+                );
+                std::process::exit(101);
+            }
+        }
+    })
 }

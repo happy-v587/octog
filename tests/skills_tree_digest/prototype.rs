@@ -13,8 +13,15 @@
 //! existing helpers `is_link_metadata` and `validate_relative_path`; a file's content digest
 //! equals `digest_bytes` of its content. It adds no dependency.
 //!
-//! Limits: the tree is held in memory, bounded by [`MAX_TOTAL_BYTES`] and [`MAX_ENTRIES`]. Every
-//! read repeats one digest-only pass over the tree, so a read costs a full walk.
+//! Limits: a snapshot holds the tree in memory, bounded by [`MAX_TOTAL_BYTES`] and
+//! [`MAX_ENTRIES`]. Every read repeats one digest-only pass over the tree, so a read costs a
+//! full walk.
+//!
+//! Two entry points, and no third:
+//!
+//! - [`SkillTree::digest_of`] computes the digest of a tree and keeps no content.
+//! - [`SkillTree::verify_expected`] returns a snapshot, and only for a tree whose digest is the
+//!   one the caller expects.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -106,12 +113,16 @@ pub enum TreeDigestError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     /// A named pipe.
+    #[cfg(unix)]
     Fifo,
     /// A socket.
+    #[cfg(unix)]
     Socket,
     /// A character device.
+    #[cfg(unix)]
     CharacterDevice,
     /// A block device.
+    #[cfg(unix)]
     BlockDevice,
     /// Anything else that is not a regular file or a directory.
     Other,
@@ -120,9 +131,13 @@ pub enum EntryKind {
 impl std::fmt::Display for EntryKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
+            #[cfg(unix)]
             Self::Fifo => "fifo",
+            #[cfg(unix)]
             Self::Socket => "socket",
+            #[cfg(unix)]
             Self::CharacterDevice => "character device",
+            #[cfg(unix)]
             Self::BlockDevice => "block device",
             Self::Other => "not a regular file",
         })
@@ -160,7 +175,7 @@ impl std::fmt::Display for Limit {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExpectedDigestError {
     /// The tree has a digest other than the expected one: it was changed, or a multi-file
-    /// change was in progress while it was read (see `CONTRACT.md`, "Concurrent change").
+    /// change was in progress while it was read (see `CONTRACT.md`, section 8).
     #[error("the skill tree digest differs from the expected digest")]
     DigestMismatch {
         /// The digest the caller expects.
@@ -205,12 +220,18 @@ pub struct ManifestEntry {
     pub content_digest: String,
 }
 
-/// An event reported to the observer of [`SkillTree::verify_with`].
+/// An event reported to the observer of [`SkillTree::capture_with`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureEvent {
     /// One entry was read and hashed, in digest order.
     Entry {
         /// Relative path of the entry; `"."` for the root.
+        path: String,
+    },
+    /// A directory was listed, and the listing is about to be confirmed against the object
+    /// that was checked before it.
+    DirectoryListed {
+        /// Relative path of the directory; `"."` for the root.
         path: String,
     },
     /// A file was opened and is about to be read.
@@ -227,8 +248,9 @@ pub enum CaptureEvent {
 
 /// A verified Skill tree: the digest, the manifest and the content of every file.
 ///
-/// The object is produced only by [`Self::verify`] and [`Self::verify_expected`], and a read
-/// serves the content kept here, never a path that is opened again.
+/// The object is produced only by [`Self::verify_expected`]. A read serves the content kept
+/// here, never a path that is opened again. There is no entry point that returns a snapshot of a
+/// tree whose digest the caller did not state first.
 #[derive(Debug)]
 pub struct SkillTree {
     root: PathBuf,
@@ -239,58 +261,69 @@ pub struct SkillTree {
 }
 
 impl SkillTree {
-    /// Verifies the Skill tree rooted at `root` and returns its snapshot.
+    /// Computes the digest of the Skill tree rooted at `root`. No content is kept.
     ///
-    /// Enforcement point: the tree is captured twice. The first pass keeps the content and
-    /// yields the digest; the second pass hashes only. If the two digests differ, the tree
-    /// changed while it was verified and [`TreeDigestError::ConcurrentModification`] is returned
-    /// with no snapshot.
+    /// Enforcement point: the tree is walked twice and nothing is kept. The first pass yields
+    /// the digest; the second pass hashes only. If the two digests differ, the tree changed
+    /// while it was read and [`TreeDigestError::ConcurrentModification`] is returned.
     ///
-    /// Limit: the two passes read the files one after the other, so a multi-file change that
-    /// is in progress across both passes can be read the same way twice. The snapshot then
-    /// holds a state that never existed as a whole, and its digest is the digest of no
-    /// complete tree. [`Self::verify_expected`] refuses such a snapshot; a caller that only
-    /// computes a digest cannot tell.
+    /// This function returns a digest and never a snapshot. A digest says what was read, and
+    /// only that: when several files are replaced one by one while the tree is read, the result
+    /// can be the digest of neither complete state (see `CONTRACT.md`, section 8). A digest to
+    /// keep as the expected digest of a Skill must be computed from a tree that is not being
+    /// written. A snapshot is returned only by [`Self::verify_expected`], which refuses such a
+    /// tree.
     ///
     /// A link at the root or at any level below it is rejected before anything it points to
-    /// is read. Ancestors of `root` are not examined: that is the
-    /// caller's boundary (see `CONTRACT.md`, "Scope of the checks").
-    pub fn verify(root: &Path) -> Result<Self, TreeDigestError> {
-        Self::verify_with(root, &mut |_| {})
+    /// is read. Ancestors of `root` are not examined: that is the caller's boundary (see
+    /// `CONTRACT.md`, "Scope of the checks").
+    pub fn digest_of(root: &Path) -> Result<String, TreeDigestError> {
+        Self::capture_with(root, &mut |_| {})
     }
 
-    /// Verifies the Skill tree and accepts it only when its digest is `expected`.
-    ///
-    /// Enforcement point: this is the form a production read path must use. The digest computed
-    /// by [`Self::verify`] alone says only what was read; comparing it with the digest recorded
-    /// when the Skill was installed is what turns "some tree was read" into "the installed
-    /// tree was read". A snapshot of a tree that is being changed file by file has the digest
-    /// of no installed tree, so it is refused here.
-    pub fn verify_expected(root: &Path, expected: &str) -> Result<Self, ExpectedDigestError> {
-        let tree = Self::verify(root)?;
-        if tree.digest != expected {
-            return Err(ExpectedDigestError::DigestMismatch {
-                expected: expected.to_string(),
-                actual: tree.digest.clone(),
-            });
-        }
-        Ok(tree)
-    }
-
-    /// [`Self::verify`] with an observer that receives every captured entry.
+    /// [`Self::digest_of`] with an observer that receives every captured entry.
     ///
     /// The observer exists for tests that change the real tree at a known point of a pass. It
     /// receives no content.
-    pub fn verify_with(
+    pub(crate) fn capture_with(
         root: &Path,
         observer: &mut dyn FnMut(CaptureEvent),
-    ) -> Result<Self, TreeDigestError> {
-        let (digest, manifest, contents, stored_bytes) =
-            Walk::new(root, true, 1, observer).run()?;
-        // The confirming pass keeps nothing: memory stays bounded by one snapshot.
+    ) -> Result<String, TreeDigestError> {
+        let (digest, _, _, _) = Walk::new(root, false, 1, observer).run()?;
         let (confirmed, _, _, _) = Walk::new(root, false, 2, observer).run()?;
         if confirmed != digest {
             return Err(TreeDigestError::ConcurrentModification);
+        }
+        Ok(digest)
+    }
+
+    /// Verifies the Skill tree and returns its snapshot only when its digest is `expected`.
+    ///
+    /// Enforcement point: this is the only way to get a snapshot, and the form a production read
+    /// path must use. The digest computed by [`Self::digest_of`] says only what was read;
+    /// comparing it with the digest recorded when the Skill was installed is what turns "some
+    /// tree was read" into "the installed tree was read". A tree that is being changed file by
+    /// file can be read as a mix of two states. The digest of that mix is the digest of no
+    /// installed tree, so the mix is refused here.
+    ///
+    /// Failure semantics: the two passes of the tree disagree, or the tree cannot be digested,
+    /// gives [`ExpectedDigestError::Tree`]. Any other digest gives
+    /// [`ExpectedDigestError::DigestMismatch`]. No failure returns content.
+    pub fn verify_expected(root: &Path, expected: &str) -> Result<Self, ExpectedDigestError> {
+        let (digest, manifest, contents, stored_bytes) =
+            Walk::new(root, true, 1, &mut |_| {}).run()?;
+        // The confirming pass keeps nothing: memory stays bounded by one snapshot.
+        let (confirmed, _, _, _) = Walk::new(root, false, 2, &mut |_| {}).run()?;
+        if confirmed != digest {
+            return Err(ExpectedDigestError::Tree(
+                TreeDigestError::ConcurrentModification,
+            ));
+        }
+        if digest != expected {
+            return Err(ExpectedDigestError::DigestMismatch {
+                expected: expected.to_string(),
+                actual: digest,
+            });
         }
         Ok(Self {
             root: root.to_path_buf(),
@@ -339,6 +372,11 @@ impl SkillTree {
     /// keeping anything. A digest other than the verified one, or a tree that can no longer be
     /// digested, fails the read. A file replaced between verification and read is therefore
     /// never returned, and neither is the verified content once the tree has changed.
+    ///
+    /// Failure semantics: an invalid path gives [`ReadError::InvalidRelativePath`], a path that
+    /// is not a file of the snapshot gives [`ReadError::NoSuchFile`], a changed tree gives
+    /// [`ReadError::TreeChanged`] and a tree that can no longer be digested gives
+    /// [`ReadError::NoLongerVerifiable`]. A failed read returns no content.
     pub fn read(&self, relative_path: &str) -> Result<&[u8], ReadError> {
         let shown = validate_relative_path(relative_path)
             .map_err(|_| ReadError::InvalidRelativePath)?
@@ -433,10 +471,10 @@ impl<'a> Walk<'a> {
             });
         }
         let mut children = Vec::new();
-        let read = fs::read_dir(&full).map_err(|error| self.map_missing(&error, path))?;
+        let mut read = fs::read_dir(&full).map_err(|error| self.map_missing(&error, path))?;
         // Every entry must be read: an error in the middle of the listing must not look like
         // a shorter directory.
-        for child in read {
+        for child in read.by_ref() {
             let child = child.map_err(|error| self.map_missing(&error, path))?;
             let name = child.file_name();
             let Some(name) = name.to_str() else {
@@ -452,7 +490,11 @@ impl<'a> Walk<'a> {
             children.push(name.to_string());
         }
         // Bytewise order of the UTF-8 names, independent of the order the file system returns.
+        // The listing handle is released before the directory is confirmed: the walk holds
+        // nothing open that a replacement of the directory has to share with.
+        drop(read);
         children.sort();
+        (self.observer)(CaptureEvent::DirectoryListed { path: shown(path) });
         // The listing follows the path, so the directory must still be the same object now.
         self.same_object(&full, path, &before)?;
 

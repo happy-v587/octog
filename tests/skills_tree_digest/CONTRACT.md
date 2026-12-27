@@ -12,6 +12,9 @@ Status: contract of the isolated prototype delivered with
   "Items requiring a human decision"). Until then this file is the contract.
 - The source of the rules below is this contract, not the current implementation of
   `src/adapters/skills`. The tests derive their expectations from the rules.
+- Revision 2 (review of [octog/octog#83](https://github.com/octog/octog/pull/83)): a snapshot is
+  returned only by `verify_expected`, and `digest_of` returns a digest and no content. The digest
+  format of version 1 is unchanged, and so is the golden vector of section 9.
 
 ## 1. Purpose
 
@@ -131,25 +134,43 @@ A tree over a limit is refused. The limits bound the memory a snapshot holds.
 
 The limits are checked before memory is reserved for a file. A file is read in steps of 64 KiB.
 
-## 5. Verification
+**Name length.** The limit is in UTF-8 bytes. APFS and ext4 do not accept a name of more than 255
+bytes, so a tree over this limit cannot be built on them and the check has no test there. Windows
+accepts a name of up to 255 UTF-16 code units, which can be 765 bytes in UTF-8; the test
+`a02_a_name_over_the_limit_is_refused` builds such a name and runs on Windows only. The check is
+kept as a bound for file systems with a longer limit. Removing it changes no test result on
+APFS (see the mutation evidence of the pull request).
 
-`verify(root)` returns a snapshot, or an error. It never returns part of a digest.
+## 5. Digest
+
+`digest_of(root)` returns the lowercase hex digest of the tree, or an error. It keeps no
+content and never returns part of a digest.
 
 1. The walk starts at the Skill root.
-2. For each directory, the walk lists the children, sorts them, then confirms that the directory
-   is still the same object as before the listing. A link that replaced the directory is
-   reported at this point.
-3. For each file, the walk checks the entry, opens it, streams the content into a hasher and, in
-   the first pass, into the snapshot, then confirms that the file is still the same object as before the
-   read and that the number of bytes read equals the size seen before the read.
-4. The first pass keeps the content and yields the digest. A second pass hashes the same tree
-   and keeps nothing. If the second digest differs, verification fails with
-   `ConcurrentModification` and no snapshot is returned.
+2. For each directory, the walk lists the children, releases the listing, sorts them, then
+   confirms that the directory is still the same object as before the listing. A directory that
+   was replaced while it was listed is reported, also when the replacement has the same children.
+3. For each file, the walk checks the entry, opens it, streams the content into a hasher, then
+   confirms that the file is still the same object as before the read and that the number of
+   bytes read equals the size seen before the read.
+4. The first pass yields the digest. A second pass hashes the same tree and keeps nothing. If the
+   second digest differs, `digest_of` fails with `ConcurrentModification`.
 
 The identity compared in steps 2 and 3 is device and inode on Unix, and size and modification
-time elsewhere.
+time elsewhere. A file that is replaced while it is open is therefore reported on Unix also when
+the replacement has the same size and the same modification time.
 
-## 6. Read after verification
+The error of every rejected tree is listed in section 7.
+
+## 6. Snapshot and read after verification
+
+`verify_expected(root, expected)` returns a snapshot of the tree when the digest of the tree is
+`expected`, and an error otherwise. It is the only entry point that returns a snapshot.
+
+1. The first pass reads the tree as in section 5 and keeps the content of every file.
+2. The second pass hashes the tree again and keeps nothing. When the two digests differ, there is
+   no snapshot (`ConcurrentModification`).
+3. When the digest is not the expected one, there is no snapshot (`DigestMismatch`).
 
 A read never opens a path to get content. This is the enforcement point that closes the
 time-of-check to time-of-use window.
@@ -164,19 +185,21 @@ time-of-check to time-of-use window.
 Consequences:
 
 - A file replaced, added, removed, renamed or changed between verification and read makes every
-   read fail. The replaced content is never returned. Neither is the verified content.
+  read fail. The replaced content is never returned. Neither is the verified content.
 - When the tree is restored to the verified state, the read succeeds again. The read is bound
-   to the digest, not to a point in time.
+  to the digest, not to a point in time.
 - A read costs one digest-only walk of the tree.
 
 ### The expected digest
 
-`verify(root)` computes a digest. It cannot say whether that digest is the digest of the Skill
-that was installed. `verify_expected(root, expected)` compares the computed digest with the
-expected one and refuses the tree when they differ.
+`digest_of` computes a digest. It cannot say whether that digest is the digest of the Skill that
+was installed. `verify_expected` compares the digest of the tree with the expected one and
+returns no snapshot when they differ.
 
 **A production read path must use `verify_expected`.** The source of the expected digest is a
-production design decision that this contract does not make (section 10).
+production design decision that this contract does not make (section 10). A digest to keep as
+the expected digest of a Skill must be computed from a tree that is not being written (section
+8).
 
 ## 7. Rejection
 
@@ -215,18 +238,26 @@ Skill root.
 ## 8. Concurrent change
 
 Two passes over the tree detect a change that lands between the two passes, or a change that
-lands inside the first pass after the changed file was read. Such a verification fails with
+lands inside the first pass after the changed file was read. Such a read fails with
 `ConcurrentModification`.
 
 **Limit.** The passes read the files one after the other. A change that replaces several files
-one by one can be in progress across both passes. Each pass then reads the first file before its
-replacement and the other files after theirs. Both digests agree, and `verify` returns a
-snapshot of a state that never existed as a whole.
+one by one can be in progress while the tree is read. The first pass can then read the first file
+before its replacement and the other files after theirs, and the second pass can read the same
+mix. Both digests agree, and `digest_of` returns the digest of a state that is neither of the two
+complete states. The tree can also have moved on when the call returns, so that the digest
+describes no state that is on disk at that moment.
 
-The digest of such a mixed state is the digest of no complete tree. `verify_expected` refuses
-it. A reader that only computes a digest cannot tell a mixed state from a complete one, because
-no reader without a file-system transaction can. This is why section 6 makes the expected digest
-mandatory.
+No reader without a file-system transaction can tell such a mix from a complete state. The
+contract handles this with the two entry points:
+
+- `digest_of` returns a digest only. The digest of a mix is the digest of no installed tree. A
+  caller that keeps it as the expected digest of the Skill gets a failure on the next read of the
+  installed tree, and not wrong content.
+- `verify_expected` returns a snapshot only when the digest of the tree is the expected one. The
+  digest of a mix is not the digest of either complete state, so a mix is refused for every
+  recorded digest. There is no entry point that returns a snapshot of a tree whose digest the
+  caller did not state.
 
 ## 9. Golden vector
 
@@ -267,16 +298,24 @@ These points need a decision before any production wiring:
 
 ## 11. Residuals
 
-- **Windows: not verified.** The code compiles for Windows with the rules of section 3.5, and
-  the Windows test of the read-only state exists. It was not run on Windows.
-- **Identity on Windows.** The standard library gives no stable file ID there. The prototype
-  compares size and modification time. A link that replaces a file during its read is still
-  refused by the check after the read.
+- **Windows: not run.** The code and the tests pass `clippy -D warnings` for the target
+  `x86_64-pc-windows-msvc`, and the Windows tests of the read-only state and of the name length
+  exist. They were not run on Windows. The identity of an entry is size and modification time
+  there, because the standard library gives no stable file ID. A link that replaces a file during
+  its read is still refused by the check after the read.
+- **Device number.** The identity on Unix is the pair of device number and inode. Only the inode
+  part has a test: two files on different devices cannot be at one path of one Skill root in a
+  test without a mount.
 - **A name that is not UTF-8.** APFS refuses such a name, so the test runs on Linux and on the
   other Unix systems, not on macOS.
 - **A special file swapped in during the capture.** The type check comes before the open, so a
   tree that holds a named pipe is refused and never opened. A pipe that replaces a file between
-  its check and its open blocks the open. An open relative to the directory handle with
-  `O_NOFOLLOW` and `O_NONBLOCK`, as the Phase 19 directory adapter does on Unix, refuses and
-  does not block.
+  its check and its open blocks the open. The tests of this rule end with a failure after one
+  minute instead of hanging when the check is removed. An open relative to the directory handle
+  with `O_NOFOLLOW` and `O_NONBLOCK`, as the Phase 19 directory adapter does on Unix, refuses
+  and does not block.
+- **Bytes read against size seen.** The comparison of the number of bytes read with the size seen
+  before the read has no test that fails when the comparison is removed: the identity check
+  after the read reports the same change first, except for an in-place write that keeps the same
+  size and the same modification time. The comparison is kept as a second line of defence.
 - **Alternate data streams** (Windows) and **extended attributes** are not part of the digest.

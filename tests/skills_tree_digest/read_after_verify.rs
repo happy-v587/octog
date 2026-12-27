@@ -11,7 +11,7 @@ use crate::support::Fixture;
 fn verified() -> (Fixture, SkillTree) {
     let fixture = Fixture::new();
     fixture.standard();
-    let tree = SkillTree::verify(fixture.root()).expect("standard tree verifies");
+    let tree = fixture.verified();
     (fixture, tree)
 }
 
@@ -214,10 +214,7 @@ fn a_tree_is_accepted_only_against_its_recorded_digest() {
 
     // The tree on disk is edited: it is no longer the tree that was recorded.
     fixture.replace("references/api.md", b"api!\n");
-    let edited = SkillTree::verify(fixture.root())
-        .expect("still a tree")
-        .digest()
-        .to_string();
+    let edited = fixture.digest();
     assert_eq!(
         SkillTree::verify_expected(fixture.root(), recorded).err(),
         Some(ExpectedDigestError::DigestMismatch {

@@ -15,11 +15,11 @@ use crate::support::Fixture;
 fn a10_one_file_is_bounded() {
     let fixture = Fixture::new();
     fixture.file("big.bin", &vec![7; MAX_FILE_BYTES as usize]);
-    let tree = SkillTree::verify(fixture.root()).expect("the limit is allowed");
+    let tree = fixture.verified();
     assert_eq!(tree.stored_bytes(), MAX_FILE_BYTES);
     fixture.replace("big.bin", &vec![7; MAX_FILE_BYTES as usize + 1]);
     assert_eq!(
-        SkillTree::verify(fixture.root()).err(),
+        SkillTree::digest_of(fixture.root()).err(),
         Some(TreeDigestError::LimitExceeded {
             limit: Limit::FileBytes
         })
@@ -38,11 +38,11 @@ fn a10_the_total_size_is_bounded() {
             &vec![index as u8; MAX_FILE_BYTES as usize],
         );
     }
-    let tree = SkillTree::verify(fixture.root()).expect("the limit is allowed");
+    let tree = fixture.verified();
     assert_eq!(tree.stored_bytes(), MAX_TOTAL_BYTES);
     fixture.file("parts/one-more", b"x");
     assert_eq!(
-        SkillTree::verify(fixture.root()).err(),
+        SkillTree::digest_of(fixture.root()).err(),
         Some(TreeDigestError::LimitExceeded {
             limit: Limit::TotalBytes
         })
@@ -56,7 +56,7 @@ fn a10_the_entry_count_is_bounded() {
     for index in 0..MAX_ENTRIES {
         fixture.file(&format!("f-{index:04}"), b"x");
     }
-    let tree = SkillTree::verify(fixture.root()).expect("the limit is allowed");
+    let tree = fixture.verified();
     assert_eq!(
         tree.manifest().len(),
         MAX_ENTRIES + 1,
@@ -64,7 +64,7 @@ fn a10_the_entry_count_is_bounded() {
     );
     fixture.file("f-one-more", b"x");
     assert_eq!(
-        SkillTree::verify(fixture.root()).err(),
+        SkillTree::digest_of(fixture.root()).err(),
         Some(TreeDigestError::LimitExceeded {
             limit: Limit::Entries
         })
@@ -82,7 +82,7 @@ fn a10_a_tree_of_many_files_is_verified_with_bounded_memory() {
     for index in 0..FILES {
         fixture.file(&format!("file-{index:04}.bin"), &content);
     }
-    let tree = SkillTree::verify(fixture.root()).expect("many files verify");
+    let tree = fixture.verified();
     let total = (FILES * SIZE) as u64;
     assert!(total <= MAX_TOTAL_BYTES);
     assert_eq!(tree.stored_bytes(), total);

@@ -18,7 +18,7 @@ use crate::support::Fixture;
 fn a01_the_standard_tree_has_the_pinned_digest() {
     let fixture = Fixture::new();
     fixture.standard();
-    let tree = SkillTree::verify(fixture.root()).expect("standard tree verifies");
+    let tree = fixture.verified();
     assert_eq!(
         tree.digest(),
         STANDARD_DIGEST,
@@ -48,24 +48,20 @@ fn a01_identical_trees_have_the_identical_digest() {
     let first = Fixture::new();
     first.standard();
     let second = Fixture::new_named("a-much-longer-skill-directory-name");
-    // Built from the last entry to the first.
+    // Built from the last entry to the first, with the modes `standard` sets.
     second.file("scripts/deploy.sh", b"#!/bin/sh\necho deploy\n");
     second.set_mode("scripts/deploy.sh", 0o755);
     second.file("references/api.md", b"api\n");
-    second.set_mode("references/api.md", 0o644);
     second.file("one.bin", b"x");
     second.file("empty.bin", b"");
-    second.set_mode("one.bin", 0o644);
-    second.set_mode("empty.bin", 0o644);
     second.dir("assets");
     second.file(
         "SKILL.md",
         b"---\nname: Deploy\ndescription: d\nfiles:\n  - references/api.md\n---\nbody\n",
     );
-    second.set_mode("SKILL.md", 0o644);
 
-    let a = SkillTree::verify(first.root()).expect("first tree");
-    let b = SkillTree::verify(second.root()).expect("second tree");
+    let a = first.verified();
+    let b = second.verified();
     assert_eq!(a.digest(), b.digest());
     assert_eq!(a.digest(), STANDARD_DIGEST);
     assert_eq!(
@@ -73,11 +69,9 @@ fn a01_identical_trees_have_the_identical_digest() {
         b.manifest(),
         "the manifest holds relative paths only"
     );
-    // Repeated verification of one tree is stable.
-    assert_eq!(
-        SkillTree::verify(first.root()).expect("again").digest(),
-        a.digest()
-    );
+    // Repeated verification of one tree is stable, for the digest and for the snapshot.
+    assert_eq!(first.digest(), a.digest());
+    assert_eq!(first.verified().digest(), a.digest());
 }
 
 /// Entries are ordered by the bytes of their names, not by creation order, locale or case.
@@ -91,7 +85,7 @@ fn a01_entries_are_ordered_bytewise() {
     fixture.file("Z", b"z");
     fixture.file("10", b"ten");
     fixture.file("9", b"nine");
-    let tree = SkillTree::verify(fixture.root()).expect("tree");
+    let tree = fixture.verified();
     let paths: Vec<&str> = tree.manifest().iter().map(|e| e.path.as_str()).collect();
     assert_eq!(
         paths,
@@ -109,7 +103,7 @@ fn a01_the_normalized_stream_is_length_prefixed_and_unambiguous() {
     fixture.dir("d");
     fixture.file("d/f", b"content");
     fixture.dir("e");
-    let tree = SkillTree::verify(fixture.root()).expect("tree");
+    let tree = fixture.verified();
     let empty_digest = digest_bytes(b"");
     let content_digest = digest_bytes(b"content");
     let mut expected = Vec::new();
@@ -143,16 +137,7 @@ fn a01_structures_that_could_alias_have_different_digests() {
         left(&a);
         let b = Fixture::new();
         right(&b);
-        (
-            SkillTree::verify(a.root())
-                .expect("left")
-                .digest()
-                .to_string(),
-            SkillTree::verify(b.root())
-                .expect("right")
-                .digest()
-                .to_string(),
-        )
+        (a.digest(), b.digest())
     };
     // `ab` holding "c" against `a` holding "bc".
     let (x, y) = pair(&|f| f.file("ab", b"c"), &|f| f.file("a", b"bc"));
@@ -182,10 +167,7 @@ fn a07_every_change_to_the_tree_changes_the_digest() {
         (
             "delete a file",
             Box::new(|f| f.remove("references/api.md")),
-            Box::new(|f| {
-                f.file("references/api.md", b"api\n");
-                f.set_mode("references/api.md", 0o644);
-            }),
+            Box::new(|f| f.file("references/api.md", b"api\n")),
         ),
         (
             "rename a file",
@@ -241,22 +223,18 @@ fn a07_every_change_to_the_tree_changes_the_digest() {
     for (name, apply, undo) in &cases {
         let fixture = Fixture::new();
         fixture.standard();
-        let before = SkillTree::verify(fixture.root())
-            .expect("baseline")
-            .digest()
-            .to_string();
+        let before = fixture.digest();
         assert_eq!(before, STANDARD_DIGEST, "{name}");
         apply(&fixture);
-        let after = SkillTree::verify(fixture.root()).expect("mutated tree still verifies");
-        assert_ne!(after.digest(), before, "{name}: the digest must change");
+        let after = fixture.digest();
+        assert_ne!(after, before, "{name}: the digest must change");
         assert!(
-            seen.insert(after.digest().to_string(), *name).is_none(),
+            seen.insert(after.clone(), *name).is_none(),
             "{name} shares a digest with an earlier case"
         );
         undo(&fixture);
-        let restored = SkillTree::verify(fixture.root()).expect("restored tree");
         assert_eq!(
-            restored.digest(),
+            fixture.digest(),
             before,
             "{name}: undoing the change restores the digest"
         );
@@ -265,10 +243,7 @@ fn a07_every_change_to_the_tree_changes_the_digest() {
     let fixture = Fixture::new();
     fixture.standard();
     fixture.replace("references/api.md", b"api\n");
-    assert_eq!(
-        SkillTree::verify(fixture.root()).expect("control").digest(),
-        STANDARD_DIGEST
-    );
+    assert_eq!(fixture.digest(), STANDARD_DIGEST);
 }
 
 /// A-02: an empty file, a one-byte file and an empty directory each have a defined entry, and
@@ -278,10 +253,7 @@ fn a02_empty_and_single_byte_values_are_defined() {
     let digest_of = |build: &dyn Fn(&Fixture)| {
         let fixture = Fixture::new();
         build(&fixture);
-        SkillTree::verify(fixture.root())
-            .expect("tree")
-            .digest()
-            .to_string()
+        fixture.digest()
     };
     let empty_file = digest_of(&|f| f.file("f", b""));
     let one_byte = digest_of(&|f| f.file("f", b"x"));
@@ -295,7 +267,7 @@ fn a02_empty_and_single_byte_values_are_defined() {
 
     let fixture = Fixture::new();
     fixture.file("f", b"");
-    let tree = SkillTree::verify(fixture.root()).expect("tree");
+    let tree = fixture.verified();
     let file = &tree.manifest()[1];
     assert_eq!(
         (file.count_or_len, file.content_digest.as_str()),
@@ -315,14 +287,14 @@ fn a02_depth_is_bounded() {
     }
     path.push_str("leaf");
     fixture.file(&path, b"deep");
-    let tree = SkillTree::verify(fixture.root()).expect("depth limit is allowed");
+    let tree = fixture.verified();
     assert!(tree.manifest().iter().any(|e| e.path == path));
 
     // A sibling of the leaf, one directory deeper.
     let deeper = format!("{path}-dir/one-more");
     fixture.file(&deeper, b"too deep");
     assert_eq!(
-        SkillTree::verify(fixture.root()).err(),
+        SkillTree::digest_of(fixture.root()).err(),
         Some(TreeDigestError::LimitExceeded {
             limit: Limit::Depth
         })
@@ -342,9 +314,28 @@ fn a02_a_long_path_is_defined() {
     }
     let full = format!("{path}{long_name}");
     fixture.file(&full, b"long");
-    let tree = SkillTree::verify(fixture.root()).expect("long path verifies");
+    let tree = fixture.verified();
     assert!(tree.manifest().iter().any(|e| e.path == full));
     assert_eq!(tree.read(&full).expect("a long path is readable"), b"long");
+}
+
+/// A-02 on Windows: a name can be 255 UTF-16 code units and more than 255 UTF-8 bytes there.
+/// The limit of the contract is in bytes, so such a name is refused. Each `\u{20ac}` is one
+/// code unit and three bytes. Not run for this pull request: Windows was not available.
+#[cfg(windows)]
+#[test]
+fn a02_a_name_over_the_limit_is_refused() {
+    let fixture = Fixture::new();
+    fixture.file("ok", b"x");
+    let name = "\u{20ac}".repeat(86);
+    assert_eq!(name.len(), 258);
+    fixture.file(&name, b"x");
+    assert_eq!(
+        SkillTree::digest_of(fixture.root()).err(),
+        Some(TreeDigestError::LimitExceeded {
+            limit: Limit::NameBytes
+        })
+    );
 }
 
 /// A-03: the mode is the nine permission bits and nothing else. Every change to one of them
@@ -356,10 +347,7 @@ fn a03_mode_is_the_nine_permission_bits() {
         let fixture = Fixture::new();
         fixture.file("f", b"x");
         fixture.set_mode("f", mode);
-        SkillTree::verify(fixture.root())
-            .expect("tree")
-            .digest()
-            .to_string()
+        fixture.digest()
     };
     let mut seen = BTreeMap::new();
     for mode in [
@@ -388,7 +376,7 @@ fn a03_mode_is_the_nine_permission_bits() {
     let fixture = Fixture::new();
     fixture.file("f", b"x");
     fixture.set_mode("f", 0o1644);
-    let tree = SkillTree::verify(fixture.root()).expect("tree");
+    let tree = fixture.verified();
     assert_eq!(
         tree.manifest()[1].mode,
         0o644,
@@ -396,23 +384,43 @@ fn a03_mode_is_the_nine_permission_bits() {
     );
     // The root and a directory carry a mode as well.
     fixture.set_mode("", 0o700);
-    assert_ne!(
-        SkillTree::verify(fixture.root()).expect("tree").digest(),
-        tree.digest()
-    );
+    assert_ne!(fixture.verified().digest(), tree.digest());
 }
 
-/// A-03: a file that is created with the platform default is normalized, never skipped.
+/// A-03: a file that an application writes without a mode of its own is digested with the
+/// bits the file system gave it. The fixture sets `0644` explicitly, so this test creates the
+/// file as an application does: with the creation mode `0666`, which the umask of the process
+/// masks. The digest follows the mode the file has, under any umask.
 #[cfg(unix)]
 #[test]
 fn a03_the_default_mode_is_normalized() {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let fixture = Fixture::new();
-    fixture.file("f", b"x");
-    let tree = SkillTree::verify(fixture.root()).expect("tree");
-    let mode = tree.manifest()[1].mode;
-    assert_eq!(mode & !0o777, 0, "only the nine bits remain: {mode:o}");
-    // Written by the owner with the usual default umask.
-    assert_eq!(mode, 0o644);
+    let path = fixture.root().join("f");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o666)
+        .open(&path)
+        .expect("create with the default creation mode");
+    std::io::Write::write_all(&mut file, b"x").expect("write");
+    drop(file);
+    let on_disk = std::fs::symlink_metadata(&path)
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    // `0666` as the umasks 022, 002 and 077 leave it.
+    assert!(
+        [0o644, 0o664, 0o600].contains(&on_disk),
+        "mode on disk: {on_disk:o}"
+    );
+    let tree = fixture.verified();
+    assert_eq!(
+        tree.manifest()[1].mode,
+        on_disk,
+        "the digest holds the nine bits the file has"
+    );
 }
 
 /// A-03: a file with no read permission is an error with its kind, not an empty file.
@@ -423,7 +431,7 @@ fn a03_an_unreadable_file_is_an_error_not_empty_content() {
     fixture.file("f", b"secret");
     fixture.set_mode("f", 0o000);
     assert_eq!(
-        SkillTree::verify(fixture.root()).err(),
+        SkillTree::digest_of(fixture.root()).err(),
         Some(TreeDigestError::Io {
             path: "f".to_string(),
             kind: "PermissionDenied".to_string(),
@@ -431,7 +439,7 @@ fn a03_an_unreadable_file_is_an_error_not_empty_content() {
     );
     fixture.set_mode("f", 0o200);
     assert_eq!(
-        SkillTree::verify(fixture.root()).err(),
+        SkillTree::digest_of(fixture.root()).err(),
         Some(TreeDigestError::Io {
             path: "f".to_string(),
             kind: "PermissionDenied".to_string(),
@@ -446,14 +454,14 @@ fn a03_an_unreadable_file_is_an_error_not_empty_content() {
 fn a03_windows_read_only_state_changes_the_digest() {
     let fixture = Fixture::new();
     fixture.file("f", b"x");
-    let writable = SkillTree::verify(fixture.root()).expect("tree");
+    let writable = fixture.verified();
     assert_eq!(writable.manifest()[1].mode, 0o644);
     let mut permissions = std::fs::metadata(fixture.root().join("f"))
         .expect("metadata")
         .permissions();
     permissions.set_readonly(true);
     std::fs::set_permissions(fixture.root().join("f"), permissions).expect("read only");
-    let read_only = SkillTree::verify(fixture.root()).expect("tree");
+    let read_only = fixture.verified();
     assert_eq!(read_only.manifest()[1].mode, 0o444);
     assert_ne!(read_only.digest(), writable.digest());
 }
