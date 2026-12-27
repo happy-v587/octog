@@ -257,25 +257,26 @@ fn set_mode(path: &Path, mode: u32) {
 /// standard error stream, removes the temporary directories of the fixtures and exits. Other
 /// tests of the same binary end with it.
 ///
-/// Enforcement point for the diagnostics: the exit skips every destructor, and the test
-/// harness captures what `eprintln!` writes and discards it. The message is therefore written
-/// to the standard error stream directly, and the temporary directories are removed before the
-/// exit.
+/// Enforcement point for the diagnostics and the removal: the exit skips every destructor, and
+/// the test harness captures what `eprintln!` writes and discards it. The message is therefore
+/// written to the standard error stream directly, and the temporary directories are removed
+/// before the exit. Several tests can reach the time limit together. Only the first thread
+/// that reaches it removes the directories and ends the process: a second thread that found
+/// the registry empty would end the process while the first one is still removing.
 #[cfg(unix)]
 pub fn within_blocking_limit<T: Send>(what: &str, check: impl FnOnce() -> T + Send) -> T {
     use std::io::Write;
-    use std::sync::mpsc;
+    use std::sync::{Once, mpsc};
     use std::time::Duration;
 
     const BLOCKING_LIMIT: Duration = Duration::from_secs(60);
+    /// Set by the one thread that performs the removal and the exit.
+    static ON_TIME_LIMIT: Once = Once::new();
 
-    /// Removes the registered temporary roots. A root that is gone counts as removed.
-    fn remove_temp_roots() -> usize {
-        let roots = std::mem::take(&mut *temp_roots());
-        roots
-            .iter()
-            .filter(|path| fs::remove_dir_all(path).is_ok())
-            .count()
+    fn write_stderr(text: &str) {
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(text.as_bytes());
+        let _ = stderr.flush();
     }
     let (send, receive) = mpsc::channel();
     std::thread::scope(|scope| {
@@ -285,21 +286,24 @@ pub fn within_blocking_limit<T: Send>(what: &str, check: impl FnOnce() -> T + Se
         match receive.recv_timeout(BLOCKING_LIMIT) {
             Ok(value) => value,
             Err(_) => {
-                let message = format!(
-                    "{what} did not return within {BLOCKING_LIMIT:?}: it blocks on a file-system call\n"
-                );
                 // The raw stream: `eprintln!` output is captured by the test harness here.
-                let _ = std::io::stderr().write_all(message.as_bytes());
-                let _ = std::io::stderr().flush();
-                let removed = remove_temp_roots();
-                let _ = std::io::stderr().write_all(
-                    format!(
-                        "removed {} temporary root(s) of the fixtures before exit\n",
-                        removed
-                    )
-                    .as_bytes(),
-                );
-                std::process::exit(101);
+                write_stderr(&format!(
+                    "{what} did not return within {BLOCKING_LIMIT:?}: it blocks on a file-system call\n"
+                ));
+                ON_TIME_LIMIT.call_once(|| {
+                    let roots = std::mem::take(&mut *temp_roots());
+                    let removed = roots
+                        .iter()
+                        .filter(|path| fs::remove_dir_all(path).is_ok())
+                        .count();
+                    write_stderr(&format!(
+                        "removed {removed} of {} registered temporary root(s) of the fixtures before exit\n",
+                        roots.len()
+                    ));
+                    std::process::exit(101);
+                });
+                // The thread that entered the closure ends the process.
+                unreachable!("a thread returned from the time limit")
             }
         }
     })

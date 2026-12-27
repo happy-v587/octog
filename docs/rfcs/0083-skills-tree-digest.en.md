@@ -341,21 +341,17 @@ The tree digest is:
   time.
 - **Alternate data streams** (Windows) and **extended attributes** are not part of the digest.
 
-## Status of the verification
+## Verification status
 
-- **macOS (APFS).** The prototype and its tests pass on macOS.
-- **Linux.** The CI of the pull request ran the tests on Linux, including the test of a name that
-  is not UTF-8, which APFS refuses to create.
-- **Windows: not run.** No test was run on Windows. The code and the tests pass
-  `clippy -D warnings` for the target `x86_64-pc-windows-msvc`. That result was obtained with
-  the four functions of `octog::adapters::skills::paths` that the prototype reuses
-  (`digest_bytes`, `digest_file`, `is_link_metadata`, `validate_relative_path`) replaced by stubs
-  with the same signatures, because the workspace does not build for that target on the machine
-  of the check. The Windows rules (the read-only attribute, the mode mapping, the identity by
-  size and time) and the Windows tests were not run.
+This RFC describes the design. The results of the test runs of the prototype are recorded in the
+description of the RFC PR and not here, because they change with every change to the prototype.
 
-The test evidence, the measurements and the mutation evidence are recorded in the description of
-the RFC PR, not in this document.
+One limit of the proposal as tested belongs here:
+
+- **Windows: not run.** No test was run on Windows. The Windows rules (the read-only attribute,
+  the mode mapping, the identity by size and time) and the Windows tests were not run, because
+  the workspace does not build for a Windows target on the machine where the prototype was
+  verified.
 
 # Drawbacks
 

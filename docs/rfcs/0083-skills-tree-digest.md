@@ -244,11 +244,11 @@ scripts/deploy.sh  0755  "#!/bin/sh\necho deploy\n"
 
 ## 验证状态
 
-- **macOS（APFS）。** 原型及其测试在 macOS 上通过。
-- **Linux。** 拉取请求的 CI 在 Linux 上运行了这些测试，其中包括不是 UTF-8 的名称的测试；APFS 拒绝创建该测试所用的名称。
-- **Windows：未运行。** 没有任何测试在 Windows 上运行。代码和测试在目标 `x86_64-pc-windows-msvc` 上通过 `clippy -D warnings`。该结果是在把原型复用的 `octog::adapters::skills::paths` 中的四个函数（`digest_bytes`、`digest_file`、`is_link_metadata`、`validate_relative_path`）替换为签名相同的替身之后得到的，因为在执行检查的机器上，工作区无法为该目标构建。Windows 上的规则（只读属性、权限位映射、按大小和时间确定对象标识）和 Windows 测试都没有运行。
+本 RFC 描述设计。原型各次测试运行的结果记录在 RFC 拉取请求的描述中，不记录在这里，因为原型每次改动之后这些结果都会变化。
 
-测试证据、测量结果和变异验证记录在 RFC 拉取请求的描述中，不记录在本文档中。
+提案在验证中的一项限制属于本文档：
+
+- **Windows：未运行。** 没有任何测试在 Windows 上运行。Windows 上的规则（只读属性、权限位映射、按大小和时间确定对象标识）和 Windows 测试都没有运行，因为在验证原型的那台机器上，工作区无法为 Windows 目标构建。
 
 # Drawbacks
 
