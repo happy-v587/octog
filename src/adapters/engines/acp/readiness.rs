@@ -9,7 +9,6 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -242,98 +241,59 @@ impl BridgeArtifact {
     }
 }
 
-/// Each source must be enumerated even when known to be empty.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Source {
-    /// Tools embedded in the bridge.
-    Native,
-    /// Tools available through lazy discovery.
-    Lazy,
-    /// Effective MCP tools.
-    Mcp,
-    /// Plugin-provided tools.
-    Plugin,
-    /// Delegated operations.
-    Delegation,
-    /// The octog internal tool registry.
-    Governed,
-}
+pub use crate::contracts::readiness::{Capability, Effect, Source, Surface, SurfaceState};
 
-/// Unclassified side effects have no admissible representation.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Effect {
-    /// No external side effect.
-    ReadOnly,
-    /// Mutates durable orchestration state, such as consuming inbox entries.
-    StateMutation,
-    /// May write files.
-    Filesystem,
-    /// May invoke or control a process.
-    Process,
-    /// May transmit data.
-    Network,
-    /// May start or coordinate work elsewhere.
-    Delegation,
-}
-
-/// One classified tool in effective launch order.
-#[derive(Serialize)]
-pub struct Capability<'a> {
-    /// Exact tool identifier.
-    pub name: &'a str,
-    /// Side-effect classification required by the probe.
-    pub effect: Effect,
-}
-
-/// Preserve both source and tool order. Every registered octog tool must be
-/// accounted for, including its effective permissions and scopes. This function
-/// computes a digest only. It cannot turn a supplied inventory into evidence.
-pub fn tool_surface_digest(
-    registry: &InternalToolRegistry,
-    groups: &[(Source, &[Capability<'_>])],
-) -> Result<String, ReadinessReason> {
-    let mut sources = BTreeSet::new();
-    let mut names = BTreeSet::new();
+/// The governed group octog computes itself from the live registry. Every
+/// registered tool must be accounted for, including its effective permissions
+/// and scopes; an unclassified side effect has no admissible representation.
+pub fn governed_group(registry: &InternalToolRegistry) -> Result<Vec<Value>, ReadinessReason> {
     let mut governed = Vec::new();
-    for &(source, tools) in groups {
-        if !sources.insert(source) || (source == Source::Native && tools.is_empty()) {
+    for spec in registry.list() {
+        if spec.side_effect == SideEffect::Unknown {
             return Err(AttestationFailed);
         }
-        for tool in tools {
-            if tool.name.trim().is_empty() || !names.insert(tool.name) {
-                return Err(AttestationFailed);
-            }
-            if source == Source::Governed {
-                let spec = registry.get(tool.name).ok_or(AttestationFailed)?;
-                if spec.side_effect == SideEffect::Unknown
-                    || (spec.side_effect == SideEffect::None) != (tool.effect == Effect::ReadOnly)
-                {
-                    return Err(AttestationFailed);
-                }
-                let track = match spec.track_scope {
-                    TrackScope::Both => "both",
-                    TrackScope::ChatOnly => "chat",
-                    TrackScope::TaskOnly => "task",
-                };
-                governed.push(json!({"name":spec.name, "description":spec.description,
-                    "track":track, "permission":spec.permission_level, "scopes":spec.required_scopes}));
-            }
-        }
+        let track = match spec.track_scope {
+            TrackScope::Both => "both",
+            TrackScope::ChatOnly => "chat",
+            TrackScope::TaskOnly => "task",
+        };
+        governed.push(json!({"name":spec.name, "description":spec.description,
+            "track":track, "permission":spec.permission_level, "scopes":spec.required_scopes}));
     }
-    let required = [
-        Source::Native,
-        Source::Lazy,
-        Source::Mcp,
-        Source::Plugin,
-        Source::Delegation,
-        Source::Governed,
-    ];
-    if !required.iter().all(|source| sources.contains(source)) || governed.len() != registry.len() {
+    Ok(governed)
+}
+
+/// Recompute the surface digest from a persisted surface and the live
+/// registry. The record's `Governed` entry is a comparison baseline only:
+/// the digest is built from octog's own computation, and the baseline must
+/// equal it field by field or the record is refused. A missing source, a
+/// duplicate name across sources or an empty name is refused.
+pub fn tool_surface_digest(
+    registry: &InternalToolRegistry,
+    surface: &Surface,
+) -> Result<String, ReadinessReason> {
+    if !surface.complete() {
         return Err(AttestationFailed);
     }
+    let mut names = BTreeSet::new();
+    let mut observed = BTreeMap::new();
+    for (source, state) in surface.iter() {
+        if let SurfaceState::Probed(tools) = state {
+            for tool in tools {
+                if tool.name.trim().is_empty() || !names.insert(tool.name.clone()) {
+                    return Err(AttestationFailed);
+                }
+            }
+        }
+        observed.insert(
+            *source,
+            serde_json::to_value(state).map_err(|_| AttestationFailed)?,
+        );
+    }
+    let governed = governed_group(registry)?;
+    // The governed group never enters the record. It is bound through the
+    // digest only, so a registry change invalidates every prior record.
     Ok(canonical_sha256(
-        &json!({"surface":groups, "registry":governed}),
+        &json!({"surface": observed, "registry": governed}),
     ))
 }
