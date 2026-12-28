@@ -13,7 +13,7 @@ workers.
 ## Changes against upstream
 
 | Surface | Change |
-| --- | --- | --- |
+| --- | --- |
 | Worker roster | Removed `agy`, `cursor`, `hermes`, `opencode`, and `pi` from `agents/`, `tools.agents`, the prompt, and the skills |
 | `executor.config.yolo`, `executor.config.permission_mode` | Removed from the two remaining workers |
 | `os_env.type`, `os_env.sandbox` (every depth) | Removed; `os_env` keeps only `cwd` |
