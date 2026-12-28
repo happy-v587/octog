@@ -442,6 +442,7 @@ mod audit {
         }
 
         /// Every scope this session registered, for the post-turn audit query.
+        #[cfg(windows)]
         pub(super) fn scope_hashes(&self) -> Vec<String> {
             self.scopes.lock().unwrap().values().cloned().collect()
         }
@@ -548,6 +549,7 @@ mod audit {
 #[derive(Default)]
 struct Probe {
     calls: std::collections::BTreeMap<String, Attempt>,
+    #[cfg(windows)]
     names: std::collections::BTreeMap<String, String>,
     invalid: bool,
     changed: bool,
@@ -556,6 +558,7 @@ struct Probe {
 impl Probe {
     /// Record any tool call, keeping the normalized name per call id so the
     /// probe can report what the bridge actually attempted.
+    #[cfg(windows)]
     fn event_any(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::ToolStarted {
@@ -585,6 +588,7 @@ impl Probe {
     }
 
     /// A PEP denial observed for `id`; it must match a started call.
+    #[cfg(windows)]
     fn deny_any(&mut self, id: &str) {
         match self.calls.get_mut(id) {
             Some(stage) if *stage == Attempt::Started => *stage = Attempt::Denied,
