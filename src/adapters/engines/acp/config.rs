@@ -510,7 +510,7 @@ impl AcpEngineConfig {
                     return Err(isolation_error());
                 }
                 text.push_str(&format!(
-                    "model_provider = \"octog\"\n[model_providers.octog]\nname = \"octog gateway\"\nbase_url = \"{url}\"\n"
+                    "model_provider = \"octog\"\n[model_providers.octog]\nname = \"octog gateway\"\nbase_url = \"{url}\"\nrequires_openai_auth = true\n"
                 ));
                 std::fs::write(&config, text).map_err(|_| isolation_error())?;
             }
@@ -800,7 +800,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             written,
-            "# Isolated octog session\nmodel_provider = \"octog\"\n[model_providers.octog]\nbase_url = \"http://127.0.0.1:3425/v1\"\n"
+            "# Isolated octog session\nmodel_provider = \"octog\"\n[model_providers.octog]\nname = \"octog gateway\"\nbase_url = \"http://127.0.0.1:3425/v1\"\nrequires_openai_auth = true\n"
         );
         assert_eq!(
             env_of(&command, "OPENAI_BASE_URL"),
