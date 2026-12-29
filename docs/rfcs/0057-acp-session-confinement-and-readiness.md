@@ -139,8 +139,11 @@ ACP 中模式 id 是字符串。`PermissionMode::Default -> "default"`（claude�
 验收运行是把探针 PASS 变成 `probe_ok` 的唯一来源。证据记录由 octog 持有，存放在 octog 数据目录的
 `readiness/brain-probe/<bridge-id>/<exact-bridge-version>.json`。记录必须绑定 `bridge_id`、
 `bridge_version`、`artifact_digest`、`tool_surface_digest`、`probe_suite_version`、`result` 以及探针事件记录
-的不可变路径。`artifact_digest` 覆盖将要执行的完整已解析桥产物（可执行文件或包 bundle，使用仓库既有的
-规范内容摘要规则）；`tool_surface_digest` 覆盖第 2 步的有序能力清单。记录使用仓库既有的 Canonical JSON
+的不可变路径。`artifact_digest` 覆盖将要执行的**完整执行产物链**，而不只是 ACP 桥包本身：桥 package、
+它委托的 SDK / app-server、实际执行的 native agent binary，以及影响工具注入的运行时组件（Node 运行时、
+平台专属可选依赖包）。任一关键产物无法稳定解析或摘要，就不得记录 PASS。octog 对已解析 `node_modules`
+树中除 npm `.bin` 启动器 shim 之外的每个文件逐个摘要，平台 binary 作为可选依赖位于同一棵树内，因此已被
+覆盖（使用仓库既有的规范内容摘要规则）；`tool_surface_digest` 覆盖第 2 步的有序能力清单。记录使用仓库既有的 Canonical JSON
 与摘要约定。`bridge_id` 是稳定的 preset 或插件 harness id；exact version 是 launcher 提供的同一身份，
 不得使用前缀。
 
@@ -165,13 +168,25 @@ cwd、`settingSources`、MCP 挂载、模式等启动配置，计算时剔除 `_
 - `launch_digest`：对请求中 `launchDigest` 的原样回显，不一致即拒绝；
 - `sources`：`native`、`lazy`、`mcp`、`plugin`、`delegation` 五个来源各恰好一项，值为
   `{"complete": [{"name", "effect"}, ...]}` 或 `"incomplete"`。清单必须是当前会话的实际有效集合，而非静态
-  超集或配置意图；bridge 应从交给底层运行时的同一份清单派生。`incomplete` 表示无法枚举，**禁止**用空列表
-  代替未知。
+  超集或配置意图；bridge **必须**从交给底层运行时的同一份不可变清单派生，使注入与清单无法漂移。
+  `incomplete` 表示无法枚举，**禁止**用空列表代替未知。
+
+octog 的验证边界：它能证明清单绑定到它独立解析的身份与它实际发出的启动配置，并与验收记录一致；但无法从
+外部证明 bridge 的注入路径用的是同一份清单——该保证是 bridge 内部的结构性约束，也是 bridge 应答只有与
+已记录的探针合在一起才算证据的原因。任何由 bridge 出具的"注入证明"只是把同一份信任上移一层，octog 不
+消费它；bridge 若无法从注入路径派生清单，对应来源只能是 `incomplete`，而不是猜测。
 
 octog 在 admission 时的处理：没有 `_meta.octog`、版本不符、来源缺失/多余、任一来源 `incomplete`、身份或
 `launch_digest` 不匹配、清单转换后的 surface 与验收记录不一致（多出或遗漏任一能力），均映射为
 `attestation-failed`，且发生在任何 prompt 发出之前。当前两个 pinned bridge 均未应答该契约，因此 `native`、
 `lazy`、`delegation` 仍为 `not_enumerated`，brain readiness 维持 BLOCKED；bridge 侧实现属于上游工作。
+
+**清单的时间边界。** 清单是 admission 时（`session/new` 应答）的**静态快照**，octog 只在该时刻校验一次，不感知
+turn 内的能力面变化。若 bridge 会在会话中动态发现或增减能力（例如 `ToolSearch` 之后的 lazy 工具、子 agent
+或动态工作流带来的 delegation 能力），它**必须**把受影响来源标为 `incomplete`，否则 octog 会在不知情的
+情况下沿用一份已经过期的 surface。按能力面 generation 更新清单、并在每次工具调用前比对，属于 bridge 侧
+的后续契约；在它落地之前，任何声明支持动态发现的来源都只能是 `incomplete`。octog 自己的 fail-closed
+规则不因此放宽：没有 bridge 应答，就没有 PASS。
 
 ## 配置隔离证据
 
