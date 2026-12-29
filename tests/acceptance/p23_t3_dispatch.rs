@@ -258,6 +258,12 @@ async fn r02_explore_dispatch_is_narrowed_and_parks_the_root() {
             purpose, "explore",
             "the child runs under the requested purpose"
         );
+        launch_reserved_child(&fx, &root, &children[0]).await;
+        assert_eq!(
+            status(&fx, &children[0]).await,
+            TaskStatus::Running,
+            "the scheduler-side reservation moves the child to Running"
+        );
         assert_eq!(
             scalar(
                 &fx,
@@ -341,6 +347,75 @@ async fn wait_for_root(fx: &Fixture) -> String {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("no root task was bound");
+}
+
+/// Stands in for the scheduler half of `spawn_worker`: reserves the launch dispatch and
+/// records worker evidence through the production repository, exactly as a real launch
+/// does, without starting a process. This is what moves the child `Queued -> Running`.
+async fn launch_reserved_child(fx: &Fixture, root: &str, child: &str) {
+    use octog::contracts::orchestration::{
+        DispatchRecord, FencedWrite, ProcessEvidence, SubTaskRepository,
+    };
+    let repo = octog::adapters::storage::sqlite::orchestration::SqliteSubTaskRepository::new(
+        fx.pool.clone(),
+    );
+    let parent_attempt: String = sqlx::query_scalar(
+        "SELECT parent_attempt_id FROM subtasks WHERE task_id = ? AND parent_task_id = ?",
+    )
+    .bind(child)
+    .bind(root)
+    .fetch_one(&fx.pool)
+    .await
+    .expect("lineage");
+    // The fixture's worker peer runs on `codex-native` (WORKER_YAML).
+    let agent_harness = "codex-native".to_string();
+    let operation = octog::contracts::models::OperationId::new(format!("dispatch-{child}-1"));
+    let session = format!("child-{child}");
+    // `spawn_worker` fences the launch with the clock, so the launch is always the newest
+    // dispatch of the child; `complete_child` resolves that one.
+    let token = now_millis().saturating_add(1);
+    let dispatch = repo
+        .reserve_dispatch(
+            DispatchRecord {
+                operation_id: operation.clone(),
+                parent_task_id: octog::contracts::models::TaskId::new(root),
+                parent_attempt_id: octog::contracts::models::AttemptId::new(parent_attempt),
+                child_task_id: octog::contracts::models::TaskId::new(child),
+                session_id: session.clone(),
+                engine_id: agent_harness,
+                fencing_token: token,
+                seq: 0,
+            },
+            session,
+            "codex-native".to_string(),
+            6,
+            now_millis(),
+        )
+        .await
+        .expect("reserve launch dispatch");
+    let dispatch = dispatch.dispatch;
+    let committed = repo
+        .record_worker_evidence(
+            &operation,
+            dispatch.fencing_token,
+            ProcessEvidence {
+                operation_id: operation.clone(),
+                pid: 4242,
+                process_start: "start".to_string(),
+                tree_snapshot: "[]".to_string(),
+                recorded_at_millis: now_millis(),
+            },
+        )
+        .await
+        .expect("worker evidence");
+    assert_eq!(committed, FencedWrite::Committed);
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 async fn wait_status(fx: &Fixture, id: &str, expected: TaskStatus) {
