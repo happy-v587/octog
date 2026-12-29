@@ -60,6 +60,7 @@ impl WorkerLauncher for ScriptedLauncher {
 }
 
 const ROOT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
+const ROOT_SHORT_TIMEOUT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nguardrails:\n  ask_timeout: 1\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
 const WORKER_YAML: &str = "spec_version: 1\nname: worker\ndescription: worker\nexecutor:\n  type: acp\n  config:\n    harness: codex-native\nprompt: worker\nos_env:\n  cwd: .\n";
 
 fn tool_call(id: &str, name: &str, arguments: &str) -> String {
@@ -91,10 +92,14 @@ struct Fixture {
 }
 
 async fn fixture(replies: Vec<Reply>) -> Fixture {
+    fixture_with_root(replies, ROOT_YAML).await
+}
+
+async fn fixture_with_root(replies: Vec<Reply>, root_yaml: &str) -> Fixture {
     let agents = tempfile::TempDir::new().expect("agent dir");
     let peers = agents.path().join("agents");
     std::fs::create_dir_all(peers.join("worker")).expect("mkdir");
-    std::fs::write(agents.path().join("config.yaml"), ROOT_YAML).expect("root yaml");
+    std::fs::write(agents.path().join("config.yaml"), root_yaml).expect("root yaml");
     std::fs::write(peers.join("worker/config.yaml"), WORKER_YAML).expect("worker yaml");
     let agent_dir = agents.path().display().to_string().replace('\\', "/");
     let yaml = format!(
@@ -392,4 +397,86 @@ async fn wait_status(fx: &Fixture, id: &str, expected: TaskStatus) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("task {id} never reached {expected:?}");
+}
+
+/// R-06 / R-08: the run path enforces the persisted wait deadline without a separately
+/// started watchdog. A child that never completes parks the root, then times it out to
+/// `NeedsHumanCheck` and leaves it there for restart reconciliation.
+#[tokio::test]
+async fn r06_root_wait_deadline_times_out_without_a_watchdog() {
+    let fx = fixture_with_root(
+        vec![
+            Reply::Sse(vec![tool_call(
+                "c1",
+                tool_names::SESSION_SEND,
+                r#"{"agent":"worker","title":"explore-ci-flake","message":"look","purpose":"explore"}"#,
+            )]),
+            Reply::Sse(vec![text("dispatched")]),
+        ],
+        ROOT_SHORT_TIMEOUT_YAML,
+    )
+    .await;
+    let (composition, _orchestration) = compose(&fx, true).await;
+    let outcome = run_root(
+        &composition,
+        brain_options(),
+        "locate sample_total",
+        CancellationToken::new(),
+    )
+    .await
+    .expect("run");
+    let RunOutcome::Blocked { task_id, reason } = outcome else {
+        panic!("an uncompleted child is reported as blocked");
+    };
+    assert_eq!(reason, "root wait timed out");
+    assert_eq!(
+        status(&fx, task_id.as_str()).await,
+        TaskStatus::NeedsHumanCheck
+    );
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM parent_waits WHERE parent_task_id = ?",
+            task_id.as_str()
+        )
+        .await,
+        0,
+        "the timed-out wait is no longer live"
+    );
+}
+
+/// R-02: a purpose denial is audited as governed PEP evidence before the refusal returns.
+#[tokio::test]
+async fn r02_purpose_denial_is_audited_as_denied_by_pep() {
+    let fx = fixture(vec![Reply::Sse(vec![tool_call(
+        "c1",
+        tool_names::SESSION_SEND,
+        r#"{"agent":"worker","title":"explore-ci-flake","message":"look","purpose":"unknown"}"#,
+    )])])
+    .await;
+    let (composition, _orchestration) = compose(&fx, true).await;
+    let root = wait_for_root(&fx).await;
+    let outcome = run_root(
+        &composition,
+        brain_options(),
+        "locate sample_total",
+        CancellationToken::new(),
+    )
+    .await
+    .expect("run");
+    let RunOutcome::Failed { task_id, reason } = outcome else {
+        panic!("a failed dispatch aborts the brain turn");
+    };
+    assert_eq!(task_id.expect("task").as_str(), root);
+    assert!(reason.contains("unknown dispatch purpose"), "{reason}");
+    assert_eq!(
+        scalar(&fx, "SELECT COUNT(*) FROM permission_denials WHERE source = 'governed' AND exit_class = 'DENIED_BY_PEP'").await,
+        1,
+        "the purpose refusal is persisted as PEP evidence"
+    );
+    assert_eq!(
+        scalar(&fx, "SELECT COUNT(*) FROM operations WHERE tool_name = 'sys_session_send' AND status = 'Failed'").await,
+        1,
+        "the governed operation terminal row remains"
+    );
 }

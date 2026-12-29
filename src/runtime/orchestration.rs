@@ -29,8 +29,9 @@ use crate::contracts::orchestration::{
     WorkerLauncher, WorktreeBaseline, WorktreeBaselineRepository,
 };
 use crate::contracts::ports::{
-    CancellationDispatch, StoredTaskEvent, TaskRecord, TaskRepository, TaskTransition,
-    ToolCallOutcome, ToolCallRequest, ToolExecutor,
+    CancellationDispatch, DenialExit, DenialSource, PermissionDenial, StoredTaskEvent, TaskRecord,
+    TaskRepository, TaskTransition, ToolCallOutcome, ToolCallRequest, ToolExecutor,
+    ToolOperationLedger,
 };
 use crate::kernel::policy_scope::current_tool_scope;
 
@@ -72,6 +73,10 @@ pub struct SubTaskOrchestrator<S, I, W, T> {
     /// bound to a Task/Attempt the first time that Attempt dispatches. `None` when the
     /// operator declared none: no dispatch is allowed (fail-closed).
     operator_grant: Option<OperatorGrant>,
+    /// Optional ledger used to audit dispatch purpose refusals as PEP decisions. The
+    /// `octog run` wiring installs the same `operations` ledger as the governed executor;
+    /// library callers without it keep the orchestrator refusal behaviour unchanged.
+    denial_ledger: Option<Arc<dyn ToolOperationLedger>>,
     clock: Clock,
     quota_limit: u32,
     ask_timeout_millis: u64,
@@ -115,6 +120,7 @@ impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T> {
             auth,
             harnesses: None,
             operator_grant: None,
+            denial_ledger: None,
             worktrees,
             launcher,
             baselines,
@@ -164,6 +170,12 @@ impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T> {
     #[must_use]
     pub fn with_operator_grant(mut self, grant: OperatorGrant) -> Self {
         self.operator_grant = Some(grant);
+        self
+    }
+
+    /// Audits dispatch purpose refusals through the governed permission-denial ledger.
+    pub fn with_denial_ledger(mut self, ledger: Arc<dyn ToolOperationLedger>) -> Self {
+        self.denial_ledger = Some(ledger);
         self
     }
 
@@ -525,6 +537,23 @@ enum CancelOrigin {
     Descendant,
 }
 
+/// Why an Attempt could not obtain a dispatch purpose authorization.
+enum AuthorizedPurposeError {
+    /// Authorization state could not be read, bound, or decided.
+    Storage(crate::contracts::errors::StorageError),
+    /// The bound standing authorization does not cover the requested purpose.
+    PurposeNotCovered {
+        /// The requested purpose.
+        purpose: String,
+    },
+}
+
+impl From<crate::contracts::errors::StorageError> for AuthorizedPurposeError {
+    fn from(error: crate::contracts::errors::StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
 #[async_trait]
 impl<S, I, W, T> crate::runtime::task_manager::TaskCancellation for SubTaskOrchestrator<S, I, W, T>
 where
@@ -631,7 +660,13 @@ where
         };
         let purpose = self
             .authorized_purpose(parent, &request.agent, tool_names::SESSION_SEND, requested)
-            .await?;
+            .await
+            .map_err(|error| match error {
+                AuthorizedPurposeError::Storage(error) => SendRefusal::Storage(error),
+                AuthorizedPurposeError::PurposeNotCovered { purpose } => {
+                    SendRefusal::PurposeNotCovered { purpose }
+                }
+            })?;
         let lineage = SubTaskLineage {
             task_id: self.child_task_id(&parent.task_id, &title).await?,
             parent_task_id: parent.task_id.clone(),
@@ -697,7 +732,15 @@ where
         }
         let purpose = self
             .authorized_purpose(parent, &request.agent, tool_names::SESSION_CREATE, None)
-            .await?;
+            .await
+            .map_err(|error| match error {
+                AuthorizedPurposeError::Storage(error) => ToolRefusal::Storage(error),
+                AuthorizedPurposeError::PurposeNotCovered { .. } => ToolRefusal::Storage(
+                    crate::contracts::errors::StorageError::PreconditionFailed {
+                        reason: "create dispatch purpose is not covered".to_string(),
+                    },
+                ),
+            })?;
         let created = self
             .subtasks
             .create_child(CreateChildRequest {
@@ -1177,8 +1220,11 @@ where
         agent: &str,
         tool: &str,
         requested: Option<Purpose>,
-    ) -> Result<Purpose, crate::contracts::errors::StorageError> {
-        let caller = self.caller_purpose(parent).await?;
+    ) -> Result<Purpose, AuthorizedPurposeError> {
+        let caller = self
+            .caller_purpose(parent)
+            .await
+            .map_err(AuthorizedPurposeError::Storage)?;
         let now = (self.clock)();
         // Issuance scope (RFC §2.3 item 1): the grant is bound to this Task/Attempt the
         // first time the Attempt dispatches, recording the issuance context. `bind` is
@@ -1202,15 +1248,18 @@ where
                 expires_at_millis: now.saturating_add(grant.ttl_millis),
             };
             self.auth.bind(bundle).await.map_err(|refusal| {
-                crate::contracts::errors::StorageError::PreconditionFailed {
-                    reason: refusal.to_string(),
-                }
+                AuthorizedPurposeError::Storage(
+                    crate::contracts::errors::StorageError::PreconditionFailed {
+                        reason: refusal.to_string(),
+                    },
+                )
             })?;
         }
         match self
             .auth
             .decide(&parent.task_id, &parent.attempt_id, caller, tool, true, now)
-            .await?
+            .await
+            .map_err(AuthorizedPurposeError::Storage)?
         {
             AuthorizationDecision::Allowed => {
                 let _ = agent;
@@ -1233,11 +1282,8 @@ where
                         if covered {
                             Ok(purpose)
                         } else {
-                            Err(crate::contracts::errors::StorageError::PreconditionFailed {
-                                reason: SendRefusal::PurposeNotCovered {
-                                    purpose: purpose.as_str().to_string(),
-                                }
-                                .to_string(),
+                            Err(AuthorizedPurposeError::PurposeNotCovered {
+                                purpose: purpose.as_str().to_string(),
                             })
                         }
                     }
@@ -1245,11 +1291,13 @@ where
             }
             AuthorizationDecision::Denied { .. } => {
                 let _ = agent;
-                Err(crate::contracts::errors::StorageError::PreconditionFailed {
-                    reason: format!(
-                        "{tool} denied: no standing authorization covers it for this Attempt"
-                    ),
-                })
+                Err(AuthorizedPurposeError::Storage(
+                    crate::contracts::errors::StorageError::PreconditionFailed {
+                        reason: format!(
+                            "{tool} denied: no standing authorization covers it for this Attempt"
+                        ),
+                    },
+                ))
             }
         }
     }
@@ -1443,16 +1491,28 @@ where
     }
 
     /// Waits until a parked root leaves `WaitingChildren` (a child woke it, or it was
-    /// cancelled / timed out). Returns the status observed.
+    /// cancelled / timed out). Enforces the persisted wait deadline itself, so a run does not
+    /// require a separately started watchdog service. On deadline cancellation, the parked
+    /// root is left in `WaitingChildren` for restart reconciliation. Returns the status
+    /// observed.
     pub async fn await_wake(
         &self,
         root: &ToolExecutionIdentity,
         cancellation: tokio_util::sync::CancellationToken,
     ) -> Result<TaskStatus, crate::contracts::errors::StorageError> {
+        let deadline = self
+            .waits
+            .wait(&root.task_id)
+            .await?
+            .map(|wait| wait.deadline_millis);
         loop {
             let status = self.tasks.get(&root.task_id).await?.status;
             if status != TaskStatus::WaitingChildren {
                 return Ok(status);
+            }
+            if deadline.is_some_and(|deadline| (self.clock)() >= deadline) {
+                let _ = self.waits.time_out(&root.task_id, (self.clock)()).await?;
+                return Ok(self.tasks.get(&root.task_id).await?.status);
             }
             tokio::select! {
                 biased;
@@ -2077,6 +2137,37 @@ where
         let Some(scope) = current_tool_scope() else {
             return Err(ToolError::LedgerBindingUnavailable { tool });
         };
+        let purpose_denial =
+            async |orchestrator: &Self, request: &ToolCallRequest, refusal: SendRefusal| {
+                if let Some(ledger) = &orchestrator.denial_ledger {
+                    let row = PermissionDenial {
+                        source: DenialSource::Governed,
+                        scope_hash: crate::runtime::tool_ledger::canonical_scope_hash(&scope),
+                        session_hash: crate::runtime::tool_ledger::canonical_session_hash(&scope),
+                        call_hash: Some(crate::kernel::json_digest::canonical_sha256(
+                            &serde_json::json!(request.call_id),
+                        )),
+                        tool_hash: crate::kernel::json_digest::canonical_sha256(
+                            &serde_json::json!(request.normalized_name),
+                        ),
+                        input_hash: crate::runtime::tool_ledger::canonical_input_hash(
+                            &request.arguments_json,
+                        ),
+                        exit: DenialExit::DeniedByPep,
+                        timestamp_millis: (orchestrator.clock)(),
+                    };
+                    if ledger.append_permission_denial(row).await.is_err() {
+                        return Err(ToolError::Failed {
+                            tool: request.normalized_name.clone(),
+                            reason: "permission audit unavailable".to_string(),
+                        });
+                    }
+                }
+                Ok(ToolCallOutcome {
+                    ok: false,
+                    output_json: serde_json::json!({ "error": refusal.to_string() }).to_string(),
+                })
+            };
         let identity = ToolExecutionIdentity {
             task_id: scope.task_id.clone(),
             attempt_id: scope.attempt_id.clone(),
@@ -2106,6 +2197,11 @@ where
                         ok: true,
                         output_json: serde_json::to_string(&result).unwrap_or_default(),
                     }),
+                    Err(
+                        refusal @ (SendRefusal::InvalidPurpose { .. }
+                        | SendRefusal::ImplementNotAdmitted
+                        | SendRefusal::PurposeNotCovered { .. }),
+                    ) => purpose_denial(self, request, refusal).await,
                     Err(SendRefusal::Storage(error))
                     | Err(SendRefusal::Refused(CreateChildRefusal::Storage(error))) => {
                         Err(ToolError::Failed {

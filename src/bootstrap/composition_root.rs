@@ -1202,6 +1202,13 @@ pub enum RunOutcome {
         /// Sanitized reason (no prompt or model output).
         reason: String,
     },
+    /// The wait deadline expired; the parked root is left in `NeedsHumanCheck`.
+    Blocked {
+        /// The root Task id.
+        task_id: crate::contracts::models::TaskId,
+        /// Sanitized reason (no prompt or model output).
+        reason: String,
+    },
 }
 
 /// Drives one `octog run` to completion through the production composition.
@@ -1421,9 +1428,7 @@ async fn finish_unparked(
 ) -> Result<RunOutcome, StorageError> {
     let reason = match status {
         TaskStatus::WaitingChildren => "cancelled while waiting for children".to_string(),
-        TaskStatus::NeedsHumanCheck => {
-            "wait deadline expired; root needs a human check".to_string()
-        }
+        TaskStatus::NeedsHumanCheck => "root wait timed out".to_string(),
         TaskStatus::Queued => "root was woken but its attempt could not be reopened".to_string(),
         other => format!("root left the wait as {other:?}"),
     };
@@ -1432,10 +1437,17 @@ async fn finish_unparked(
             .fail_root(&root.task_id, "run_unparked")
             .await?;
     }
-    Ok(RunOutcome::Failed {
-        task_id: Some(root.task_id.clone()),
-        reason,
-    })
+    if status == TaskStatus::NeedsHumanCheck {
+        Ok(RunOutcome::Blocked {
+            task_id: root.task_id.clone(),
+            reason,
+        })
+    } else {
+        Ok(RunOutcome::Failed {
+            task_id: Some(root.task_id.clone()),
+            reason,
+        })
+    }
 }
 
 /// The first word of a turn error, which is the `AgentError` variant name. Only the class
@@ -1708,7 +1720,9 @@ async fn build_persistent_with_registry(
     if let Some(harnesses) = run_admission {
         orchestration = orchestration.with_run_admission(harnesses);
     }
-    let orchestration = Arc::new(orchestration);
+    let orchestration = Arc::new(
+        orchestration.with_denial_ledger(Arc::new(SqliteOperationLedger::new(pool.clone()))),
+    );
     let upstream = Arc::new(SystemToolRouter::new(
         orchestration.clone(),
         Arc::new(McpToolProxy::new(governance.mcp_servers().to_vec())),

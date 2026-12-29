@@ -160,6 +160,17 @@ fn run_admitted(root: &std::path::Path, goal: &str, report: RunReport) -> ExitCo
             eprintln!("Run failed ({task}): {reason}");
             ExitCode::FAILURE
         }
+        Ok(RunOutcome::Blocked { task_id, reason }) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "task_id": task_id.as_str(),
+                    "status": "needs-human-check",
+                    "reason": reason
+                })
+            );
+            ExitCode::FAILURE
+        }
         Err(error) => {
             eprintln!("Run failed: {error}");
             ExitCode::FAILURE

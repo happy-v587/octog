@@ -152,14 +152,11 @@ impl GovernedState {
     ) -> ToolError {
         let row = PermissionDenial {
             source: DenialSource::Governed,
-            scope_hash: canonical_sha256(&serde_json::json!([
-                scope.task_id.as_str(),
-                scope.attempt_id.as_str()
-            ])),
-            session_hash: canonical_sha256(&serde_json::json!(scope.session_id.as_str())),
+            scope_hash: canonical_scope_hash(scope),
+            session_hash: canonical_session_hash(scope),
             call_hash: Some(canonical_sha256(&serde_json::json!(request.call_id))),
             tool_hash: canonical_sha256(&serde_json::json!(request.normalized_name)),
-            input_hash: input_hash(&request.arguments_json),
+            input_hash: canonical_input_hash(&request.arguments_json),
             exit,
             timestamp_millis: (self.clock)(),
         };
@@ -471,6 +468,21 @@ fn record(
         error,
         output_json,
     });
+}
+
+pub(crate) fn canonical_scope_hash(scope: &ToolExecutionScope) -> String {
+    canonical_sha256(&serde_json::json!([
+        scope.task_id.as_str(),
+        scope.attempt_id.as_str()
+    ]))
+}
+
+pub(crate) fn canonical_session_hash(scope: &ToolExecutionScope) -> String {
+    canonical_sha256(&serde_json::json!(scope.session_id.as_str()))
+}
+
+pub(crate) fn canonical_input_hash(arguments_json: &str) -> String {
+    canonical_sha256(&serde_json::json!(arguments_json))
 }
 
 fn mcp_server_of(normalized_tool_name: &str) -> Option<String> {
