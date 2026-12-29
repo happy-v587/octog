@@ -68,7 +68,7 @@ use crate::contracts::harness::{PluginLoadResult, ReadinessReason, ReadinessStat
 use crate::contracts::models::TaskStatus;
 use crate::contracts::notices::NoticeRepository;
 use crate::contracts::orchestration::{
-    AgentResolver, ChildWorktrees, LaunchCommand, WorkerLauncher,
+    AgentResolver, ChildWorktrees, LaunchCommand, ParkOutcome, WakeOutcome, WorkerLauncher,
 };
 use crate::contracts::ports::{
     AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions, SessionRole,
@@ -1306,16 +1306,38 @@ pub async fn run_root(
         )
         .await;
     }
-    orchestration.park_root(&root).await?;
+    let parked = orchestration.park_root(&root).await?;
+    if parked != ParkOutcome::Parked {
+        // The root did not park (a child already moved it, or it is no longer `Running`):
+        // never wait on it.
+        let status = orchestration
+            .await_wake(&root, cancellation.clone())
+            .await?;
+        return finish_unparked(&orchestration, &root, status).await;
+    }
+    // Close the park / completion race: a child that finished before the park delivered
+    // its entry to a `Running` root and so never woke it.
+    if orchestration.reconcile_wake(&root).await? == WakeOutcome::Woken {
+        let resumed = orchestration
+            .rewake_root(&root.task_id, &snapshot_hash)
+            .await?;
+        return summary_turn(
+            &orchestration,
+            &orchestrator,
+            &root,
+            resumed,
+            goal,
+            options,
+            snapshot_hash,
+            cancellation,
+        )
+        .await;
+    }
     let status = orchestration
         .await_wake(&root, cancellation.clone())
         .await?;
     if status != TaskStatus::Queued {
-        orchestration.complete_root(&root.task_id, "").await?;
-        return Ok(RunOutcome::Failed {
-            task_id: Some(root.task_id),
-            reason: format!("root did not wake: {status:?}"),
-        });
+        return finish_unparked(&orchestration, &root, status).await;
     }
     let resumed = orchestration
         .rewake_root(&root.task_id, &snapshot_hash)
@@ -1337,14 +1359,7 @@ pub async fn run_root(
 /// turn errors.
 #[allow(clippy::too_many_arguments)]
 async fn summary_turn(
-    orchestration: &Arc<
-        SubTaskOrchestrator<
-            crate::adapters::storage::sqlite::orchestration::SqliteSubTaskRepository,
-            crate::adapters::storage::sqlite::orchestration::SqliteAgentInbox,
-            crate::adapters::storage::sqlite::orchestration::SqliteParentWaitRepository,
-            SqliteTaskLedger,
-        >,
-    >,
+    orchestration: &Arc<RunOrchestration>,
     orchestrator: &Arc<Orchestrator>,
     root: &crate::runtime::orchestration::ToolExecutionIdentity,
     resumed: crate::runtime::orchestration::ToolExecutionIdentity,
@@ -1382,6 +1397,44 @@ async fn summary_turn(
     Ok(RunOutcome::Completed {
         task_id: root.task_id.clone(),
         summary,
+    })
+}
+
+/// The production `SubTaskOrchestrator` type the run path drives.
+type RunOrchestration = SubTaskOrchestrator<
+    crate::adapters::storage::sqlite::orchestration::SqliteSubTaskRepository,
+    crate::adapters::storage::sqlite::orchestration::SqliteAgentInbox,
+    crate::adapters::storage::sqlite::orchestration::SqliteParentWaitRepository,
+    SqliteTaskLedger,
+>;
+
+/// Ends the run when the root left the wait in a state other than a clean wake.
+///
+/// Enforcement point: a root that is still parked (`WaitingChildren`, cancellation) or
+/// parked with an expired deadline (`NeedsHumanCheck`) is left exactly as it is for
+/// restart reconciliation, so no illegal `-> Completed` edge is attempted and the
+/// operator sees why the run stopped. Only a root that is still `Running` is failed.
+async fn finish_unparked(
+    orchestration: &Arc<RunOrchestration>,
+    root: &crate::runtime::orchestration::ToolExecutionIdentity,
+    status: TaskStatus,
+) -> Result<RunOutcome, StorageError> {
+    let reason = match status {
+        TaskStatus::WaitingChildren => "cancelled while waiting for children".to_string(),
+        TaskStatus::NeedsHumanCheck => {
+            "wait deadline expired; root needs a human check".to_string()
+        }
+        TaskStatus::Queued => "root was woken but its attempt could not be reopened".to_string(),
+        other => format!("root left the wait as {other:?}"),
+    };
+    if status == TaskStatus::Running {
+        orchestration
+            .fail_root(&root.task_id, "run_unparked")
+            .await?;
+    }
+    Ok(RunOutcome::Failed {
+        task_id: Some(root.task_id.clone()),
+        reason,
     })
 }
 

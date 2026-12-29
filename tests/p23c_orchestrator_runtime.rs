@@ -19,7 +19,7 @@ use octog::contracts::agent_spec::{
 };
 use octog::contracts::models::{AttemptId, OperationId, SessionId, TaskId, TaskStatus, Track};
 use octog::contracts::orchestration::AgentResolver;
-use octog::contracts::orchestration::{Purpose, StandingAuthorization};
+use octog::contracts::orchestration::{Purpose, StandingAuthorization, WakeOutcome};
 use octog::contracts::ports::{CreateTaskRequest, TaskRepository, ToolCallRequest, ToolExecutor};
 use octog::kernel::policy_scope::ToolExecutionScope;
 use octog::kernel::policy_scope::with_tool_scope;
@@ -549,6 +549,91 @@ async fn park_parent_without_pending_children_is_a_no_op() {
             .unwrap()
     );
     assert_eq!(status(&h, "parent").await, TaskStatus::Running);
+}
+
+/// T3 F-01 regression: `park_parent` decides on pending children before it commits the
+/// park, so a child that completes in between delivers its inbox entry to a parent that is
+/// still `Running` and never wakes it. The parent then parks with nothing left to wait
+/// for. `reconcile_wake`, called right after the park, must wake it.
+#[tokio::test]
+async fn regression_reconcile_wake_closes_the_park_after_completion_race() {
+    let h = harness(6).await;
+    seed_siblings(&h).await;
+    // Park while both children are still pending.
+    assert!(
+        h.orchestrator
+            .park_parent(&identity("parent", "first"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
+    // Replay what a completion racing the park leaves behind: terminal children plus the
+    // inbox entries, with no wake (the parent was `Running` when they were delivered).
+    for child in ["parent-a", "parent-b"] {
+        sqlx::query("UPDATE tasks SET status='completed' WHERE id = ?")
+            .bind(child)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO agent_inbox (parent_task_id, key, child_task_id, kind, seq, created_at_millis)
+         VALUES ('parent', 'raced-a', 'parent-a', 'completed', 1, 1000),
+                ('parent', 'raced-b', 'parent-b', 'completed', 2, 1000)",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
+    assert_eq!(
+        h.orchestrator
+            .reconcile_wake(&identity("parent", "first"))
+            .await
+            .unwrap(),
+        WakeOutcome::Woken
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
+    // Idempotent: the live wait is gone after the wake.
+    assert_eq!(
+        h.orchestrator
+            .reconcile_wake(&identity("parent", "first"))
+            .await
+            .unwrap(),
+        WakeOutcome::NotParked
+    );
+}
+
+/// `reconcile_wake` never wakes a parent that still has a pending child, even when a
+/// sibling already reported.
+#[tokio::test]
+async fn regression_reconcile_wake_keeps_a_parent_with_pending_children_parked() {
+    let h = harness(6).await;
+    seed_siblings(&h).await;
+    assert!(
+        h.orchestrator
+            .park_parent(&identity("parent", "first"))
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE tasks SET status='completed' WHERE id = 'parent-a'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_inbox (parent_task_id, key, child_task_id, kind, seq, created_at_millis)
+         VALUES ('parent', 'raced-a', 'parent-a', 'completed', 1, 1000)",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        h.orchestrator
+            .reconcile_wake(&identity("parent", "first"))
+            .await
+            .unwrap(),
+        WakeOutcome::NotParked
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
 }
 
 async fn seed_siblings(h: &Harness) {

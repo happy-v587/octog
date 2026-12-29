@@ -1202,6 +1202,49 @@ impl ParentWaitRepository for SqliteParentWaitRepository {
         Ok(outcome)
     }
 
+    async fn wake_settled(
+        &self,
+        parent_task_id: &TaskId,
+        now_millis: u64,
+    ) -> Result<WakeOutcome, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        // The live wait decides the Attempt; a parent that is not parked has nothing to
+        // reconcile and must not be woken by a stale entry.
+        let attempt = sqlx::query_scalar::<_, String>(
+            "SELECT w.parent_attempt_id FROM parent_waits w JOIN tasks t ON t.id = w.parent_task_id
+             WHERE w.parent_task_id = ? AND t.status = 'waiting_children'",
+        )
+        .bind(parent_task_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let Some(attempt) = attempt else {
+            return Ok(WakeOutcome::NotParked);
+        };
+        let settled = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM agent_inbox
+             WHERE parent_task_id = ? AND consumed_at_millis IS NULL
+               AND kind IN ('completed','failed'))",
+        )
+        .bind(parent_task_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if settled != 1 || has_pending_descendants(&mut tx, parent_task_id).await? {
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(WakeOutcome::NotParked);
+        }
+        let outcome = Self::wake_in(
+            &mut tx,
+            parent_task_id,
+            &AttemptId::new(attempt),
+            now_millis,
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(outcome)
+    }
+
     async fn expired(&self, now_millis: u64) -> Result<Vec<ParentWait>, StorageError> {
         let now = millis(now_millis, "now_millis")?;
         let rows = sqlx::query_as::<_, (String, String, i64)>(

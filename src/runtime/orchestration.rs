@@ -25,8 +25,8 @@ use crate::contracts::orchestration::{
     CreateChildRefusal, CreateChildRequest, DispatchRecord, DispatchRefusal, DriftVerdict,
     InboxDelivery, InboxKind, LaunchedWorker, ParentWait, ParentWaitRepository, ParkOutcome,
     ProcessEvidence, ProcessStopEvidence, Purpose, StandingAuthorization,
-    StandingAuthorizationStore, StopVerdict, SubTaskLineage, SubTaskRepository, WorkerLauncher,
-    WorktreeBaseline, WorktreeBaselineRepository,
+    StandingAuthorizationStore, StopVerdict, SubTaskLineage, SubTaskRepository, WakeOutcome,
+    WorkerLauncher, WorktreeBaseline, WorktreeBaselineRepository,
 };
 use crate::contracts::ports::{
     CancellationDispatch, StoredTaskEvent, TaskRecord, TaskRepository, TaskTransition,
@@ -1427,6 +1427,19 @@ where
                 (self.clock)(),
             )
             .await
+    }
+
+    /// Closes the park / child-completion race (RFC §2.1).
+    ///
+    /// Must be called right after [`Self::park_root`] returned `Parked`: a child that
+    /// completed before the park delivered its entry to a `Running` parent and so never
+    /// woke it. This re-checks, under one write lock, whether every child already reported
+    /// and wakes the root in that case. Idempotent: a second call sees no live wait.
+    pub async fn reconcile_wake(
+        &self,
+        root: &ToolExecutionIdentity,
+    ) -> Result<WakeOutcome, crate::contracts::errors::StorageError> {
+        self.waits.wake_settled(&root.task_id, (self.clock)()).await
     }
 
     /// Waits until a parked root leaves `WaitingChildren` (a child woke it, or it was

@@ -470,6 +470,20 @@ pub trait ParentWaitRepository: Send + Sync {
         timestamp_millis: u64,
     ) -> Result<WakeOutcome, StorageError>;
 
+    /// Wakes a parked parent when every child that would wake it has already reported
+    /// before the parent parked (RFC §2.1).
+    ///
+    /// A child that completes between the parent's last `pending` check and its `park`
+    /// delivers its inbox entry while the parent is still `Running`, so no wake happens
+    /// for it. This closes that race in one `BEGIN IMMEDIATE` transaction: it re-reads the
+    /// live wait, and wakes only when no descendant is pending and an unconsumed
+    /// wake-class inbox entry exists. `NotParked` when there is no live wait.
+    async fn wake_settled(
+        &self,
+        parent_task_id: &TaskId,
+        timestamp_millis: u64,
+    ) -> Result<WakeOutcome, StorageError>;
+
     /// Parks whose deadline has passed at `now_millis`.
     async fn expired(&self, now_millis: u64) -> Result<Vec<ParentWait>, StorageError>;
 
