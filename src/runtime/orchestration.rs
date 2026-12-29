@@ -1084,7 +1084,7 @@ where
         }
     }
 
-    /// Starts the worker of a `Queued` child (RFC §2.2 dispatch).
+    /// Starts the worker of a `Queued` child and returns its identity (RFC §2.2 dispatch).
     ///
     /// Order of record: `operations(Executing)` + dispatch mapping (one `BEGIN IMMEDIATE`) ->
     /// worktree allocation -> spawn -> fenced process evidence. A failure after the spawn
@@ -1094,7 +1094,7 @@ where
         &self,
         child_task_id: &TaskId,
         head: Option<&str>,
-    ) -> Result<(), ToolRefusal> {
+    ) -> Result<crate::contracts::orchestration::LaunchedWorker, ToolRefusal> {
         // Legacy slots remain readable, but an invalid ID must not open an Attempt
         // or leave a dispatch Executing, even when no worktree adapter is wired.
         if !child_task_id.is_valid() {
@@ -1202,7 +1202,7 @@ where
                 },
             ));
         }
-        Ok(())
+        Ok(worker)
     }
 
     /// The purpose a dispatched child runs under, decided against the standing
@@ -1593,20 +1593,56 @@ where
         Ok(())
     }
 
-    /// Ends a child whose worker could not be launched: the never-started child is
-    /// cancelled (its stop is confirmed because no process exists) and the parent is woken
-    /// with a failed inbox entry. The launch refusal class is kept as the event payload.
+    /// Ends a child whose worker could not be launched: the reserved dispatch and Attempt
+    /// are closed under the child's fencing token, the never-started child Task reaches a
+    /// terminal failure state, and the parent is woken with a failed inbox entry. The launch
+    /// refusal class is kept as the event payload.
     pub async fn fail_child(
         &self,
         child_task_id: &TaskId,
         refusal: &str,
     ) -> Result<(), crate::contracts::errors::StorageError> {
-        tracing::warn!(
-            task_id = child_task_id.as_str(),
-            class = refusal.split(':').next().unwrap_or("launch"),
-            "a reserved child could not be launched; cancelling it"
-        );
-        self.cancel_tree(child_task_id, CancelOrigin::Tool).await?;
+        let now = (self.clock)();
+        if let Some(dispatch) = self.subtasks.latest_dispatch(child_task_id).await? {
+            let committed = self
+                .subtasks
+                .complete_dispatch(
+                    &dispatch.operation_id,
+                    dispatch.fencing_token,
+                    crate::contracts::ports::OperationOutcome::Failed,
+                    now,
+                )
+                .await?;
+            if committed != crate::contracts::orchestration::FencedWrite::Committed {
+                return Err(StorageError::Conflict {
+                    resource: format!(
+                        "dispatch {} of {child_task_id} was fenced out",
+                        dispatch.operation_id.as_str()
+                    ),
+                });
+            }
+        }
+        self.subtasks.end_attempt(child_task_id, now).await?;
+        let task = self.tasks.get(child_task_id).await?;
+        if !task.status.is_terminal() {
+            self.tasks
+                .commit_transition(crate::contracts::ports::TaskTransition {
+                    task_id: child_task_id.clone(),
+                    from: task.status,
+                    to: TaskStatus::Failed,
+                    event_kind: "child.launch.failed".to_string(),
+                    event_payload: serde_json::json!({
+                        "error_class": refusal.split(':').next().unwrap_or("launch"),
+                    })
+                    .to_string(),
+                    outbox_event_id: format!("child-launch-failed-{child_task_id}-{now}"),
+                    outbox_topic: "task.orchestration".to_string(),
+                    timestamp_millis: now,
+                })
+                .await?;
+        }
+        self.notify_parent(child_task_id, TaskStatus::Failed, true)
+            .await?;
         Ok(())
     }
 
@@ -1671,6 +1707,21 @@ where
             return Ok(None);
         };
         worktrees.ensure(child, None).await.map(Some)
+    }
+
+    /// Waits for one launched worker to exit through its launcher, when supported.
+    pub async fn wait_for_worker(
+        &self,
+        worker: &crate::contracts::orchestration::LaunchedWorker,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<
+        Option<crate::contracts::orchestration::LaunchedWorker>,
+        crate::contracts::errors::StorageError,
+    > {
+        match &self.launcher {
+            Some(launcher) => launcher.wait(worker, cancellation).await,
+            None => Ok(None),
+        }
     }
 
     /// The Attempt a child's live dispatch opened (`attempt-<operation>`).
@@ -2163,9 +2214,9 @@ where
                         });
                     }
                 }
-                Ok(ToolCallOutcome {
-                    ok: false,
-                    output_json: serde_json::json!({ "error": refusal.to_string() }).to_string(),
+                Err(ToolError::Denied {
+                    tool: request.normalized_name.clone(),
+                    reason: refusal.to_string(),
                 })
             };
         let identity = ToolExecutionIdentity {

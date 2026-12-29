@@ -59,6 +59,28 @@ impl WorkerLauncher for ScriptedLauncher {
     }
 }
 
+fn local_exiting_launcher() -> Arc<octog::adapters::engines::acp::worker::LocalWorkerLauncher> {
+    Arc::new(
+        octog::adapters::engines::acp::worker::LocalWorkerLauncher::new([(
+            "codex-native".to_string(),
+            LaunchCommand {
+                executable: if cfg!(windows) {
+                    "cmd.exe".to_string()
+                } else {
+                    "sh".to_string()
+                },
+                arguments: if cfg!(windows) {
+                    vec!["/C".to_string(), "exit".to_string()]
+                } else {
+                    vec!["-c".to_string(), "exit 0".to_string()]
+                },
+                env_allowlist: Vec::new(),
+                vendor: None,
+            },
+        )]),
+    )
+}
+
 const ROOT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
 const ROOT_SHORT_TIMEOUT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nguardrails:\n  ask_timeout: 1\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
 const WORKER_YAML: &str = "spec_version: 1\nname: worker\ndescription: worker\nexecutor:\n  type: acp\n  config:\n    harness: codex-native\nprompt: worker\nos_env:\n  cwd: .\n";
@@ -184,6 +206,25 @@ async fn compose(
         .expect("orchestrator")
         .clone();
     (composition, orchestration)
+}
+
+async fn compose_exiting(fx: &Fixture) -> octog::bootstrap::Composition {
+    let harnesses =
+        octog::runtime::orchestration::Harnesses::Run(std::collections::BTreeMap::from([
+            (
+                "claude-native".to_string(),
+                octog::contracts::harness::ReadinessStatus::Ready,
+            ),
+            (
+                "codex-native".to_string(),
+                octog::contracts::harness::ReadinessStatus::Ready,
+            ),
+        ]));
+    let (composition, _publisher) =
+        build_persistent_for_run(&fx.config, harnesses, Some(local_exiting_launcher()))
+            .await
+            .expect("composition");
+    composition
 }
 
 async fn status(fx: &Fixture, id: &str) -> TaskStatus {
@@ -476,5 +517,165 @@ async fn r02_purpose_denial_is_audited_as_denied_by_pep() {
         scalar(&fx, "SELECT COUNT(*) FROM operations WHERE tool_name = 'sys_session_send' AND status = 'Failed'").await,
         1,
         "the governed operation terminal row remains"
+    );
+}
+
+/// F-03: a reserved-but-never-launched child is fenced to a terminal failure and its
+/// parent receives the failed inbox entry, instead of being stranded by an unconfirmed
+/// stop.
+#[tokio::test]
+async fn f03_launch_failure_fails_the_child_and_wakes_the_parent() {
+    struct MissingLauncher;
+    #[async_trait::async_trait]
+    impl WorkerLauncher for MissingLauncher {
+        fn command_of(&self, _harness_id: &str) -> Option<LaunchCommand> {
+            None
+        }
+        async fn launch(
+            &self,
+            _command: &LaunchCommand,
+            _workdir: &str,
+        ) -> Result<LaunchedWorker, octog::contracts::errors::StorageError> {
+            unreachable!("the command is missing before launch")
+        }
+        async fn terminate(
+            &self,
+            _worker: &LaunchedWorker,
+        ) -> Result<(), octog::contracts::errors::StorageError> {
+            Ok(())
+        }
+    }
+    let root_yaml = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nguardrails:\n  ask_timeout: 1\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
+    let fx = fixture_with_root(
+        vec![
+            Reply::Sse(vec![tool_call(
+                "c1",
+                tool_names::SESSION_SEND,
+                r#"{"agent":"worker","title":"explore-ci-flake","message":"look","purpose":"explore"}"#,
+            )]),
+            Reply::Sse(vec![text("dispatched")]),
+        ],
+        root_yaml,
+    )
+    .await;
+    let harnesses =
+        octog::runtime::orchestration::Harnesses::Run(std::collections::BTreeMap::from([
+            (
+                "claude-native".to_string(),
+                octog::contracts::harness::ReadinessStatus::Ready,
+            ),
+            (
+                "codex-native".to_string(),
+                octog::contracts::harness::ReadinessStatus::Ready,
+            ),
+        ]));
+    let (composition, _publisher) =
+        build_persistent_for_run(&fx.config, harnesses, Some(Arc::new(MissingLauncher)))
+            .await
+            .expect("composition");
+    let outcome = run_root(
+        &composition,
+        brain_options(),
+        "locate sample_total",
+        CancellationToken::new(),
+    )
+    .await
+    .expect("run");
+    let RunOutcome::Blocked { task_id, reason } = outcome else {
+        panic!("a launch failure with no live child still reports the parked root: {outcome:?}");
+    };
+    assert_eq!(reason, "root wait timed out");
+    let root = task_id.as_str().to_string();
+    let child: String = sqlx::query_scalar("SELECT task_id FROM subtasks WHERE parent_task_id = ?")
+        .bind(task_id.as_str())
+        .fetch_one(&fx.pool)
+        .await
+        .expect("child");
+    assert_eq!(status(&fx, &child).await, TaskStatus::Failed);
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM attempts WHERE task_id = ? AND ended_at IS NOT NULL",
+            &child
+        )
+        .await,
+        1,
+        "the child Attempt is closed"
+    );
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM operations WHERE task_id = ? AND status = 'Failed'",
+            &child
+        )
+        .await,
+        1,
+        "the reserved dispatch is fenced to Failed"
+    );
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id = ? AND kind = 'failed'",
+            &root
+        )
+        .await,
+        1,
+        "the parent receives a failed inbox entry"
+    );
+}
+
+/// F-04: a real local worker that exits is observed and converted into a fenced child
+/// completion that wakes the parked root.
+#[tokio::test]
+async fn f04_real_worker_exit_completes_the_child_and_wakes_the_parent() {
+    let fx = fixture(vec![
+        Reply::Sse(vec![tool_call(
+            "c1",
+            tool_names::SESSION_SEND,
+            r#"{"agent":"worker","title":"explore-ci-flake","message":"look","purpose":"explore"}"#,
+        )]),
+        Reply::Sse(vec![text("dispatched")]),
+        Reply::Sse(vec![text("worker exited")]),
+    ])
+    .await;
+    let composition = compose_exiting(&fx).await;
+    let outcome = run_root(
+        &composition,
+        brain_options(),
+        "locate sample_total",
+        CancellationToken::new(),
+    )
+    .await
+    .expect("run");
+    let RunOutcome::Completed { summary, task_id } = outcome else {
+        panic!("the real worker exit wakes the root");
+    };
+    assert_eq!(summary, "worker exited");
+    assert_eq!(status(&fx, task_id.as_str()).await, TaskStatus::Completed);
+    let child: String = sqlx::query_scalar("SELECT task_id FROM subtasks WHERE parent_task_id = ?")
+        .bind(task_id.as_str())
+        .fetch_one(&fx.pool)
+        .await
+        .expect("child");
+    assert_eq!(status(&fx, &child).await, TaskStatus::Completed);
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM operations WHERE task_id = ? AND status = 'Succeeded'",
+            &child
+        )
+        .await,
+        1,
+        "the dispatch is fenced to Succeeded"
+    );
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id = ? AND kind = 'completed'",
+            task_id.as_str()
+        )
+        .await,
+        1,
+        "the parent receives a completed inbox entry"
     );
 }

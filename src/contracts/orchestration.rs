@@ -660,6 +660,18 @@ pub trait WorkerLauncher: Send + Sync {
 
     /// Requests the stop of the worker's whole process tree.
     async fn terminate(&self, worker: &LaunchedWorker) -> Result<(), StorageError>;
+
+    /// Waits until the direct worker process exits and reports its identity, or returns
+    /// `None` when this launcher cannot observe process completion or `cancellation` fires
+    /// first. The default supports launchers that only provide stop requests.
+    async fn wait(
+        &self,
+        worker: &LaunchedWorker,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<Option<LaunchedWorker>, StorageError> {
+        let _ = (worker, cancellation);
+        Ok(None)
+    }
 }
 
 /// The resolved launcher of a harness.

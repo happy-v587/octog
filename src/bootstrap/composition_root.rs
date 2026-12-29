@@ -1259,7 +1259,7 @@ pub async fn run_root(
         Err(error) => {
             let reason = format!("brain turn failed: {error}");
             orchestration
-                .fail_root(&root.task_id, &error_class(&reason))
+                .fail_root(&root.task_id, &error_class(&error))
                 .await?;
             return Ok(RunOutcome::Failed {
                 task_id: Some(root.task_id),
@@ -1283,11 +1283,15 @@ pub async fn run_root(
     // Launch every reserved child while the root is still `Running`: `reserve_dispatch`
     // requires a `Running` parent, and a child that never launches would leave the root
     // parked until `ask_timeout`. A launch that cannot start fails that child only.
+    let mut workers = Vec::new();
     for child in orchestration.pending_children(&root.task_id).await? {
-        if let Err(refusal) = orchestration.spawn_worker(&child.task_id, None).await {
-            orchestration
-                .fail_child(&child.task_id, &refusal.to_string())
-                .await?;
+        match orchestration.spawn_worker(&child.task_id, None).await {
+            Ok(worker) => workers.push((child.task_id, worker)),
+            Err(refusal) => {
+                orchestration
+                    .fail_child(&child.task_id, &refusal.to_string())
+                    .await?;
+            }
         }
     }
     // A child that could not launch was cancelled and already delivered its failed inbox
@@ -1340,9 +1344,31 @@ pub async fn run_root(
         )
         .await;
     }
+    // Observe real worker exits and turn them into fenced child completions. Cancellation
+    // is checked only while waiting, so an already-started fenced completion always settles.
+    let workers = Arc::new(workers);
+    let observer_cancellation = cancellation.child_token();
+    let _observer = {
+        let orchestration = Arc::clone(&orchestration);
+        let workers = Arc::clone(&workers);
+        let observer_cancellation = observer_cancellation.clone();
+        tokio::spawn(async move {
+            for (child_task_id, worker) in workers.iter() {
+                if let Ok(Some(_)) = orchestration
+                    .wait_for_worker(worker, observer_cancellation.clone())
+                    .await
+                {
+                    let _ = orchestration
+                        .complete_child(child_task_id, None, false)
+                        .await;
+                }
+            }
+        })
+    };
     let status = orchestration
         .await_wake(&root, cancellation.clone())
         .await?;
+    observer_cancellation.cancel();
     if status != TaskStatus::Queued {
         return finish_unparked(&orchestration, &root, status).await;
     }
@@ -1392,7 +1418,7 @@ async fn summary_turn(
         Err(error) => {
             let reason = format!("summary turn failed: {error}");
             orchestration
-                .fail_root(&root.task_id, &error_class(&reason))
+                .fail_root(&root.task_id, &error_class(&error))
                 .await?;
             return Ok(RunOutcome::Failed {
                 task_id: Some(root.task_id.clone()),
@@ -1450,15 +1476,21 @@ async fn finish_unparked(
     }
 }
 
-/// The first word of a turn error, which is the `AgentError` variant name. Only the class
-/// is persisted; the message may carry provider or tool text.
-fn error_class(reason: &str) -> String {
-    reason
-        .split_whitespace()
-        .next()
-        .unwrap_or("unknown")
-        .trim_end_matches(':')
-        .to_ascii_lowercase()
+/// The `AgentError` variant name. Only the class is persisted; the message may carry
+/// provider or tool text.
+fn error_class(error: &AgentError) -> String {
+    let name = match error {
+        AgentError::EngineUnavailable { .. } => "EngineUnavailable",
+        AgentError::SessionClosed { .. } => "SessionClosed",
+        AgentError::SessionBusy { .. } => "SessionBusy",
+        AgentError::Cancelled => "Cancelled",
+        AgentError::Protocol { .. } => "Protocol",
+        AgentError::Timeout { .. } => "Timeout",
+        AgentError::ToolLoopExceeded { .. } => "ToolLoopExceeded",
+        AgentError::Permission(_) => "Permission",
+        AgentError::Engine(_) => "Engine",
+    };
+    name.to_ascii_lowercase()
 }
 
 struct CoreInputs {
