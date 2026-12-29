@@ -1160,15 +1160,18 @@ pub async fn build_persistent_for_run(
     ),
     crate::contracts::errors::StorageError,
 > {
-    build_persistent_with_registry(
-        config,
-        None,
-        ToolGovernance::default(),
-        None,
-        None,
-        Some(harnesses),
-    )
-    .await
+    // RFC 0006 §1.5: the brain's required tool surface is the `sys_*` orchestration tools.
+    // `sys_os_shell` stays out (T3 forbids exposing a raw shell to the brain); purpose
+    // narrowing and the standing authorization are enforced by the orchestrator on every
+    // call, never by this allowlist alone.
+    let governance = ToolGovernance::new().with_policy(NamedPolicy::new(
+        "run-brain",
+        tool_names::ALL
+            .iter()
+            .copied()
+            .filter(|name| *name != tool_names::OS_SHELL),
+    ));
+    build_persistent_with_registry(config, None, governance, None, None, Some(harnesses)).await
 }
 
 /// Outcome of one `octog run` success path.
@@ -1233,9 +1236,19 @@ pub async fn run_root(
             .with_cancellation(cancellation.clone()),
         )
         .await;
-    let first_output = first.output.map_err(|error| StorageError::Unavailable {
-        reason: format!("brain turn failed: {error}"),
-    })?;
+    let first_output = match first.output {
+        Ok(output) => output,
+        Err(error) => {
+            let reason = format!("brain turn failed: {error}");
+            orchestration
+                .fail_root(&root.task_id, &error_class(&reason))
+                .await?;
+            return Ok(RunOutcome::Failed {
+                task_id: Some(root.task_id),
+                reason,
+            });
+        }
+    };
     let dispatched = first
         .tool_calls
         .iter()
@@ -1275,14 +1288,35 @@ pub async fn run_root(
             .with_cancellation(cancellation),
         )
         .await;
-    let summary = second.output.map_err(|error| StorageError::Unavailable {
-        reason: format!("summary turn failed: {error}"),
-    })?;
+    let summary = match second.output {
+        Ok(summary) => summary,
+        Err(error) => {
+            let reason = format!("summary turn failed: {error}");
+            orchestration
+                .fail_root(&root.task_id, &error_class(&reason))
+                .await?;
+            return Ok(RunOutcome::Failed {
+                task_id: Some(root.task_id),
+                reason,
+            });
+        }
+    };
     orchestration.complete_root(&root.task_id, &summary).await?;
     Ok(RunOutcome::Completed {
         task_id: root.task_id,
         summary,
     })
+}
+
+/// The first word of a turn error, which is the `AgentError` variant name. Only the class
+/// is persisted; the message may carry provider or tool text.
+fn error_class(reason: &str) -> String {
+    reason
+        .split_whitespace()
+        .next()
+        .unwrap_or("unknown")
+        .trim_end_matches(':')
+        .to_ascii_lowercase()
 }
 
 struct CoreInputs {

@@ -1504,6 +1504,34 @@ where
         Ok(())
     }
 
+    /// Moves the root Task to `Failed` and closes its Attempt when a brain turn ends in
+    /// an error (a denied dispatch, a transport failure). The error class is recorded,
+    /// never the model output, so the operator can see why the run stopped.
+    pub async fn fail_root(
+        &self,
+        root_task_id: &TaskId,
+        error_class: &str,
+    ) -> Result<(), crate::contracts::errors::StorageError> {
+        let now = (self.clock)();
+        let task = self.tasks.get(root_task_id).await?;
+        if task.status == TaskStatus::Running {
+            self.tasks
+                .commit_transition(crate::contracts::ports::TaskTransition {
+                    task_id: root_task_id.clone(),
+                    from: TaskStatus::Running,
+                    to: TaskStatus::Failed,
+                    event_kind: "run.failed".to_string(),
+                    event_payload: serde_json::json!({ "error_class": error_class }).to_string(),
+                    outbox_event_id: format!("run-failed-{root_task_id}"),
+                    outbox_topic: "task.orchestration".to_string(),
+                    timestamp_millis: now,
+                })
+                .await?;
+        }
+        self.subtasks.end_attempt(root_task_id, now).await?;
+        Ok(())
+    }
+
     /// The non-terminal children of one parent, with their lineage.
     pub async fn pending_children(
         &self,
