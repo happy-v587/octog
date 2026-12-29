@@ -1354,12 +1354,12 @@ pub async fn run_root(
         let observer_cancellation = observer_cancellation.clone();
         tokio::spawn(async move {
             for (child_task_id, worker) in workers.iter() {
-                if let Ok(Some(_)) = orchestration
+                if let Ok(Some(exit)) = orchestration
                     .wait_for_worker(worker, observer_cancellation.clone())
                     .await
                 {
                     let _ = orchestration
-                        .complete_child(child_task_id, None, false)
+                        .complete_child(child_task_id, None, !exit.success)
                         .await;
                 }
             }

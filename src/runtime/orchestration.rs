@@ -1715,7 +1715,7 @@ where
         worker: &crate::contracts::orchestration::LaunchedWorker,
         cancellation: tokio_util::sync::CancellationToken,
     ) -> Result<
-        Option<crate::contracts::orchestration::LaunchedWorker>,
+        Option<crate::contracts::orchestration::WorkerExit>,
         crate::contracts::errors::StorageError,
     > {
         match &self.launcher {

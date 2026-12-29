@@ -17,7 +17,7 @@ use crate::adapters::engines::acp::config::resolve_executable;
 use crate::adapters::mcp::proxy::kill_process_tree;
 use crate::adapters::storage::sqlite::orchestration::process_start;
 use crate::contracts::errors::StorageError;
-use crate::contracts::orchestration::{LaunchCommand, LaunchedWorker, WorkerLauncher};
+use crate::contracts::orchestration::{LaunchCommand, LaunchedWorker, WorkerExit, WorkerLauncher};
 
 /// Host variables a worker keeps after `env_clear()` (AGENTS.md invariant 8).
 const HOST_ENV_ALLOWLIST: &[&str] = &["PATH", "LANG", "LC_ALL", "TERM"];
@@ -169,7 +169,7 @@ impl WorkerLauncher for LocalWorkerLauncher {
         &self,
         worker: &LaunchedWorker,
         cancellation: tokio_util::sync::CancellationToken,
-    ) -> Result<Option<LaunchedWorker>, StorageError> {
+    ) -> Result<Option<WorkerExit>, StorageError> {
         loop {
             {
                 let mut live = self.live.lock().await;
@@ -180,9 +180,11 @@ impl WorkerLauncher for LocalWorkerLauncher {
                     return Ok(None);
                 }
                 match child.try_wait() {
-                    Ok(Some(_)) => {
+                    Ok(Some(status)) => {
                         live.remove(&worker.pid);
-                        return Ok(Some(worker.clone()));
+                        return Ok(Some(WorkerExit {
+                            success: status.success(),
+                        }));
                     }
                     Ok(None) => {}
                     Err(error) => {

@@ -668,7 +668,7 @@ pub trait WorkerLauncher: Send + Sync {
         &self,
         worker: &LaunchedWorker,
         cancellation: tokio_util::sync::CancellationToken,
-    ) -> Result<Option<LaunchedWorker>, StorageError> {
+    ) -> Result<Option<WorkerExit>, StorageError> {
         let _ = (worker, cancellation);
         Ok(None)
     }
@@ -694,6 +694,13 @@ pub struct LaunchedWorker {
     pub pid: u32,
     /// Platform-tagged start identity used for PID-reuse detection (C-18).
     pub process_start: String,
+}
+
+/// The observed exit of one direct worker process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerExit {
+    /// Whether the direct process reported success.
+    pub success: bool,
 }
 
 /// Durable record of which worktree a child Task was allocated (migration `0018`).

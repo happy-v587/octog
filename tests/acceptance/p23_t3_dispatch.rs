@@ -59,7 +59,9 @@ impl WorkerLauncher for ScriptedLauncher {
     }
 }
 
-fn local_exiting_launcher() -> Arc<octog::adapters::engines::acp::worker::LocalWorkerLauncher> {
+fn local_exiting_launcher(
+    command: &'static str,
+) -> Arc<octog::adapters::engines::acp::worker::LocalWorkerLauncher> {
     Arc::new(
         octog::adapters::engines::acp::worker::LocalWorkerLauncher::new([(
             "codex-native".to_string(),
@@ -70,9 +72,9 @@ fn local_exiting_launcher() -> Arc<octog::adapters::engines::acp::worker::LocalW
                     "sh".to_string()
                 },
                 arguments: if cfg!(windows) {
-                    vec!["/C".to_string(), "exit".to_string()]
+                    vec!["/C".to_string(), command.to_string()]
                 } else {
-                    vec!["-c".to_string(), "exit 0".to_string()]
+                    vec!["-c".to_string(), command.to_string()]
                 },
                 env_allowlist: Vec::new(),
                 vendor: None,
@@ -208,7 +210,7 @@ async fn compose(
     (composition, orchestration)
 }
 
-async fn compose_exiting(fx: &Fixture) -> octog::bootstrap::Composition {
+async fn compose_exiting(fx: &Fixture, command: &'static str) -> octog::bootstrap::Composition {
     let harnesses =
         octog::runtime::orchestration::Harnesses::Run(std::collections::BTreeMap::from([
             (
@@ -221,7 +223,7 @@ async fn compose_exiting(fx: &Fixture) -> octog::bootstrap::Composition {
             ),
         ]));
     let (composition, _publisher) =
-        build_persistent_for_run(&fx.config, harnesses, Some(local_exiting_launcher()))
+        build_persistent_for_run(&fx.config, harnesses, Some(local_exiting_launcher(command)))
             .await
             .expect("composition");
     composition
@@ -637,7 +639,7 @@ async fn f04_real_worker_exit_completes_the_child_and_wakes_the_parent() {
         Reply::Sse(vec![text("worker exited")]),
     ])
     .await;
-    let composition = compose_exiting(&fx).await;
+    let composition = compose_exiting(&fx, if cfg!(windows) { "exit" } else { "exit 0" }).await;
     let outcome = run_root(
         &composition,
         brain_options(),
@@ -677,5 +679,61 @@ async fn f04_real_worker_exit_completes_the_child_and_wakes_the_parent() {
         .await,
         1,
         "the parent receives a completed inbox entry"
+    );
+}
+
+/// F-06: a real worker's non-zero exit is fenced to a failed child and failed inbox.
+#[tokio::test]
+async fn f06_nonzero_worker_exit_fails_the_child_and_wakes_the_parent() {
+    let fx = fixture(vec![
+        Reply::Sse(vec![tool_call(
+            "c1",
+            tool_names::SESSION_SEND,
+            r#"{"agent":"worker","title":"explore-ci-flake","message":"look","purpose":"explore"}"#,
+        )]),
+        Reply::Sse(vec![text("dispatched")]),
+        Reply::Sse(vec![text("worker failed")]),
+    ])
+    .await;
+    let composition = compose_exiting(&fx, "exit 7").await;
+    let outcome = run_root(
+        &composition,
+        brain_options(),
+        "locate sample_total",
+        CancellationToken::new(),
+    )
+    .await
+    .expect("run");
+    let RunOutcome::Completed { summary, task_id } = outcome else {
+        panic!("the failed worker exit wakes the root");
+    };
+    assert_eq!(summary, "worker failed");
+    assert_eq!(status(&fx, task_id.as_str()).await, TaskStatus::Completed);
+    let child: String = sqlx::query_scalar("SELECT task_id FROM subtasks WHERE parent_task_id = ?")
+        .bind(task_id.as_str())
+        .fetch_one(&fx.pool)
+        .await
+        .expect("child");
+    assert_eq!(status(&fx, &child).await, TaskStatus::Failed);
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM operations o JOIN dispatches d ON d.operation_id = o.id
+             WHERE d.child_task_id = ? AND o.status = 'Failed'",
+            &child
+        )
+        .await,
+        1,
+        "the dispatch is fenced to Failed"
+    );
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id = ? AND kind = 'failed'",
+            task_id.as_str()
+        )
+        .await,
+        1,
+        "the parent receives a failed inbox entry"
     );
 }
