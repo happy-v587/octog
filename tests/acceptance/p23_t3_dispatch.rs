@@ -529,7 +529,12 @@ async fn f03_launch_failure_fails_the_child_and_wakes_the_parent() {
     #[async_trait::async_trait]
     impl WorkerLauncher for MissingLauncher {
         fn command_of(&self, _harness_id: &str) -> Option<LaunchCommand> {
-            None
+            Some(LaunchCommand {
+                executable: "missing-reserved-worker".to_string(),
+                arguments: Vec::new(),
+                env_allowlist: Vec::new(),
+                vendor: None,
+            })
         }
         async fn launch(
             &self,
