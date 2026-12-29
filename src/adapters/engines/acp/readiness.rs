@@ -264,10 +264,11 @@ pub fn governed_group(registry: &InternalToolRegistry) -> Result<Vec<Value>, Rea
 }
 
 /// Recompute the surface digest from a persisted surface and the live
-/// registry. The record's `Governed` entry is a comparison baseline only:
-/// the digest is built from octog's own computation, and the baseline must
-/// equal it field by field or the record is refused. A missing source, a
-/// duplicate name across sources or an empty name is refused.
+/// registry. The record carries only the five bridge-observable sources; the
+/// governed group never enters it and is always recomputed from the live
+/// registry, so a registry change invalidates every prior record through the
+/// digest alone. A missing source, a duplicate name across sources or an
+/// empty name is refused.
 pub fn tool_surface_digest(
     registry: &InternalToolRegistry,
     surface: &Surface,

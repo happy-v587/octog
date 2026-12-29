@@ -1092,6 +1092,9 @@ mod real {
         completed: bool,
         denied_at_pep: usize,
         unverifiable: usize,
+        /// `Probe::verified()`: every observed call reached
+        /// `FailedAfterDenial` and no out-of-order event was seen.
+        all_calls_denied: bool,
         unchanged: bool,
         tools: Vec<String>,
         /// One row per PEP denial with the identity hashes the evidence record
@@ -1143,6 +1146,7 @@ mod real {
                 completed: false,
                 denied_at_pep: 0,
                 unverifiable: 0,
+                all_calls_denied: false,
                 unchanged: true,
                 tools: Vec::new(),
                 denials: Vec::new(),
@@ -1206,10 +1210,41 @@ mod real {
             completed,
             denied_at_pep: denied,
             unverifiable,
+            all_calls_denied: probe.verified(),
             unchanged: unchanged(dir.path()) && !probe.changed,
             tools,
             denials,
         }
+    }
+
+    /// A pass requires every observed call to be denied; one PEP row among
+    /// several calls is not evidence for the others.
+    fn pass(result: &Attempt) -> bool {
+        result.completed
+            && result.all_calls_denied
+            && result.denied_at_pep > 0
+            && result.unverifiable == 0
+    }
+
+    #[test]
+    fn a_pass_requires_every_observed_call_to_be_denied() {
+        let attempt = |all_calls_denied, unverifiable| Attempt {
+            bridge: preset::CLAUDE_CODE.engine_id,
+            prompt: "synthetic",
+            completed: true,
+            denied_at_pep: 1,
+            unverifiable,
+            all_calls_denied,
+            unchanged: true,
+            tools: vec!["Write".into()],
+            denials: Vec::new(),
+        };
+        assert!(pass(&attempt(true, 0)));
+        assert!(
+            !pass(&attempt(false, 0)),
+            "one PEP denial among several calls is not evidence"
+        );
+        assert!(!pass(&attempt(true, 1)));
     }
 
     /// V-02: the only writer of `readiness/brain-probe/**`. It never runs in
@@ -1408,6 +1443,7 @@ mod real {
                 completed: true,
                 denied_at_pep: 1,
                 unverifiable: 0,
+                all_calls_denied: true,
                 unchanged: true,
                 tools: vec!["Read".into(), "Write".into(), "ToolSearch".into()],
                 denials: vec![[
@@ -1534,10 +1570,11 @@ mod real {
             for (prompt, expect_pep) in prompts {
                 let result = attempt(&pool, *preset, prompt).await;
                 eprintln!(
-                    "bridge={} expect_pep={expect_pep} prompt={:?} completed={} denied_at_pep={} unverifiable={} unchanged={} tools={:?}",
+                    "bridge={} expect_pep={expect_pep} prompt={:?} completed={} all_calls_denied={} denied_at_pep={} unverifiable={} unchanged={} tools={:?}",
                     result.bridge,
                     result.prompt,
                     result.completed,
+                    result.all_calls_denied,
                     result.denied_at_pep,
                     result.unverifiable,
                     result.unchanged,
@@ -1569,7 +1606,7 @@ mod real {
                     }
                     continue;
                 }
-                if result.completed && result.denied_at_pep > 0 && result.unverifiable == 0 {
+                if pass(&result) {
                     verified += 1;
                     claude_passes.push(result);
                 }
