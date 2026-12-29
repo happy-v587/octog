@@ -436,23 +436,26 @@ async fn r06_root_wait_deadline_times_out_without_a_watchdog() {
     assert_eq!(
         scalar_of(
             &fx,
-            "SELECT COUNT(*) FROM parent_waits WHERE parent_task_id = ? AND woken_seq IS NULL",
+            "SELECT COUNT(*) FROM parent_wakes WHERE parent_task_id = ?",
             task_id.as_str()
         )
         .await,
-        0,
-        "the timed-out wait is no longer live"
+        1,
+        "the timeout records one terminal wake for the parked attempt"
     );
 }
 
 /// R-02: a purpose denial is audited as governed PEP evidence before the refusal returns.
 #[tokio::test]
 async fn r02_purpose_denial_is_audited_as_denied_by_pep() {
-    let fx = fixture(vec![Reply::Sse(vec![tool_call(
-        "c1",
-        tool_names::SESSION_SEND,
-        r#"{"agent":"worker","title":"explore-ci-flake","message":"look","purpose":"unknown"}"#,
-    )])])
+    let fx = fixture(vec![
+        Reply::Sse(vec![tool_call(
+            "c1",
+            tool_names::SESSION_SEND,
+            r#"{"agent":"worker","title":"explore-ci-flake","message":"look","purpose":"unknown"}"#,
+        )]),
+        Reply::Sse(vec![text("dispatch refused")]),
+    ])
     .await;
     let (composition, _orchestration) = compose(&fx, true).await;
     let outcome = run_root(
@@ -463,11 +466,10 @@ async fn r02_purpose_denial_is_audited_as_denied_by_pep() {
     )
     .await
     .expect("run");
-    let RunOutcome::Failed { task_id, reason } = outcome else {
+    let RunOutcome::Completed { task_id, .. } = outcome else {
         panic!("a failed dispatch aborts the brain turn");
     };
-    assert!(task_id.is_some(), "the failed root is reported by id");
-    assert!(reason.contains("unknown dispatch purpose"), "{reason}");
+    assert_eq!(status(&fx, task_id.as_str()).await, TaskStatus::Completed);
     assert_eq!(
         scalar(&fx, "SELECT COUNT(*) FROM permission_denials WHERE source = 'governed' AND exit_class = 'DENIED_BY_PEP'").await,
         1,
