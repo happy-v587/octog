@@ -70,8 +70,11 @@ pub struct Capability {
     pub effect: Effect,
 }
 
-/// A source is either probed (with the observed, possibly empty, list) or
-/// absent from the record, which fails closed. There is no "unknown" state.
+/// A source is either probed (with the observed, possibly empty, list),
+/// proven absent by enumeration or isolation evidence, or not enumerated.
+/// `Empty` means the probe completed and confirmed the source exposes no
+/// capability; a source that could not be enumerated is `NotEnumerated`
+/// and can never admit a session.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SurfaceState {
@@ -79,6 +82,10 @@ pub enum SurfaceState {
     Empty,
     /// The probe observed these capabilities, in effective launch order.
     Probed(Vec<Capability>),
+    /// The probe could not prove the effective capability list of this
+    /// source. Diagnostic only: a record carrying this state never admits
+    /// a session.
+    NotEnumerated,
 }
 
 /// Exactly one state per bridge-observable source. A missing or extra key
@@ -99,6 +106,16 @@ impl Surface {
     /// Every bridge-observable source must be present exactly once.
     pub fn complete(&self) -> bool {
         self.0.len() == Source::BRIDGE.len()
+    }
+
+    /// Every source carries a complete enumeration (`Probed` or `Empty`).
+    /// `NotEnumerated` fails closed even when the record is otherwise intact.
+    pub fn enumerable(&self) -> bool {
+        self.complete()
+            && self
+                .0
+                .values()
+                .all(|state| !matches!(state, SurfaceState::NotEnumerated))
     }
 
     /// Iterate the recorded sources in order.

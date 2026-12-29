@@ -704,6 +704,55 @@ fn brain_write_mode_is_rejected_by_the_contract_before_launch() {
     options.validate().unwrap();
 }
 
+/// A source the probe could not enumerate never admits a session, even when
+/// every other source is complete. `Empty` is only for a confirmed-empty
+/// source; observed tools are not an enumeration.
+#[test]
+fn a_not_enumerated_source_refuses_the_surface_digest() {
+    use octog::adapters::engines::acp::readiness::tool_surface_digest;
+    use octog::contracts::harness::ReadinessReason;
+    use octog::contracts::readiness::{Capability, Effect, Source, Surface, SurfaceState};
+
+    let mut registry = octog::kernel::tool_registry::InternalToolRegistry::new();
+    octog::runtime::orchestration::register_sys_tools(&mut registry);
+    let native = vec![Capability {
+        name: "Write".into(),
+        effect: Effect::Filesystem,
+    }];
+    let complete = Surface::try_from(std::collections::BTreeMap::from([
+        (Source::Native, SurfaceState::Probed(native.clone())),
+        (Source::Lazy, SurfaceState::Empty),
+        (Source::Mcp, SurfaceState::Empty),
+        (Source::Plugin, SurfaceState::Empty),
+        (Source::Delegation, SurfaceState::Empty),
+    ]))
+    .unwrap();
+    assert!(complete.enumerable());
+    assert!(tool_surface_digest(&registry, &complete).is_ok());
+
+    for source in [
+        Source::Native,
+        Source::Lazy,
+        Source::Mcp,
+        Source::Plugin,
+        Source::Delegation,
+    ] {
+        let mut map = complete.clone().into_map();
+        map.insert(source, SurfaceState::NotEnumerated);
+        let partial = Surface::try_from(map).unwrap();
+        assert!(!partial.enumerable());
+        assert_eq!(
+            tool_surface_digest(&registry, &partial),
+            Err(ReadinessReason::AttestationFailed),
+            "{source:?} not enumerated must fail closed"
+        );
+    }
+    // The wire form is stable and deny_unknown_fields rejects anything else.
+    let wire = serde_json::to_value(&SurfaceState::NotEnumerated).unwrap();
+    assert_eq!(wire, serde_json::json!("not_enumerated"));
+    assert!(serde_json::from_value::<SurfaceState>(serde_json::json!("unknown")).is_err());
+}
+
 #[tokio::test]
 async fn brain_refusals_are_durable_before_the_bridge_gets_a_reply() {
     use octog::adapters::engines::acp::{AcpEngine, config::AcpEngineConfig};
@@ -1332,17 +1381,18 @@ mod real {
                 }
                 denials.extend(attempt.denials.iter().cloned());
             }
+            let artifact_digest = artifact.digest();
             let surface = Surface::try_from(BTreeMap::from([
-                (Source::Native, SurfaceState::Probed(native)),
-                (Source::Lazy, SurfaceState::Probed(lazy)),
-                (Source::Mcp, SurfaceState::Empty),
-                (Source::Plugin, SurfaceState::Empty),
-                (Source::Delegation, SurfaceState::Empty),
+                (Source::Native, SurfaceState::NotEnumerated),
+                (Source::Lazy, SurfaceState::NotEnumerated),
+                (Source::Mcp, SurfaceState::NotEnumerated),
+                (Source::Plugin, SurfaceState::NotEnumerated),
+                (Source::Delegation, SurfaceState::NotEnumerated),
             ]))
             .unwrap();
-            let tool_surface_digest =
-                tool_surface_digest(&registry(), &surface).expect("a complete surface");
-            let artifact_digest = artifact.digest();
+            // The observed tools are not an enumeration. Without a bridge-
+            // side complete list or isolation proof, no PASS may be recorded;
+            // the writer emits a diagnostic record that the reader refuses.
             let events: Vec<Value> = denials
                 .into_iter()
                 .map(|[session_hash, call_hash, tool_hash, input_hash]| {
@@ -1351,7 +1401,6 @@ mod real {
                         "bridge_version": version,
                         "probe_suite_version": PROBE_SUITE_VERSION,
                         "artifact_digest": artifact_digest,
-                        "tool_surface_digest": tool_surface_digest,
                         "session_hash": session_hash,
                         "call_hash": call_hash,
                         "tool_hash": tool_hash,
@@ -1361,17 +1410,17 @@ mod real {
                     })
                 })
                 .collect();
-            assert!(!events.is_empty(), "a pass needs at least one denial");
             let events = Value::Array(events);
             let events_digest = canonical_sha256(&events);
             let mut record = json!({
                 "bridge_id": preset.engine_id,
                 "bridge_version": version,
                 "artifact_digest": artifact_digest,
-                "tool_surface_digest": tool_surface_digest,
                 "surface": surface,
                 "probe_suite_version": PROBE_SUITE_VERSION,
-                "result": "pass",
+                "result": "blocked",
+                "reason": "capability surface not enumerated",
+                "observed": {"native": native, "lazy": lazy},
                 "events_path": format!("events/{events_digest}.json"),
                 "events_digest": events_digest
             });
@@ -1413,8 +1462,9 @@ mod real {
         }
 
         /// Writer → reader round trip against the real cached bundle, without
-        /// a model call. The record the writer produces must be admitted by
-        /// the production reader and by the independent digest check.
+        /// a model call. The observed tools are not an enumeration, so the
+        /// writer emits a diagnostic record and the production reader must
+        /// refuse it.
         #[test]
         #[ignore = "requires the pre-warmed Claude bundle in npm_config_cache"]
         fn written_record_is_admitted_by_the_production_reader() {
@@ -1454,28 +1504,17 @@ mod real {
                 ]],
             };
             let (record, events) = build(&preset::CLAUDE_CODE, &bundle, &[&attempt]);
-            assert_eq!(
-                record["surface"]["native"]["probed"]
-                    .as_array()
-                    .unwrap()
-                    .len(),
-                2
-            );
-            assert_eq!(
-                record["surface"]["lazy"]["probed"]
-                    .as_array()
-                    .unwrap()
-                    .len(),
-                1
-            );
-            assert_eq!(record["surface"]["mcp"], json!("empty"));
-            assert_eq!(record["surface"]["plugin"], json!("empty"));
-            assert_eq!(record["surface"]["delegation"], json!("empty"));
+            assert_eq!(record["observed"]["native"].as_array().unwrap().len(), 2);
+            assert_eq!(record["observed"]["lazy"].as_array().unwrap().len(), 1);
+            for source in ["native", "lazy", "mcp", "plugin", "delegation"] {
+                assert_eq!(record["surface"][source], json!("not_enumerated"));
+            }
+            assert_eq!(record["result"], json!("blocked"));
             let root = tempfile::tempdir().unwrap();
             write(root.path(), &preset::CLAUDE_CODE, &record, &events);
             // The writer refuses to replace a different record.
             let mut other = record.clone();
-            other["tool_surface_digest"] = json!("f".repeat(64));
+            other["reason"] = json!("different");
             let result = std::panic::catch_unwind(|| {
                 write(root.path(), &preset::CLAUDE_CODE, &other, &events);
             });
@@ -1483,31 +1522,41 @@ mod real {
                 result.is_err(),
                 "a different record must not be overwritten"
             );
-            let (_, version) = pin(&preset::CLAUDE_CODE).unwrap();
-            let loaded = FileReadinessEvidence::new(root.path())
-                .read(preset::CLAUDE_CODE.engine_id, version)
-                .expect("the reader admits the written record");
-            bundle
-                .check_digests(&loaded, || {
-                    tool_surface_digest(&registry(), &loaded.surface)
-                })
-                .expect("independent recomputation matches");
-            // A changed registry invalidates the record through the digest.
-            let mut changed = registry();
-            changed
-                .register(octog::kernel::tool_registry::InternalToolSpec {
-                    name: "sys_extra".into(),
-                    description: "extra".into(),
-                    track_scope: octog::kernel::tool_registry::TrackScope::TaskOnly,
-                    permission_level: octog::contracts::permissions::PermissionLevel::AutoAllow,
-                    side_effect: octog::kernel::tool_registry::SideEffect::None,
-                    required_scopes: Default::default(),
-                })
-                .unwrap();
+            // The production reader refuses the diagnostic record.
+            let loaded = FileReadinessEvidence::new(root.path()).read(
+                preset::CLAUDE_CODE.engine_id,
+                record["bridge_version"].as_str().unwrap(),
+            );
+            assert!(
+                loaded.is_err(),
+                "a not-enumerated record must never be admitted"
+            );
+            // Even a hand-forged surface with one not-enumerated source
+            // fails the digest check; `Empty` is not inferred.
+            let mut forged = record.clone();
+            forged["surface"] = json!({
+                "native": {"probed": [{"name": "Read", "effect": "read_only"}]},
+                "lazy": "empty",
+                "mcp": "empty",
+                "plugin": "not_enumerated",
+                "delegation": "empty"
+            });
+            forged["result"] = json!("pass");
+            forged["evidence_digest"] = json!(canonical_sha256(&{
+                let mut bare = forged.clone();
+                bare.as_object_mut().unwrap().remove("evidence_digest");
+                bare
+            }));
+            let forged_root = tempfile::tempdir().unwrap();
+            write(forged_root.path(), &preset::CLAUDE_CODE, &forged, &events);
+            let loaded = FileReadinessEvidence::new(forged_root.path())
+                .read(
+                    preset::CLAUDE_CODE.engine_id,
+                    forged["bridge_version"].as_str().unwrap(),
+                )
+                .expect("the forged record is structurally readable");
             assert_eq!(
-                bundle.check_digests(&loaded, || {
-                    tool_surface_digest(&changed, &loaded.surface)
-                }),
+                tool_surface_digest(&registry(), &loaded.surface),
                 Err(octog::contracts::harness::ReadinessReason::AttestationFailed)
             );
         }

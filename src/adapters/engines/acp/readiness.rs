@@ -267,13 +267,13 @@ pub fn governed_group(registry: &InternalToolRegistry) -> Result<Vec<Value>, Rea
 /// registry. The record carries only the five bridge-observable sources; the
 /// governed group never enters it and is always recomputed from the live
 /// registry, so a registry change invalidates every prior record through the
-/// digest alone. A missing source, a duplicate name across sources or an
-/// empty name is refused.
+/// digest alone. A missing source, a source that was not enumerated, a
+/// duplicate name across sources or an empty name is refused.
 pub fn tool_surface_digest(
     registry: &InternalToolRegistry,
     surface: &Surface,
 ) -> Result<String, ReadinessReason> {
-    if !surface.complete() {
+    if !surface.enumerable() {
         return Err(AttestationFailed);
     }
     let mut names = BTreeSet::new();

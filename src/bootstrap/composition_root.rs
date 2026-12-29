@@ -323,6 +323,9 @@ impl RunSession {
             Some(crate::contracts::readiness::SurfaceState::Empty) if mounts_mcp => {
                 return Err(ReadinessReason::AttestationFailed);
             }
+            Some(crate::contracts::readiness::SurfaceState::NotEnumerated) => {
+                return Err(ReadinessReason::AttestationFailed);
+            }
             _ => {}
         }
         readiness::tool_surface_digest(&registry, &record.surface)
