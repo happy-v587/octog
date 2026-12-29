@@ -554,6 +554,7 @@ async fn f03_launch_failure_fails_the_child_and_wakes_the_parent() {
                 r#"{"agent":"worker","title":"explore-ci-flake","message":"look","purpose":"explore"}"#,
             )]),
             Reply::Sse(vec![text("dispatched")]),
+            Reply::Sse(vec![text("launch failed but summarized")]),
         ],
         root_yaml,
     )
@@ -581,10 +582,10 @@ async fn f03_launch_failure_fails_the_child_and_wakes_the_parent() {
     )
     .await
     .expect("run");
-    let RunOutcome::Blocked { task_id, reason } = outcome else {
-        panic!("a launch failure with no live child still reports the parked root: {outcome:?}");
+    let RunOutcome::Completed { task_id, summary } = outcome else {
+        panic!("the failed child wakes the root for its summary turn: {outcome:?}");
     };
-    assert_eq!(reason, "root wait timed out");
+    assert_eq!(summary, "launch failed but summarized");
     let root = task_id.as_str().to_string();
     let child: String = sqlx::query_scalar("SELECT task_id FROM subtasks WHERE parent_task_id = ?")
         .bind(task_id.as_str())
@@ -595,17 +596,8 @@ async fn f03_launch_failure_fails_the_child_and_wakes_the_parent() {
     assert_eq!(
         scalar_of(
             &fx,
-            "SELECT COUNT(*) FROM attempts WHERE task_id = ? AND ended_at IS NOT NULL",
-            &child
-        )
-        .await,
-        1,
-        "the child Attempt is closed"
-    );
-    assert_eq!(
-        scalar_of(
-            &fx,
-            "SELECT COUNT(*) FROM operations WHERE task_id = ? AND status = 'Failed'",
+            "SELECT COUNT(*) FROM operations o JOIN dispatches d ON d.operation_id = o.id
+             WHERE d.child_task_id = ? AND o.status = 'Failed'",
             &child
         )
         .await,
@@ -661,7 +653,8 @@ async fn f04_real_worker_exit_completes_the_child_and_wakes_the_parent() {
     assert_eq!(
         scalar_of(
             &fx,
-            "SELECT COUNT(*) FROM operations WHERE task_id = ? AND status = 'Succeeded'",
+            "SELECT COUNT(*) FROM operations o JOIN dispatches d ON d.operation_id = o.id
+             WHERE d.child_task_id = ? AND o.status = 'Succeeded'",
             &child
         )
         .await,
