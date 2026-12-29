@@ -187,9 +187,15 @@ The acceptance run owns the only way to turn a probe PASS into `probe_ok`. Its e
 is owned by octog and stored in the octog data directory at
 `readiness/brain-probe/<bridge-id>/<exact-bridge-version>.json`. The record binds `bridge_id`,
 `bridge_version`, `artifact_digest`, `tool_surface_digest`, `probe_suite_version`, `result`, and
-the immutable path to the recorded probe events. `artifact_digest` covers the complete resolved
-bridge artifact that will execute (the executable or package bundle, using the repository's
-canonical content-digest rules); `tool_surface_digest` covers the ordered capability manifest from
+the immutable path to the recorded probe events. `artifact_digest` covers the **complete execution
+artifact chain** that will run, not only the ACP bridge package: the bridge package, the SDK or
+app-server it delegates to, the native agent binary that actually executes, and the runtime
+components that affect tool injection (the Node runtime and the platform-specific optional
+dependency packages). If any key artifact cannot be resolved or digested stably, no PASS may be
+recorded. octog digests every file of the resolved `node_modules` tree except the npm `.bin`
+launcher shims; the platform binary ships as an optional dependency inside that same tree and is
+therefore covered (using the repository's canonical content-digest rules). `tool_surface_digest`
+covers the ordered capability manifest from
 step 2. The record uses the repository's canonical JSON and digest conventions. A bridge id is
 the stable preset or plugin harness id; the exact version is the same identity supplied by the
 launcher, not a prefix.
@@ -207,6 +213,52 @@ deterministic capability surface, no PASS may be recorded. Dispatch never infers
 prior version, an absent record, or the existence of the acceptance test. A bridge-version,
 artifact, surface or probe-suite change invalidates the old record by failing an exact-match
 check; re-running the acceptance test is the only way to produce new evidence.
+
+### Effective capability manifest (bridge → octog, octog/octog#115)
+
+ACP v1 has no agent → client interface that returns the effective tool inventory of the running
+session, so octog defines a `_meta` extension contract. octog sends
+`_meta.octog.launchDigest` on both the `session/new` request and the `session/set_mode` request
+that follows it: the canonical digest of the whole launch it is performing (the `session/new`
+request covering cwd, `settingSources`, MCP mounts and the rest of the launch configuration,
+plus the mode id it is about to set, with the `launchDigest` echo field itself excluded). The
+bridge answers on the **`session/set_mode` response** under `_meta.octog`, because the mode is
+part of the launch and the surface to attest is the one in effect after it; an answer on
+`session/new` alone describes a pre-mode surface and is not consumed:
+
+- `version`: currently `"1"`; any other version counts as no answer;
+- `bridge_id`, `bridge_version`, `artifact_digest`: must equal the pin and artifact digest octog
+  resolved independently;
+- `launch_digest`: an exact echo of the request's `launchDigest`; any difference is refused;
+- `sources`: exactly one entry for each of `native`, `lazy`, `mcp`, `plugin`, `delegation`, valued
+  either `{"complete": [{"name", "effect"}, ...]}` or `"incomplete"`. The list must be the
+  capabilities actually effective for this session, not a static superset or a configuration
+  intent, and the bridge **must** derive it from the same immutable list it hands to the
+  underlying runtime, so injection and manifest cannot drift. `incomplete` means "could not
+  enumerate"; an empty list must never stand in for "unknown".
+
+octog's verification boundary: it proves the manifest is bound to the identity it resolved and to
+the launch it sent, and that it equals the acceptance record. It cannot prove, from the outside,
+that the bridge's injection path used the same list — that guarantee is structural in the bridge
+and is why a bridge answer is evidence only together with the recorded probe. Any bridge-issued
+"injection attestation" would merely move the same trust one level up, so octog does not consume
+one; a manifest the bridge cannot derive from its injection path is `incomplete`, not a guess.
+
+At admission octog maps all of the following to `attestation-failed`, before any prompt is sent:
+no `_meta.octog`, a wrong version, a missing or extra source, any `incomplete` source, an identity
+or `launch_digest` mismatch, or a manifest whose surface differs from the acceptance record (any
+capability added or omitted). Neither pinned bridge currently answers the contract, so `native`,
+`lazy` and `delegation` stay `not_enumerated` and brain readiness remains BLOCKED; implementing the
+bridge side is upstream work.
+
+**Time boundary of the manifest.** The manifest is a **static snapshot** taken at admission (the
+`session/set_mode` answer); octog verifies it once at that moment and does not observe capability
+changes inside a turn. A bridge that discovers, adds or removes capabilities during the session
+(lazy tools after `ToolSearch`, delegation from subagents or dynamic workflows) **must** mark the
+affected source `incomplete`; otherwise octog keeps using a surface that has already gone stale.
+Updating the manifest per capability generation and comparing it before every tool call is a
+follow-up bridge-side contract; until it exists, any source that claims dynamic discovery can only
+be `incomplete`. octog's own fail-closed rule is not relaxed by this: no bridge answer, no PASS.
 
 ## Configuration isolation evidence
 

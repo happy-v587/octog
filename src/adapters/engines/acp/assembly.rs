@@ -15,20 +15,20 @@ use agent_client_protocol::v1::schema::{
     SetSessionModeRequest, SystemPrompt, SystemPromptMode, TextContent,
 };
 
+use crate::contracts::errors::{AgentError, EngineError};
 use crate::contracts::ports::{SessionOptions, SystemPromptMode as SpecMode};
+use crate::contracts::readiness::CapabilityManifest;
+use crate::kernel::json_digest::canonical_sha256;
 
-/// Derive the wire id from the preset and the immutable session options together.
-pub(super) fn set_mode(
-    engine: &str,
-    session_id: &str,
-    options: &SessionOptions,
-) -> Option<SetSessionModeRequest> {
+/// Derive the wire mode id from the preset and the immutable session options
+/// together. It is part of the launch digest and of the `session/set_mode`
+/// request the driver sends right after `session/new`.
+pub(super) fn mode_id(engine: &str, options: &SessionOptions) -> Option<&'static str> {
     options.validate().ok()?;
-    let preset = super::preset::PRESETS
+    super::preset::PRESETS
         .iter()
-        .find(|preset| preset.engine_id == engine)?;
-    let id = preset.mode_id(options.permission_mode)?;
-    Some(SetSessionModeRequest::new(session_id.to_owned(), id))
+        .find(|preset| preset.engine_id == engine)?
+        .mode_id(options.permission_mode)
 }
 
 /// Builds the `session/new` request for `options` against the agent's advertised session
@@ -38,6 +38,113 @@ pub fn new_session_request(
     capabilities: &SessionCapabilities,
 ) -> NewSessionRequest {
     session_request(options, capabilities, true)
+}
+
+/// The `_meta.octog` key carrying the launch digest to the bridge.
+pub(super) const LAUNCH_DIGEST_KEY: &str = "launchDigest";
+
+/// The manifest a bridge answered under `_meta.octog` on `session/set_mode`, or
+/// `None` when it answered nothing, something malformed, or something that
+/// does not satisfy the contract (wrong version, missing source). Nothing
+/// here repairs a partial answer: an unadmissible manifest is no manifest.
+pub(super) fn answered_manifest(
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<CapabilityManifest> {
+    let manifest: CapabilityManifest = serde_json::from_value(
+        meta?
+            .get(crate::contracts::readiness::CAPABILITY_MANIFEST_KEY)?
+            .clone(),
+    )
+    .ok()?;
+    manifest.is_admissible().then_some(manifest)
+}
+
+/// Build the `session/new` request for the live handshake, the launch digest
+/// octog computes from the whole launch (`session/new` plus the mode octog
+/// will set right after), and the `session/set_mode` request carrying the
+/// same `_meta.octog.launchDigest`. The bridge echoes that digest so the
+/// manifest is bound to the launch; `launch_digest` excludes the echo field,
+/// so a bridge cannot influence the value octog compares against. The
+/// `session_id` is filled in by the driver once `session/new` answers.
+pub(super) fn launch_request(
+    options: &SessionOptions,
+    capabilities: &SessionCapabilities,
+    isolated: bool,
+    mode: Option<&'static str>,
+) -> Result<(NewSessionRequest, SetSessionModeRequest, String), AgentError> {
+    let request = session_request(options, capabilities, isolated);
+    let digest = launch_digest(&request, mode)?;
+    let mut request = request;
+    let mut meta = request.meta.take().unwrap_or_default();
+    carry_launch_digest(&mut meta, &digest)?;
+    request.meta = Some(meta);
+    let set_mode = SetSessionModeRequest::new(
+        String::new(),
+        mode.ok_or(AgentError::Engine(EngineError::Admission(
+            crate::contracts::harness::ReadinessReason::ModeUnsupported,
+        )))?,
+    );
+    let mut set_meta = serde_json::Map::new();
+    carry_launch_digest(&mut set_meta, &digest)?;
+    Ok((request, set_mode.meta(set_meta), digest))
+}
+
+fn carry_launch_digest(
+    meta: &mut serde_json::Map<String, serde_json::Value>,
+    digest: &str,
+) -> Result<(), AgentError> {
+    let octog = meta
+        .entry(crate::contracts::readiness::CAPABILITY_MANIFEST_KEY.to_owned())
+        .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    octog
+        .as_object_mut()
+        .ok_or_else(|| {
+            AgentError::Engine(EngineError::StartupFailed {
+                engine: "acp".to_owned(),
+                reason: "session request meta is not an object".to_owned(),
+            })
+        })?
+        .insert(
+            LAUNCH_DIGEST_KEY.to_owned(),
+            serde_json::Value::String(digest.to_owned()),
+        );
+    Ok(())
+}
+
+/// Digest of the launch octog is about to perform: the `session/new`
+/// request and the mode it will set immediately afterwards. A bridge echoes
+/// it in its capability manifest so the manifest is bound to the cwd, MCP
+/// mounts, settings tier and effective mode octog actually asked for
+/// (octog/octog#115). Computed before anything leaves octog, so the
+/// comparison value never comes from the bridge. The echo field is excluded
+/// (and an `_meta.octog` left empty by that removal is dropped), so the
+/// request as sent digests exactly like the bare request.
+pub fn launch_digest(
+    request: &NewSessionRequest,
+    mode: Option<&str>,
+) -> Result<String, AgentError> {
+    let mut value = serde_json::to_value(request).map_err(|_| EngineError::StartupFailed {
+        engine: "acp".to_owned(),
+        reason: "session request is not serializable".to_owned(),
+    })?;
+    if let Some(meta) = value
+        .get_mut("_meta")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let key = crate::contracts::readiness::CAPABILITY_MANIFEST_KEY;
+        let emptied = meta.get_mut(key).and_then(|octog| {
+            octog
+                .as_object_mut()
+                .map(|octog| octog.remove(LAUNCH_DIGEST_KEY).is_some() && octog.is_empty())
+        }) == Some(true);
+        if emptied {
+            meta.remove(key);
+        }
+    }
+    Ok(canonical_sha256(&serde_json::json!({
+        "session_new": value,
+        "set_mode": mode,
+    })))
 }
 
 /// Generic ACP transports do not receive built-in bridge extensions.
@@ -103,6 +210,93 @@ mod tests {
     use crate::contracts::skills::SkillRef;
 
     #[test]
+    fn launch_digest_tracks_the_effective_launch_configuration() {
+        let base = launch_digest(
+            &new_session_request(&options(), &capabilities(None)),
+            Some("default"),
+        )
+        .unwrap();
+        let same = launch_digest(
+            &new_session_request(&options(), &capabilities(None)),
+            Some("default"),
+        )
+        .unwrap();
+        assert_eq!(base, same);
+        let mut moved = options();
+        moved.workdir = "/elsewhere".to_owned();
+        assert_ne!(
+            base,
+            launch_digest(
+                &new_session_request(&moved, &capabilities(None)),
+                Some("default")
+            )
+            .unwrap()
+        );
+        let mut mounted = options();
+        mounted.mcp_servers.clear();
+        assert_ne!(
+            base,
+            launch_digest(
+                &new_session_request(&mounted, &capabilities(None)),
+                Some("default")
+            )
+            .unwrap()
+        );
+        // The settings tier octog asks for rides in `_meta.claudeCode`, so
+        // the bridge that receives a different tier answers a different echo.
+        let mut isolated = session_request(&options(), &capabilities(None), true);
+        isolated = isolated.meta(
+            serde_json::json!({"claudeCode": {"options": {
+            "settingSources": []}}})
+            .as_object()
+            .cloned(),
+        );
+        assert_ne!(base, launch_digest(&isolated, Some("default")).unwrap());
+        // The mode octog sets right after `session/new` is part of the launch:
+        // a bridge attesting another mode answers another echo.
+        assert_ne!(
+            base,
+            launch_digest(
+                &new_session_request(&options(), &capabilities(None)),
+                Some("read-only")
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            base,
+            launch_digest(&new_session_request(&options(), &capabilities(None)), None).unwrap()
+        );
+    }
+
+    #[test]
+    fn launch_request_carries_one_digest_on_both_requests() {
+        let (new, set_mode, digest) =
+            launch_request(&options(), &capabilities(None), true, Some("default")).unwrap();
+        let echo = |request: &serde_json::Value| {
+            request["_meta"]["octog"]["launchDigest"]
+                .as_str()
+                .map(str::to_owned)
+        };
+        let new = serde_json::to_value(new).unwrap();
+        let set_mode = serde_json::to_value(set_mode).unwrap();
+        assert_eq!(echo(&new).as_deref(), Some(digest.as_str()));
+        assert_eq!(echo(&set_mode).as_deref(), Some(digest.as_str()));
+        // The digest octog compares against never includes the echo field: the
+        // request as sent (carrying the echo) digests exactly like the bare
+        // request for the same launch.
+        let sent: NewSessionRequest = serde_json::from_value(new).unwrap();
+        assert_eq!(
+            launch_digest(&sent, Some("default")).unwrap(),
+            launch_digest(
+                &session_request(&options(), &capabilities(None), true),
+                Some("default")
+            )
+            .unwrap()
+        );
+        assert!(launch_request(&options(), &capabilities(None), true, None).is_err());
+    }
+
+    #[test]
     fn generic_transports_do_not_receive_preset_metadata() {
         let request = session_request(&options(), &capabilities(None), false);
         assert!(
@@ -125,13 +319,16 @@ mod tests {
             options.role = SessionRole::Worker;
             options.permission_mode = mode;
             options.validate().unwrap();
-            let first = set_mode(CLAUDE_CODE.engine_id, "sid", &options);
-            let second = set_mode(CODEX.engine_id, "sid", &options);
+            let first = mode_id(CLAUDE_CODE.engine_id, &options);
+            let second = mode_id(CODEX.engine_id, &options);
             assert_eq!(first.is_some(), mode == PermissionMode::Default);
             assert_eq!(second.is_some(), mode != PermissionMode::Default);
-            assert!(set_mode("acp:other", "sid", &options).is_none());
+            assert!(mode_id("acp:other", &options).is_none());
+            assert_eq!(first.or(second), Some(expected));
+            // The same id rides on the `session/set_mode` request the driver
+            // sends, which is the shape the bridge acknowledges.
             assert_eq!(
-                serde_json::to_value(first.or(second).unwrap()).unwrap(),
+                serde_json::to_value(SetSessionModeRequest::new("sid", expected)).unwrap(),
                 serde_json::json!({"sessionId":"sid","modeId":expected})
             );
             let new =
@@ -158,7 +355,7 @@ mod tests {
                 )
             ))
         ));
-        assert!(set_mode(CODEX.engine_id, "sid", &options).is_none());
+        assert!(mode_id(CODEX.engine_id, &options).is_none());
     }
 
     fn options() -> SessionOptions {
