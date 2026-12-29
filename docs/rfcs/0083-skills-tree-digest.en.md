@@ -419,13 +419,15 @@ description of the RFC PR and not here, because they change with every change to
 
 One limit of the proposal as tested belongs here:
 
-- **Windows: run once by a maintainer, not by the author.** The author had no Windows machine.
-  A maintainer ran the prototype on Windows 11 with toolchain 1.95.0 for
-  `x86_64-pc-windows-msvc`, at commit `7332a07` of the RFC PR: `cargo test --locked --test
-  skills_tree_digest` gave 32 passed and 4 failed. All four failures came from the golden
-  vector, which had a file at `0755`, a mode a Windows file cannot carry. The golden vector now
-  has every file at `0644`, and the `0755` variant is a Unix-only value. The change was not run
-  on Windows when this text was written.
+- **Windows: run by a maintainer, not by the author.** The author had no Windows machine and ran
+  no test there. A maintainer ran the prototype on Windows 11 with toolchain 1.95.0 for
+  `x86_64-pc-windows-msvc`, at commit `4f6b612` of the RFC PR: `cargo test --locked --test
+  skills_tree_digest` gave 36 passed, 0 failed and 0 ignored, and the golden-vector tests pass with
+  every file of the vector at `0644`. The other four commands of the acceptance set (`cargo fmt`,
+  `cargo clippy -D warnings`, `octog-archcheck` and `octog-test-isolation`) exited `0`. The
+  `0755` variant of the golden vector is a Unix-only value. The first run, at `7332a07`, gave 32
+  passed and 4 failed; all four failures came from the golden vector of that commit, which had a
+  file at `0755`, a mode a Windows file cannot carry.
 
 # Drawbacks
 

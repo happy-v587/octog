@@ -267,7 +267,7 @@ scripts/deploy.sh  0644  "#!/bin/sh\necho deploy\n"
 
 提案在验证中的一项限制属于本文档：
 
-- **Windows：由维护者运行过一次，作者未运行。** 作者没有 Windows 机器。一位维护者在 Windows 11 上使用工具链 1.95.0（`x86_64-pc-windows-msvc`），在 RFC 拉取请求的提交 `7332a07` 上运行了原型：`cargo test --locked --test skills_tree_digest` 的结果为 32 个通过、4 个失败。四个失败都来自黄金向量：其中一个文件为 `0755`，而 Windows 上的文件不可能带有这个权限位。现在黄金向量中的每个文件都是 `0644`，`0755` 的变体是仅在 Unix 上存在的值。写下这段文字时，这项改动尚未在 Windows 上重新运行。
+- **Windows：由维护者运行，作者未运行。** 作者没有 Windows 机器，也没有在 Windows 上运行过测试。一位维护者在 Windows 11 上使用工具链 1.95.0（`x86_64-pc-windows-msvc`），在 RFC 拉取请求的提交 `4f6b612` 上运行了原型：`cargo test --locked --test skills_tree_digest` 的结果为 36 个通过、0 个失败、0 个忽略，黄金向量测试通过，向量中的每个文件都是 `0644`。验收所要求的其余四个命令（`cargo fmt`、`cargo clippy -D warnings`、`octog-archcheck` 和 `octog-test-isolation`）都以退出码 `0` 结束。黄金向量的 `0755` 变体是仅在 Unix 上存在的值。第一次运行在提交 `7332a07` 上，结果为 32 个通过、4 个失败；四个失败都来自该提交的黄金向量：其中一个文件为 `0755`，而 Windows 上的文件不可能带有这个权限位。
 
 # Drawbacks
 
