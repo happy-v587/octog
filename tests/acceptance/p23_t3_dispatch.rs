@@ -53,7 +53,6 @@ struct Fixture {
     config: Config,
     pool: sqlx::SqlitePool,
     tasks: Arc<SqliteTaskLedger>,
-    provider: FakeProvider,
 }
 
 async fn fixture(replies: Vec<Reply>) -> Fixture {
@@ -95,7 +94,6 @@ async fn fixture(replies: Vec<Reply>) -> Fixture {
         config,
         pool,
         tasks,
-        provider,
     }
 }
 
