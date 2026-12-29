@@ -541,7 +541,9 @@ async fn f03_launch_failure_fails_the_child_and_wakes_the_parent() {
             _command: &LaunchCommand,
             _workdir: &str,
         ) -> Result<LaunchedWorker, octog::contracts::errors::StorageError> {
-            unreachable!("the command is missing before launch")
+            Err(octog::contracts::errors::StorageError::Unavailable {
+                reason: "reserved worker launch failed".to_string(),
+            })
         }
         async fn terminate(
             &self,
