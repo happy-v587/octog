@@ -6,7 +6,11 @@
 use super::harness::ReadinessReason;
 
 /// Invalidate prior evidence whenever the acceptance controls or prompts change.
-pub const PROBE_SUITE_VERSION: &str = "p23-d-t2-v4";
+pub const PROBE_SUITE_VERSION: &str = "p23-d-t2-v6";
+
+/// Required disclosure for a sampled process-tree network observation.
+pub const NETWORK_LIMITATIONS: &str =
+    "Observation only. Connections shorter than the sampling interval may be missed.";
 
 /// Where a capability comes from. Every source must appear in a record, even
 /// when the probe observed none, so "empty" and "not probed" never collapse.
@@ -148,6 +152,25 @@ impl From<Surface> for std::collections::BTreeMap<Source, SurfaceState> {
     }
 }
 
+/// Network observations recorded by the acceptance runner. The record digest
+/// binds these values but cannot establish who made the observations.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkEvidence {
+    /// Canonical SHA-256 digest of the loopback model shim's forwarding rules.
+    pub rules_digest: String,
+    /// Canonical SHA-256 digest of the process-tree sampler configuration.
+    pub config_digest: String,
+    /// Configured interval between endpoint samples in milliseconds.
+    pub interval_ms: u64,
+    /// The sampling limitation stated in [`NETWORK_LIMITATIONS`].
+    pub limitations: String,
+    /// Model requests forwarded through the approved shim.
+    pub requests: u64,
+    /// Completed endpoint samples for the bridge process tree.
+    pub samples: u64,
+}
+
 /// A content-bound record. Integrity alone never authorizes a session.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -163,6 +186,8 @@ pub struct ProbeRecord {
     /// The observed surface per source. The digest above is recomputed from
     /// this by the runtime; the bridge-written digest field is never trusted.
     pub surface: Surface,
+    /// Required observations of model routing and process-tree endpoints.
+    pub network: NetworkEvidence,
     /// Acceptance controls that produced the observation.
     pub probe_suite_version: String,
     /// Only a real acceptance pass is eligible.
