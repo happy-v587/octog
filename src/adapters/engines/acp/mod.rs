@@ -58,6 +58,7 @@ use crate::contracts::ports::{
     AgentSession, DenialExit, DenialSource, ExecutionEnginePort, PermissionDenial,
     PermissionHandler, SessionOptions, ToolOperationLedger,
 };
+use crate::contracts::readiness::CapabilityManifest;
 use crate::kernel::json_digest::canonical_sha256;
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::tool_name::{NormalizedTool, normalize_tool_call};
@@ -78,15 +79,19 @@ const NAME_CACHE_LIMIT: usize = 256;
 /// handshake the SDK can fail **before** running that closure, and the caller would then get a
 /// generic "connection ended" instead of the agent's own exit status and stderr size. Both parties take
 /// the sender, and the first one to take it is the one that reports the outcome.
-type HandshakeSlot = Arc<Mutex<Option<oneshot::Sender<Result<String, AgentError>>>>>;
+/// The session id plus whatever capability manifest the bridge answered on
+/// `session/new`. A bridge that answers nothing yields `None`; only brain
+/// admission requires the manifest, a worker session does not.
+type Handshake = (String, Option<CapabilityManifest>, String);
+type HandshakeSlot = Arc<Mutex<Option<oneshot::Sender<Result<Handshake, AgentError>>>>>;
 
 /// Takes the handshake sender; `None` means the outcome was already reported.
-fn take_handshake(slot: &HandshakeSlot) -> Option<oneshot::Sender<Result<String, AgentError>>> {
+fn take_handshake(slot: &HandshakeSlot) -> Option<oneshot::Sender<Result<Handshake, AgentError>>> {
     slot.lock().ok().and_then(|mut slot| slot.take())
 }
 
 /// Reports the handshake outcome, if nobody has reported it yet.
-fn report_handshake(slot: &HandshakeSlot, outcome: Result<String, AgentError>) {
+fn report_handshake(slot: &HandshakeSlot, outcome: Result<Handshake, AgentError>) {
     if let Some(sender) = take_handshake(slot) {
         let _ = sender.send(outcome);
     }
@@ -248,6 +253,8 @@ enum Command {
 #[derive(Debug)]
 pub struct AcpSession {
     session_id: String,
+    manifest: Option<CapabilityManifest>,
+    launch_digest: String,
     closed: AtomicBool,
     commands: mpsc::Sender<Command>,
     finished: Arc<Notify>,
@@ -298,8 +305,8 @@ impl AcpSession {
             reclaimed.notify_one();
         });
 
-        let session_id = match ready_rx.await {
-            Ok(Ok(session_id)) => session_id,
+        let (session_id, manifest, launch_digest) = match ready_rx.await {
+            Ok(Ok((session_id, manifest, launch_digest))) => (session_id, manifest, launch_digest),
             Ok(Err(error)) => {
                 // Reclaim the process tree before a failed CLI probe drops the runtime.
                 let _ = driver.await;
@@ -316,6 +323,8 @@ impl AcpSession {
 
         Ok(Self {
             session_id,
+            manifest,
+            launch_digest,
             closed: AtomicBool::new(false),
             commands: commands_tx,
             finished,
@@ -328,6 +337,14 @@ impl AcpSession {
 impl AgentSession for AcpSession {
     fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    fn capability_manifest(&self) -> Option<CapabilityManifest> {
+        self.manifest.clone()
+    }
+
+    fn launch_digest(&self) -> Option<String> {
+        Some(self.launch_digest.clone())
     }
 
     async fn prompt(
@@ -675,6 +692,7 @@ async fn run_session(
 
     // Assigned on the only `initialize` outcome that does not return early.
     let new_session;
+    let launch_digest;
     let auth_status;
     let initialized = timeout(
         handshake,
@@ -747,16 +765,24 @@ async fn run_session(
                     return Ok(());
                 }
             }
-            new_session = assembly::session_request(
+            match assembly::launch_request(
                 &state.options,
                 &response.agent_capabilities.session_capabilities,
                 state.config.is_isolated(),
-            );
+            ) {
+                Ok(built) => {
+                    (new_session, launch_digest) = built;
+                }
+                Err(error) => {
+                    report_handshake(ready, Err(error));
+                    return Ok(());
+                }
+            }
         }
     }
 
     let new_session = timeout(handshake, cx.send_request(new_session).block_task()).await;
-    let session_id = match new_session {
+    let (session_id, manifest) = match new_session {
         Err(_) => {
             report_handshake(
                 ready,
@@ -787,7 +813,8 @@ async fn run_session(
                     .initial_mode
                     .set(modes.current_mode_id.0.to_string());
             }
-            response.session_id.0.to_string()
+            let manifest = assembly::answered_manifest(response.meta.as_ref());
+            (response.session_id.0.to_string(), manifest)
         }
     };
 
@@ -827,7 +854,10 @@ async fn run_session(
                     .lock()
                     .expect("session id lock is not poisoned") = Some(session_id.clone());
                 info!(engine = engine_id, "acp session created");
-                report_handshake(ready, Ok(session_id.clone()));
+                report_handshake(
+                    ready,
+                    Ok((session_id.clone(), manifest.clone(), launch_digest.clone())),
+                );
             }
             Command::Prompt {
                 text,
@@ -1541,6 +1571,8 @@ mod tests {
         let (commands, mut queue) = mpsc::channel(COMMAND_QUEUE);
         let session = AcpSession {
             session_id: "session-1".into(),
+            manifest: None,
+            launch_digest: String::new(),
             closed: AtomicBool::new(false),
             commands,
             finished: Arc::new(Notify::new()),
@@ -1675,6 +1707,8 @@ mod tests {
         let (commands, _receiver) = mpsc::channel(COMMAND_QUEUE);
         let session = AcpSession {
             session_id: "session-1".to_string(),
+            manifest: None,
+            launch_digest: String::new(),
             closed: AtomicBool::new(false),
             commands,
             finished: Arc::new(Notify::new()),

@@ -218,6 +218,21 @@ pub trait AgentSession: Send + Sync {
     /// Session identifier.
     fn session_id(&self) -> &str;
 
+    /// The effective capability manifest the Engine returned for this exact
+    /// session (octog/octog#115), or `None` when the Engine does not expose
+    /// one. The value is whatever the bridge answered; admission verifies it
+    /// against the independently resolved identity before trusting it.
+    fn capability_manifest(&self) -> Option<super::readiness::CapabilityManifest> {
+        None
+    }
+
+    /// The digest of the exact launch request octog sent for this session,
+    /// when the Engine computes one. Admission compares it with the echo in
+    /// [`capability_manifest`](Self::capability_manifest).
+    fn launch_digest(&self) -> Option<String> {
+        None
+    }
+
     /// Sends one prompt and streams execution events through `event_tx`.
     ///
     /// The return value is the final text result of that turn. Once `event_tx` is closed the

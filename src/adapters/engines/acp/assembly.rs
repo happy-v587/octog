@@ -15,7 +15,10 @@ use agent_client_protocol::v1::schema::{
     SetSessionModeRequest, SystemPrompt, SystemPromptMode, TextContent,
 };
 
+use crate::contracts::errors::{AgentError, EngineError};
 use crate::contracts::ports::{SessionOptions, SystemPromptMode as SpecMode};
+use crate::contracts::readiness::CapabilityManifest;
+use crate::kernel::json_digest::canonical_sha256;
 
 /// Derive the wire id from the preset and the immutable session options together.
 pub(super) fn set_mode(
@@ -38,6 +41,78 @@ pub fn new_session_request(
     capabilities: &SessionCapabilities,
 ) -> NewSessionRequest {
     session_request(options, capabilities, true)
+}
+
+/// The `_meta.octog` key carrying the launch digest to the bridge.
+pub(super) const LAUNCH_DIGEST_KEY: &str = "launchDigest";
+
+/// The manifest a bridge answered under `_meta.octog` on `session/new`, or
+/// `None` when it answered nothing, something malformed, or something that
+/// does not satisfy the contract (wrong version, missing source). Nothing
+/// here repairs a partial answer: an unadmissible manifest is no manifest.
+pub(super) fn answered_manifest(
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<CapabilityManifest> {
+    let manifest: CapabilityManifest = serde_json::from_value(
+        meta?
+            .get(crate::contracts::readiness::CAPABILITY_MANIFEST_KEY)?
+            .clone(),
+    )
+    .ok()?;
+    manifest.is_admissible().then_some(manifest)
+}
+
+/// Build the request for the live handshake and the launch digest octog
+/// computes from it. The digest is sent under `_meta.octog.launchDigest` so
+/// the bridge can echo it; `launch_digest` ignores that field, so a bridge
+/// cannot influence the value octog compares against.
+pub(super) fn launch_request(
+    options: &SessionOptions,
+    capabilities: &SessionCapabilities,
+    isolated: bool,
+) -> Result<(NewSessionRequest, String), AgentError> {
+    let request = session_request(options, capabilities, isolated);
+    let digest = launch_digest(&request)?;
+    let mut request = request;
+    let mut meta = request.meta.take().unwrap_or_default();
+    let octog = meta
+        .entry(crate::contracts::readiness::CAPABILITY_MANIFEST_KEY.to_owned())
+        .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    octog
+        .as_object_mut()
+        .ok_or_else(|| {
+            AgentError::Engine(EngineError::StartupFailed {
+                engine: "acp".to_owned(),
+                reason: "session request meta is not an object".to_owned(),
+            })
+        })?
+        .insert(
+            LAUNCH_DIGEST_KEY.to_owned(),
+            serde_json::Value::String(digest.clone()),
+        );
+    request.meta = Some(meta);
+    Ok((request, digest))
+}
+
+/// Digest of the `session/new` request octog is about to send. A bridge
+/// echoes it in its capability manifest so the manifest is bound to the cwd,
+/// MCP mounts, settings tier and mode octog actually asked for
+/// (octog/octog#115). Computed before the request leaves octog, so the
+/// comparison value never comes from the bridge. `_meta.octog` carries the
+/// digest to the bridge and is excluded here: the bridge must echo the
+/// launch it was given, not a digest of its own answer.
+pub fn launch_digest(request: &NewSessionRequest) -> Result<String, AgentError> {
+    let mut value = serde_json::to_value(request).map_err(|_| EngineError::StartupFailed {
+        engine: "acp".to_owned(),
+        reason: "session request is not serializable".to_owned(),
+    })?;
+    if let Some(meta) = value
+        .get_mut("_meta")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        meta.remove(LAUNCH_DIGEST_KEY);
+    }
+    Ok(canonical_sha256(&value))
 }
 
 /// Generic ACP transports do not receive built-in bridge extensions.
@@ -101,6 +176,35 @@ mod tests {
     use super::*;
     use crate::contracts::ports::{DirectMcpAccess, DirectMcpServer, PermissionMode, SessionRole};
     use crate::contracts::skills::SkillRef;
+
+    #[test]
+    fn launch_digest_tracks_the_effective_launch_configuration() {
+        let base = launch_digest(&new_session_request(&options(), &capabilities(None))).unwrap();
+        let same = launch_digest(&new_session_request(&options(), &capabilities(None))).unwrap();
+        assert_eq!(base, same);
+        let mut moved = options();
+        moved.workdir = "/elsewhere".to_owned();
+        assert_ne!(
+            base,
+            launch_digest(&new_session_request(&moved, &capabilities(None))).unwrap()
+        );
+        let mut mounted = options();
+        mounted.mcp_servers.clear();
+        assert_ne!(
+            base,
+            launch_digest(&new_session_request(&mounted, &capabilities(None))).unwrap()
+        );
+        // The settings tier octog asks for rides in `_meta.claudeCode`, so
+        // the bridge that receives a different tier answers a different echo.
+        let mut isolated = session_request(&options(), &capabilities(None), true);
+        isolated = isolated.meta(
+            serde_json::json!({"claudeCode": {"options": {
+            "settingSources": []}}})
+            .as_object()
+            .cloned(),
+        );
+        assert_ne!(base, launch_digest(&isolated).unwrap());
+    }
 
     #[test]
     fn generic_transports_do_not_receive_preset_metadata() {

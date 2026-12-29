@@ -208,6 +208,32 @@ prior version, an absent record, or the existence of the acceptance test. A brid
 artifact, surface or probe-suite change invalidates the old record by failing an exact-match
 check; re-running the acceptance test is the only way to produce new evidence.
 
+### Effective capability manifest (bridge → octog, octog/octog#115)
+
+ACP v1 has no agent → client interface that returns the effective tool inventory of the running
+session, so octog defines a `_meta` extension contract. In the `session/new` request octog sends
+`_meta.octog.launchDigest`: the canonical digest of the request it is actually sending (covering
+cwd, `settingSources`, MCP mounts, mode and the rest of the launch configuration, with
+`_meta.octog` itself excluded). A bridge that supports the contract answers on the `session/new`
+response under `_meta.octog`:
+
+- `version`: currently `"1"`; any other version counts as no answer;
+- `bridge_id`, `bridge_version`, `artifact_digest`: must equal the pin and artifact digest octog
+  resolved independently;
+- `launch_digest`: an exact echo of the request's `launchDigest`; any difference is refused;
+- `sources`: exactly one entry for each of `native`, `lazy`, `mcp`, `plugin`, `delegation`, valued
+  either `{"complete": [{"name", "effect"}, ...]}` or `"incomplete"`. The list must be the
+  capabilities actually effective for this session, not a static superset or a configuration
+  intent, and the bridge should derive it from the same list it hands to the underlying runtime.
+  `incomplete` means "could not enumerate"; an empty list must never stand in for "unknown".
+
+At admission octog maps all of the following to `attestation-failed`, before any prompt is sent:
+no `_meta.octog`, a wrong version, a missing or extra source, any `incomplete` source, an identity
+or `launch_digest` mismatch, or a manifest whose surface differs from the acceptance record (any
+capability added or omitted). Neither pinned bridge currently answers the contract, so `native`,
+`lazy` and `delegation` stay `not_enumerated` and brain readiness remains BLOCKED; implementing the
+bridge side is upstream work.
+
 ## Configuration isolation evidence
 
 - claude: plant a sentinel hook and a sentinel setting in the real user-level config, start the

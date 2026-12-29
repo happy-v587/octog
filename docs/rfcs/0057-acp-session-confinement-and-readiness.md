@@ -153,6 +153,26 @@ ACP 中模式 id 是字符串。`PermissionMode::Default -> "default"`（claude�
 记录或验收测试的存在推断 PASS。桥版本、产物、能力面或探针套件变化会让旧记录在精确匹配检查中失效；重跑
 验收测试是产生新证据的唯一方式。
 
+### 有效能力清单（bridge → octog，octog/octog#115）
+
+ACP v1 没有 agent → client 的"当前会话有效工具清单"接口，octog 因此定义一个 `_meta` 扩展契约。octog 在
+`session/new` 请求的 `_meta.octog.launchDigest` 中携带它对**实际发出的请求**计算的 canonical digest（覆盖
+cwd、`settingSources`、MCP 挂载、模式等启动配置，计算时剔除 `_meta.octog` 本身）；支持该契约的 bridge 在
+`session/new` 响应的 `_meta.octog` 中返回：
+
+- `version`：当前为 `"1"`；其他版本视为未应答；
+- `bridge_id`、`bridge_version`、`artifact_digest`：必须与 octog 独立解析出的 pin 与产物摘要一致；
+- `launch_digest`：对请求中 `launchDigest` 的原样回显，不一致即拒绝；
+- `sources`：`native`、`lazy`、`mcp`、`plugin`、`delegation` 五个来源各恰好一项，值为
+  `{"complete": [{"name", "effect"}, ...]}` 或 `"incomplete"`。清单必须是当前会话的实际有效集合，而非静态
+  超集或配置意图；bridge 应从交给底层运行时的同一份清单派生。`incomplete` 表示无法枚举，**禁止**用空列表
+  代替未知。
+
+octog 在 admission 时的处理：没有 `_meta.octog`、版本不符、来源缺失/多余、任一来源 `incomplete`、身份或
+`launch_digest` 不匹配、清单转换后的 surface 与验收记录不一致（多出或遗漏任一能力），均映射为
+`attestation-failed`，且发生在任何 prompt 发出之前。当前两个 pinned bridge 均未应答该契约，因此 `native`、
+`lazy`、`delegation` 仍为 `not_enumerated`，brain readiness 维持 BLOCKED；bridge 侧实现属于上游工作。
+
 ## 配置隔离证据
 
 - claude：在真实用户级配置里植入哨兵 hook 与哨兵设置，以 `settingSources: []` 且禁用 hooks 启动桥，断言

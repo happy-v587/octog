@@ -175,6 +175,113 @@ pub struct ProbeRecord {
     pub evidence_digest: String,
 }
 
+/// Version of the `_meta` extension a bridge must answer for octog to admit
+/// a brain session (octog/octog#115). A bridge that answers another version
+/// is treated as answering nothing.
+pub const CAPABILITY_MANIFEST_VERSION: &str = "1";
+
+/// The `_meta` key under which a bridge returns its effective capability
+/// manifest on `session/new`. The namespace is octog's own so the extension
+/// never collides with a bridge-vendor key such as `claudeCode`.
+pub const CAPABILITY_MANIFEST_KEY: &str = "octog";
+
+/// One source in a bridge's effective capability manifest. `Complete` is the
+/// full effective list for the current session, attributed to this source
+/// only; `Incomplete` means the bridge could not enumerate the source and
+/// must never be replaced by an empty list.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ManifestState {
+    /// The complete effective list, in launch order.
+    Complete(Vec<Capability>),
+    /// The source could not be enumerated for this session.
+    Incomplete,
+}
+
+/// The effective capability manifest a bridge returns for one session.
+///
+/// The manifest is bound to the exact launch configuration octog sent in
+/// `session/new`: the bridge echoes `launch_digest`, which octog recomputes
+/// from the request it actually sent, so a manifest describing another cwd,
+/// settings tier, MCP mount set or mode is refused. The identity fields must
+/// equal the pinned bridge and the artifact octog resolved independently.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityManifest {
+    /// Value of [`CAPABILITY_MANIFEST_VERSION`].
+    pub version: String,
+    /// Stable ACP harness id, as in the probe record.
+    pub bridge_id: String,
+    /// Exact bridge package release, as in the probe record.
+    pub bridge_version: String,
+    /// Artifact digest octog computed for the bundle it launched.
+    pub artifact_digest: String,
+    /// Echo of the launch digest octog sent in `session/new`.
+    pub launch_digest: String,
+    /// Every bridge-observable source, exactly once.
+    pub sources: std::collections::BTreeMap<Source, ManifestState>,
+}
+
+impl CapabilityManifest {
+    /// Whether a deserialized manifest answers the contract: the right
+    /// version and every bridge-observable source exactly once. A wrong
+    /// version, a missing source or a `Governed` entry means the bridge did
+    /// not answer, whatever else the value says.
+    pub fn is_admissible(&self) -> bool {
+        self.version == CAPABILITY_MANIFEST_VERSION
+            && self.sources.len() == Source::BRIDGE.len()
+            && !self.sources.contains_key(&Source::Governed)
+    }
+
+    /// Convert into the recorded surface shape. `Incomplete` becomes
+    /// `NotEnumerated` so it fails closed at exactly the same place. `None`
+    /// when the manifest is not admissible (see [`is_admissible`]).
+    ///
+    /// [`is_admissible`]: Self::is_admissible
+    pub fn surface(&self) -> Option<Surface> {
+        let states: std::collections::BTreeMap<Source, SurfaceState> = self
+            .sources
+            .iter()
+            .map(|(source, state)| {
+                (
+                    *source,
+                    match state {
+                        ManifestState::Complete(tools) => {
+                            if tools.is_empty() {
+                                SurfaceState::Empty
+                            } else {
+                                SurfaceState::Probed(tools.clone())
+                            }
+                        }
+                        ManifestState::Incomplete => SurfaceState::NotEnumerated,
+                    },
+                )
+            })
+            .collect();
+        Surface::try_from(states).ok()
+    }
+
+    /// Admit the manifest for the given identity and launch digest. Every
+    /// mismatch is `AttestationFailed`; the caller decides what that means
+    /// for the session.
+    pub fn verify(
+        &self,
+        bridge_id: &str,
+        bridge_version: &str,
+        artifact_digest: &str,
+        launch_digest: &str,
+    ) -> Result<(), ReadinessReason> {
+        if self.bridge_id != bridge_id
+            || self.bridge_version != bridge_version
+            || self.artifact_digest != artifact_digest
+            || self.launch_digest != launch_digest
+        {
+            return Err(ReadinessReason::AttestationFailed);
+        }
+        Ok(())
+    }
+}
+
 /// Read only the selected pin. Missing, malformed or unverifiable evidence
 /// fails closed. The caller must independently resolve and compare both
 /// launch digests before starting a brain session.
