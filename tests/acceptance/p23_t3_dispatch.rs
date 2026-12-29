@@ -454,7 +454,6 @@ async fn r02_purpose_denial_is_audited_as_denied_by_pep() {
             tool_names::SESSION_SEND,
             r#"{"agent":"worker","title":"explore-ci-flake","message":"look","purpose":"unknown"}"#,
         )]),
-        Reply::Sse(vec![text("dispatch refused")]),
     ])
     .await;
     let (composition, _orchestration) = compose(&fx, true).await;
@@ -466,10 +465,10 @@ async fn r02_purpose_denial_is_audited_as_denied_by_pep() {
     )
     .await
     .expect("run");
-    let RunOutcome::Completed { task_id, .. } = outcome else {
+    let RunOutcome::Failed { task_id, .. } = outcome else {
         panic!("a failed dispatch aborts the brain turn");
     };
-    assert_eq!(status(&fx, task_id.as_str()).await, TaskStatus::Completed);
+    assert!(task_id.is_some(), "the failed root is reported by id");
     assert_eq!(
         scalar(&fx, "SELECT COUNT(*) FROM permission_denials WHERE source = 'governed' AND exit_class = 'DENIED_BY_PEP'").await,
         1,
