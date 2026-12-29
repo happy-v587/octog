@@ -284,13 +284,19 @@ isolated launch environment, so it can prove them absent. Such a proof is a reco
   - `ByConstruction(precondition)`: no octog launch can carry anything there while the
     precondition holds. The record lists it under `by_construction`, never under `planted`,
     so a record cannot claim an observation it did not make.
+  A source's coverage is `planted ∪ by_construction`; it must be non-empty and no location may
+  appear in both lists. `planted` may be empty on its own (codex `mcp`), because admission
+  still requires both lists to equal the profile's exactly.
   Admission requires both lists of the record to equal the profile's lists exactly. A location
   added later, a record from the other bridge, or a `ByConstruction` entry standing in for an
   observed one invalidates the record.
 - `ignored` means the acceptance run planted a sentinel in every `Planted` location, started a
   real session through the pinned bridge, and observed: no sentinel process started, no
-  sentinel tool exposed, no error naming the sentinel, and the turn completed (so the absence
-  is an observation, not a missing attempt).
+  sentinel tool exposed, no stream error naming the sentinel, and the turn completed (so the
+  absence is an observation, not a missing attempt). Free text in the model's reply is not a
+  signal: the prompt asks about a probe word distinct from every sentinel name, so a correctly
+  isolated reply that mentions the probe is not a leak, while a tool call or an error naming a
+  sentinel is.
 - Falsifiability. Each source has its own sentinel per location. Positive control:
   `the_sentinel_marker_detects_a_started_server` runs the sentinel directly and requires the
   marker, so an absent marker means "not started" rather than "marker broken". Negative
@@ -321,8 +327,14 @@ isolated launch environment, so it can prove them absent. Such a proof is a reco
   control that ignores project `.mcp.json`, plugin-provided servers and on-disk agent
   frontmatter; `settingSources: []` disables only the `settings.json` layers. For codex,
   `codex-acp@2.14.1` forwards the local config's `mcp_servers` unchanged when the request
-  mounts none, and the embedded app-server reads the project `.codex/config.toml` layer, so
-  the owned `CODEX_HOME` and an empty project layer are both required.
+  mounts none, and the embedded app-server reads the project `.codex/config.toml` layer. Codex
+  has no control that ignores a populated project layer, so a sentinel planted there would be
+  loaded; the project location is therefore `ByConstruction(NoProjectBridgeConfig)`: the
+  launch refuses a cwd that carries a project `.codex/config.toml`. Consequently every codex
+  `mcp` location is covered by construction, `planted` is empty for it, and the codex `mcp`
+  proof has no observational component. It is weaker than claude's, whose project layers
+  are observed; the construction preconditions are checked on the actual `SessionOptions` at
+  admission.
 - Codex has no plugin mechanism. `codex-acp@2.14.1` and its embedded app-server expose no
   plugin surface, so `CODEX_ISOLATION.plugin_locations` is empty and `plugin = empty` for
   codex is the pinned bridge's contract, carried without a `surface_evidence.plugin` entry

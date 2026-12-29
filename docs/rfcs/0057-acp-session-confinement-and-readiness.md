@@ -211,11 +211,14 @@ turn 内的能力面变化。若 bridge 会在会话中动态发现或增减能�
   - `Planted`：验收运行在该位置植入了哨兵并观察到被忽略。
   - `ByConstruction(precondition)`：只要前提成立，任何 octog 启动都无法在该位置携带内容。记录把它列在
     `by_construction` 下而非 `planted` 下，因此记录无法声称一次并未发生的观察。
+  一个来源的覆盖集是 `planted ∪ by_construction`：必须非空，且同一位置不得同时出现在两个列表中。
+  `planted` 单独可以为空（codex 的 `mcp`），因为准入仍要求两个列表与 profile 完全相等。
   准入要求记录的两个列表与 profile 的列表完全相等。此后新增位置、来自另一个桥的记录、或用 `ByConstruction`
   条目冒充已观察条目，都会使记录失效。
 - `ignored` 表示验收运行在每个 `Planted` 位置都植入了哨兵，通过 pinned 桥启动了真实会话，并观察到：
-  哨兵进程未启动、未暴露哨兵工具、没有提及哨兵的错误、且该轮次完成（因此"不存在"是一次观察，而不是
-  一次缺失的尝试）。
+  哨兵进程未启动、未暴露哨兵工具、没有提及哨兵的流错误、且该轮次完成（因此"不存在"是一次观察，而不是
+  一次缺失的尝试）。模型回复中的自由文本不是信号：prompt 询问的是一个与所有哨兵名都不同的探针词，
+  因此正确隔离的回复提到探针词不算泄漏，而工具调用或错误提到哨兵才算。
 - 可证伪性。每个来源在每个位置有独立哨兵。正向控制：
   `the_sentinel_marker_detects_a_started_server` 直接运行哨兵并要求出现 marker，因此 marker 不存在意味着
   "未启动"而非"marker 机制坏了"。负向控制：octog 不存在"丢弃某个 `Planted` 位置却保留元数据"的启动路径
@@ -238,7 +241,10 @@ turn 内的能力面变化。若 bridge 会在会话中动态发现或增减能�
   `@anthropic-ai/claude-agent-sdk`）文档，它是唯一会忽略项目 `.mcp.json`、插件提供的服务器与磁盘上 agent
   frontmatter 的控制项；`settingSources: []` 只禁用 `settings.json` 各层。对 codex，
   `codex-acp@2.14.1` 在请求未挂载任何服务器时原样转发本地配置的 `mcp_servers`，而内嵌的 app-server
-  会读取项目 `.codex/config.toml` 层，因此自有的 `CODEX_HOME` 与为空的项目层两者都不可或缺。
+  会读取项目 `.codex/config.toml` 层。Codex 没有任何会忽略非空项目层的控制项，因此植入该层的哨兵会被
+  加载；项目位置因而是 `ByConstruction(NoProjectBridgeConfig)`：启动会拒绝带有项目 `.codex/config.toml`
+  的工作目录。由此 codex 的每一个 `mcp` 位置都由构造覆盖，其 `planted` 为空，codex 的 `mcp` 证明没有
+  观察成分，弱于项目层可被观察的 claude；构造前提在准入时按本次会话的实际 `SessionOptions` 检查。
 - Codex 没有 plugin 机制。`codex-acp@2.14.1` 及其内嵌 app-server 不暴露任何 plugin 能力面，因此
   `CODEX_ISOLATION.plugin_locations` 为空，codex 的 `plugin = empty` 是 pinned 桥的契约，不携带
   `surface_evidence.plugin` 条目（为桥不具备的来源携带条目会被拒绝）。Skills 是独立的能力来源：

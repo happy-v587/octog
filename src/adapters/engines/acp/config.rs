@@ -331,8 +331,13 @@ pub static CLAUDE_ISOLATION: IsolationProfile = IsolationProfile {
 /// from every `config/read` layer: `CODEX_HOME/config.toml` (octog-owned),
 /// the project `.codex/config.toml`, and the OS-level managed policy that
 /// no environment variable removes. `codex-acp@2.14.1` forwards the local
-/// config's `mcp_servers` unchanged when the request mounts none, so the
-/// owned home and an empty project layer are both load-bearing.
+/// config's `mcp_servers` unchanged when the request mounts none, and codex
+/// has no control that ignores a populated project layer (claude's
+/// `strictMcpConfig` has no equivalent here), so every location is covered
+/// by construction: the owned home and the request are octog's, and the
+/// project layer must be absent. None of them is `Planted`; a sentinel in
+/// the project layer would be loaded, which is exactly why the launch
+/// refuses a cwd that has one.
 pub static CODEX_ISOLATION: IsolationProfile = IsolationProfile {
     engine_id: preset::CODEX.engine_id,
     preconditions: &[
@@ -345,7 +350,10 @@ pub static CODEX_ISOLATION: IsolationProfile = IsolationProfile {
     ],
     mcp_locations: &[
         home("home:config.toml#mcp_servers"),
-        planted("project:.codex/config.toml#mcp_servers"),
+        by_construction(
+            "project:.codex/config.toml#mcp_servers",
+            IsolationPrecondition::NoProjectBridgeConfig,
+        ),
         managed("managed:managed_config.toml#mcp_servers"),
         request("request:session/new.mcpServers"),
     ],

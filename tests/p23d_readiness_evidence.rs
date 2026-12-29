@@ -427,8 +427,9 @@ fn component_encoding_round_trips_without_windows_case_or_path_aliases() {
 }
 
 /// A record claims an isolation proof only for `mcp` and `plugin`, only when
-/// they are `Empty`, and only with evidence that planted unique locations
-/// and observed every one ignored. The evidence is a record field, so it is
+/// they are `Empty`, and only with evidence that covers unique locations,
+/// planted or construction-guaranteed, and observed `Ignored`. The evidence
+/// is a record field, so it is
 /// bound into `evidence_digest` and a tampered block fails the reader.
 #[test]
 fn isolation_evidence_is_bound_into_the_record_and_never_covers_other_sources() {
@@ -488,8 +489,9 @@ fn isolation_evidence_is_bound_into_the_record_and_never_covers_other_sources() 
     );
     let evidence = SurfaceEvidence::try_from(map).unwrap();
     assert!(evidence.proves(&[Source::Mcp, Source::Plugin]));
-    // A `by_construction` entry never stands in for an observation, and a
-    // repeated one is no proof either.
+    // A `by_construction` entry never stands in for an observation: the
+    // observation must still be `Ignored`. A repeated one is no proof
+    // either.
     let construction_only = evidence.with(
         Source::Plugin,
         SourceIsolation {
@@ -498,7 +500,30 @@ fn isolation_evidence_is_bound_into_the_record_and_never_covers_other_sources() 
             observation: IsolationObservation::Ignored,
         },
     );
-    assert!(!construction_only.proves(&[Source::Mcp, Source::Plugin]));
+    // Codex `mcp` has this shape: every location is covered by
+    // construction and there is nothing to plant.
+    assert!(construction_only.proves(&[Source::Mcp, Source::Plugin]));
+    assert!(
+        !construction_only
+            .with(
+                Source::Plugin,
+                SourceIsolation {
+                    planted: Vec::new(),
+                    by_construction: vec!["user:.claude/plugins".into()],
+                    observation: IsolationObservation::NotRun,
+                },
+            )
+            .proves(&[Source::Mcp, Source::Plugin])
+    );
+    let double_counted = evidence.with(
+        Source::Plugin,
+        SourceIsolation {
+            planted: vec!["user:.claude/plugins".into()],
+            by_construction: vec!["user:.claude/plugins".into()],
+            observation: IsolationObservation::Ignored,
+        },
+    );
+    assert!(!double_counted.proves(&[Source::Mcp, Source::Plugin]));
     let repeated_construction = evidence.with(
         Source::Plugin,
         SourceIsolation {
@@ -508,7 +533,7 @@ fn isolation_evidence_is_bound_into_the_record_and_never_covers_other_sources() 
         },
     );
     assert!(!repeated_construction.proves(&[Source::Mcp, Source::Plugin]));
-    // Not run, nothing planted, or a repeated location is no proof.
+    // Not run, nothing covered, or a repeated location is no proof.
     let weak = evidence.with(
         Source::Plugin,
         SourceIsolation {

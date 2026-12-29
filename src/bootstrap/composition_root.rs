@@ -2963,19 +2963,51 @@ mod preflight_tests {
             failed
         );
         // Codex has no plugin mechanism: the Claude profile's plugin block
-        // is refused for it, and a record claiming `plugin = empty` for
-        // codex must carry no plugin entry.
+        // is refused for it, and the Claude `mcp` evidence is refused for
+        // codex because its project layer is covered by construction, so
+        // nothing is planted and the project location is missing from the
+        // observed list.
         let codex = RunSession::compile(&directory.peers["codex"], SessionRole::Worker).unwrap();
         let codex_profile = IsolationProfile::for_engine(codex.preset.engine_id).unwrap();
         assert!(!codex_profile.has_source(Source::Plugin));
-        assert!(codex_profile.planted(Source::Mcp).iter().any(|location| {
-            !complete()
-                .get(Source::Mcp)
-                .unwrap()
-                .planted
-                .iter()
-                .any(|p| p == *location)
-        }));
+        assert!(codex_profile.planted(Source::Mcp).is_empty());
+        assert!(
+            codex_profile
+                .by_construction(Source::Mcp)
+                .contains(&"project:.codex/config.toml#mcp_servers")
+        );
+        // Codex has no plugin entry at all, so only `mcp` is claimed for it.
+        let codex_evidence = SurfaceEvidence::try_from(std::collections::BTreeMap::from([(
+            Source::Mcp,
+            SourceIsolation {
+                planted: strings(codex_profile.planted(Source::Mcp)),
+                by_construction: strings(codex_profile.by_construction(Source::Mcp)),
+                observation: IsolationObservation::Ignored,
+            },
+        )]))
+        .unwrap();
+        let mut codex_only = record(Some(codex_evidence.clone()));
+        codex_only.bridge_id = codex.preset.engine_id.into();
+        codex_only.surface_evidence = Some(codex_evidence.clone());
+        let codex_launch = AcpEngineConfig::new("node", workdir.path());
+        // Construction-only coverage is admitted for codex (nothing is
+        // planted), and the Claude-shaped evidence is refused for it.
+        codex
+            .verify_isolation_claims(&codex_launch, &options, &codex_only)
+            .unwrap();
+        let mut claude_shaped = codex_only.clone();
+        claude_shaped.surface_evidence = Some(codex_evidence.with(
+            Source::Mcp,
+            SourceIsolation {
+                planted: strings(profile.planted(Source::Mcp)),
+                by_construction: strings(codex_profile.by_construction(Source::Mcp)),
+                observation: IsolationObservation::Ignored,
+            },
+        ));
+        assert_eq!(
+            codex.verify_isolation_claims(&codex_launch, &options, &claude_shaped),
+            failed
+        );
     }
 
     #[test]

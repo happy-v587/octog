@@ -232,19 +232,26 @@ impl SurfaceEvidence {
         Self(map)
     }
 
-    /// Every claimed source has evidence that observed every planted
-    /// location ignored. `planted` is unique and non-empty, so "nothing was
-    /// planted" cannot pass as a proof, and `by_construction` is unique.
-    /// Whether the lists name the right locations is the caller's check
-    /// against the bridge profile; this method never infers emptiness from
-    /// absence.
+    /// Every claimed source has evidence whose observation is `ignored` and
+    /// whose coverage (`planted` together with `by_construction`) is
+    /// non-empty and has no repeated location across either list, so
+    /// "nothing covered" or "one location counted twice" cannot pass as a
+    /// proof. `planted` alone may be empty: codex has no control that
+    /// ignores a populated project layer, so its `mcp` is covered by
+    /// construction only and there is nothing to observe. Whether the lists
+    /// name the right locations is the caller's check against the bridge
+    /// profile; this method never infers emptiness from absence.
     pub fn proves(&self, claimed: &[Source]) -> bool {
         claimed.iter().all(|source| {
             self.get(*source).is_some_and(|evidence| {
                 evidence.observation == IsolationObservation::Ignored
-                    && !evidence.planted.is_empty()
+                    && !(evidence.planted.is_empty() && evidence.by_construction.is_empty())
                     && unique(&evidence.planted)
                     && unique(&evidence.by_construction)
+                    && evidence
+                        .planted
+                        .iter()
+                        .all(|location| !evidence.by_construction.contains(location))
             })
         })
     }

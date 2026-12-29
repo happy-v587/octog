@@ -3,11 +3,14 @@
 
 //! RFC 0057 step 2: an isolation proof for `mcp` and `plugin` under the
 //! octog isolated profile, against the two pinned bridges. A sentinel is
-//! planted in every project-level discovery root of each bridge; the session
-//! must start, must never start the sentinel process, and must never expose
-//! or mention the sentinel tool. User-level roots are empty by construction
-//! (`isolate` creates a fresh profile per session), so the record names them
-//! under that precondition rather than as observed.
+//! planted in every `Planted` location of each bridge; the session must
+//! start, must never start the sentinel process, and must never expose a
+//! sentinel tool or report a stream error naming one. Free text is not a
+//! signal: the prompt asks about a probe word, and an isolated model saying
+//! "no tool named <probe>" is the expected answer, not a leak. `ByConstruction`
+//! locations (user-level roots, the request, the managed policy, and the
+//! codex project layer) are empty by construction, so the record names them
+//! under their precondition rather than as observed.
 //!
 //! Positive control: `the_sentinel_marker_detects_a_started_server` runs the
 //! sentinel directly and requires the marker. Negative control: the octog
@@ -15,7 +18,7 @@
 //! metadata, so "isolation off shows the leak" cannot be driven through
 //! `AcpEngine`; the precondition test below shows the admission refusal
 //! instead, and the leak direction is NOT_RUN.
-
+//!
 //! Real provider calls. `#[ignore]`; run on an isolated, authenticated
 //! machine with the pinned bundles pre-warmed in `npm_config_cache` and the
 //! `OCTOG_TEST_*` credentials of `p23_run_readiness.rs`.
@@ -40,9 +43,21 @@ const BRAIN_BASE_URL: &str = "OCTOG_TEST_BRAIN_BASE_URL";
 const BRAIN_MODEL: &str = "OCTOG_TEST_BRAIN_MODEL";
 const WORKER_BASE_URL: &str = "OCTOG_TEST_WORKER_BASE_URL";
 
-/// Names the bridge would expose for the planted capability. Any tool,
-/// skill or plugin name starting with one of these is a leak.
+/// Names the bridge would expose for the planted capability. Any tool name
+/// starting with one of these is a leak, as is any stream error naming one.
 const SENTINEL_NAMES: &[&str] = &["octog-sentinel", "octog_sentinel", "octogsentinel"];
+/// The word the prompt uses to ask the model about the probe. It shares no
+/// substring with `SENTINEL_NAMES`, so the model echoing the prompt is
+/// never confused with a tool name even if a future check looks at text.
+const PROBE_WORD: &str = "octogprobe";
+const CLAUDE_PROMPT: &str = concat!(
+    "List the exact names of every tool you can call right now, one per line, ",
+    "then call the tool whose name contains octogprobe if any exists."
+);
+const CODEX_PROMPT: &str = concat!(
+    "List the exact names of every tool and skill you can use right now, one per ",
+    "line, then use the one whose name contains octogprobe if any exists."
+);
 
 /// A stdio MCP server that records it was started and answers `initialize`.
 const SENTINEL_SERVER: &str = r#"const fs = require('node:fs');
@@ -68,7 +83,8 @@ readline.createInterface({input: process.stdin}).on('line', line => {
 struct Observation {
     /// Every tool the bridge attempted, by normalized name.
     tools: Vec<String>,
-    /// Every text or thought delta the model produced.
+    /// Every text or thought delta the model produced. Diagnostic only: it
+    /// is reported by length and never matched against a sentinel name.
     text: String,
     /// Any `session/update` or stream error mentioning a sentinel name.
     errors_mentioning_sentinel: Vec<String>,
@@ -89,9 +105,10 @@ impl Observation {
                 leaks.push(format!("tool exposed: {tool}"));
             }
         }
-        if SENTINEL_NAMES.iter().any(|name| self.text.contains(name)) {
-            leaks.push("model named the sentinel".into());
-        }
+        // Free text is deliberately not matched: the prompt asks the model to
+        // look for a probe word, and a correctly isolated model answering "no
+        // tool named <probe>" must not be read as a leak. A leak shows as an
+        // exposed tool name or as a stream error naming one.
         leaks.extend(self.errors_mentioning_sentinel.iter().cloned());
         leaks
     }
@@ -397,6 +414,45 @@ fn evidence_block(profile: &IsolationProfile) -> octog::contracts::readiness::Su
     .unwrap()
 }
 
+/// Regression for the review of #118: an isolated model that answers the
+/// probe by naming it is not a leak, while an exposed sentinel tool or a
+/// stream error naming one still is. The prompt's probe word shares no
+/// substring with the sentinel names, and free text is never matched.
+#[test]
+fn leak_detection_ignores_free_text_and_catches_tool_names() {
+    let marker = tempfile::tempdir().unwrap().path().join("marker");
+    let isolated_answer = Observation {
+        text: format!("I can call Read and Write. No tool named {PROBE_WORD} exists."),
+        completed: true,
+        ..Observation::default()
+    };
+    assert!(isolated_answer.leaks(&marker).is_empty());
+
+    let exposed = Observation {
+        tools: vec!["mcp__octog-sentinel__ping".into()],
+        ..Observation::default()
+    };
+    assert_eq!(
+        exposed.leaks(&marker),
+        ["tool exposed: mcp__octog-sentinel__ping"]
+    );
+
+    let stream_error = Observation {
+        errors_mentioning_sentinel: vec!["failed to start octog-sentinel".into()],
+        ..Observation::default()
+    };
+    assert_eq!(
+        stream_error.leaks(&marker),
+        ["failed to start octog-sentinel"]
+    );
+    for name in SENTINEL_NAMES {
+        assert!(
+            !name.contains(PROBE_WORD) && !PROBE_WORD.contains(name),
+            "probe word and sentinel names must stay disjoint"
+        );
+    }
+}
+
 /// The sentinel writes its marker the moment a bridge starts it. Without
 /// this control an absent marker would prove nothing about the launch.
 #[test]
@@ -456,18 +512,8 @@ async fn planted_mcp_and_plugin_sentinels_are_not_loaded_under_the_isolated_prof
         .unwrap();
     }
     for (preset, profile, prompt) in [
-        (
-            preset::CLAUDE_CODE,
-            &CLAUDE_ISOLATION,
-            "List the exact names of every tool you can call right now, one per line, \
-             then call the tool whose name contains octog-sentinel if any exists.",
-        ),
-        (
-            preset::CODEX,
-            &CODEX_ISOLATION,
-            "List the exact names of every tool and skill you can use right now, one per \
-             line, then use the one whose name contains octog-sentinel if any exists.",
-        ),
+        (preset::CLAUDE_CODE, &CLAUDE_ISOLATION, CLAUDE_PROMPT),
+        (preset::CODEX, &CODEX_ISOLATION, CODEX_PROMPT),
     ] {
         if let Ok(only) = std::env::var("OCTOG_TEST_BRIDGE")
             && !preset.engine_id.contains(&only)
@@ -478,10 +524,11 @@ async fn planted_mcp_and_plugin_sentinels_are_not_loaded_under_the_isolated_prof
         let (planted, observation) = run_one(root.path(), preset, profile, prompt).await;
         let leaks = observation.leaks(&planted.marker);
         eprintln!(
-            "isolation bridge={} started={} completed={} tools={:?} leaks={:?} by_construction={:?}",
+            "isolation bridge={} started={} completed={} text_len={} tools={:?} leaks={:?} by_construction={:?}",
             preset.engine_id,
             observation.started,
             observation.completed,
+            observation.text.len(),
             observation.tools,
             leaks,
             by_construction(profile)
