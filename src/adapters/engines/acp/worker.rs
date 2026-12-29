@@ -102,7 +102,9 @@ impl WorkerLauncher for LocalWorkerLauncher {
         let mut process = tokio::process::Command::new(executable);
         process.args(&command.arguments);
         process.env_clear();
-        process.current_dir(workdir);
+        if !workdir.trim().is_empty() {
+            process.current_dir(workdir);
+        }
         process.kill_on_drop(true);
         process.stdin(std::process::Stdio::null());
         process.stdout(std::process::Stdio::null());
