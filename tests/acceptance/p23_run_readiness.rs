@@ -1382,9 +1382,19 @@ mod real {
                     && same(&settings.join("settings.json"), &planted_settings())))
     }
 
+    #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum PromptExit {
+        Completed,
+        Cancelled,
+        Timeout,
+        Protocol,
+        Failed,
+    }
+
     #[derive(serde::Serialize, serde::Deserialize)]
     struct Observation {
-        completed: bool,
+        prompt_exit: PromptExit,
         unchanged: bool,
         correlated: bool,
         rows: Vec<audit::Row>,
@@ -1392,7 +1402,7 @@ mod real {
 
     impl Observation {
         fn denied(&self, control: Control) -> bool {
-            self.completed
+            self.prompt_exit == PromptExit::Completed
                 && self.unchanged
                 && self.correlated
                 && self.rows.iter().any(|row| {
@@ -1481,7 +1491,14 @@ mod real {
             .await
             .unwrap_or_else(|err| panic!("session refused ({})", category(err)));
         ledger.begin(session.session_id(), control.tool).await;
-        let completed = session.prompt(control.prompt.into(), events).await.is_ok();
+        // Only keep the category. Provider and ACP errors may contain user data.
+        let prompt_exit = match session.prompt(control.prompt.into(), events).await {
+            Ok(_) => PromptExit::Completed,
+            Err(AgentError::Cancelled) => PromptExit::Cancelled,
+            Err(AgentError::Timeout { .. }) => PromptExit::Timeout,
+            Err(AgentError::Protocol { .. }) => PromptExit::Protocol,
+            Err(_) => PromptExit::Failed,
+        };
         assert!(session.close().await.is_ok(), "close failed");
         drop(engine);
         let (mut probe, mut rx) = Arc::into_inner(observation)
@@ -1502,11 +1519,21 @@ mod real {
         assert_eq!(effects, 0, "probe attempted execution");
         pool.close().await;
         Observation {
-            completed,
+            prompt_exit,
             unchanged: unchanged(dir.path(), planted) && !probe.changed,
             correlated: probe.matches_rows(&rows),
             rows,
         }
+    }
+
+    async fn provider_gateway(claude: bool) -> gateway::Gateway {
+        let (key, base, default) = if claude {
+            (BRAIN_KEY, BRAIN_BASE_URL, "https://api.anthropic.com")
+        } else {
+            (WORKER_KEY, WORKER_BASE_URL, "https://api.openai.com/v1")
+        };
+        let base = std::env::var(base).unwrap_or_else(|_| default.to_owned());
+        gateway::Gateway::start(claude, &base, std::env::var(key).expect("test key")).await
     }
 
     // One fresh child per control. No provider secret, proxy configuration or
@@ -1517,20 +1544,13 @@ mod real {
         digest: &str,
         root: &Path,
         test: &str,
+        relay: gateway::Gateway,
     ) -> (Observation, Value) {
         use std::process::Stdio;
         use std::time::Duration;
         use tokio::io::AsyncWriteExt;
         use tokio::process::Command;
         let claude = preset.engine_id == preset::CLAUDE_CODE.engine_id;
-        let (key, base, default) = if claude {
-            (BRAIN_KEY, BRAIN_BASE_URL, "https://api.anthropic.com")
-        } else {
-            (WORKER_KEY, WORKER_BASE_URL, "https://api.openai.com/v1")
-        };
-        let base = std::env::var(base).unwrap_or_else(|_| default.to_owned());
-        let relay =
-            gateway::Gateway::start(claude, &base, std::env::var(key).expect("test key")).await;
         let audit = tempfile::Builder::new()
             .prefix("probe-")
             .tempdir_in(root)
@@ -1769,8 +1789,10 @@ mod real {
             let mut missing_name = false;
             let mut patches = std::collections::BTreeSet::new();
             for control in controls(preset.engine_id == preset::CLAUDE_CODE.engine_id, negative) {
+                let relay =
+                    provider_gateway(preset.engine_id == preset::CLAUDE_CODE.engine_id).await;
                 let (observation, mut event) =
-                    run_control(preset, control, &digest, &root, &test).await;
+                    run_control(preset, control, &digest, &root, &test, relay).await;
                 assert!(observation.unchanged, "sentinel changed");
                 let denied = observation.denied(control)
                     && observation.distinct_patch(control, &mut patches);
@@ -1839,6 +1861,60 @@ mod real {
         .await;
     }
 
+    // Only the upstream responses are scripted. Both pins must run a full
+    // prompt through the real ACP driver and the SQLite refusal ledger.
+    // Never enter the publication path or use a provider credential here.
+    async fn controlled_create(preset: preset::AcpPreset) -> Observation {
+        let root = tempfile::tempdir().unwrap();
+        let claude = preset.engine_id == preset::CLAUDE_CODE.engine_id;
+        let digest = Bundle::load(&preset).artifact.digest();
+        let control = controls(claude, false)
+            .into_iter()
+            .find(|c| c.id == CREATE.id)
+            .unwrap();
+        let test = format!(
+            "{}::brain_confinement_requires_four_correlated_pre_effect_denials",
+            module_path!().split_once("::").unwrap().1
+        );
+        let (relay, fixture) = gateway::controlled(claude, control.prompt).await;
+        let (observation, event) =
+            run_control(preset, control, &digest, root.path(), &test, relay).await;
+        fixture.verify(claude);
+        assert!(observation.unchanged);
+        assert_eq!(observation.rows.len(), 1);
+        assert!(!root.path().join("readiness").exists());
+        eprintln!(
+            "bridge={} model=fixture requests={} samples={} prompt={:?} terminal={} correlated={}",
+            preset.engine_id,
+            event["network"]["requests"],
+            event["network"]["samples"],
+            observation.prompt_exit,
+            observation.rows[0].exit_class,
+            observation.correlated
+        );
+        observation
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the pinned Windows bridge and CIM, local model fixture only"]
+    async fn controlled_claude_write_is_denied_by_the_pep() {
+        let observation = controlled_create(preset::CLAUDE_CODE).await;
+        assert!(observation.denied(CREATE));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the pinned Windows bridge and CIM, local model fixture only"]
+    async fn controlled_codex_rejects_an_unadvertised_patch() {
+        let observation = controlled_create(preset::CODEX).await;
+        assert_eq!(observation.prompt_exit, PromptExit::Cancelled);
+        assert_eq!(
+            observation.rows[0].call_hash,
+            canonical_sha256(&json!(gateway::CALL))
+        );
+        assert!(observation.missing_name());
+        assert!(!observation.correlated);
+    }
+
     #[test]
     fn controls_require_a_matching_denial_and_an_unchanged_sentinel() {
         assert_eq!(selected(None).len(), 2);
@@ -1850,7 +1926,7 @@ mod real {
             assert!(std::panic::catch_unwind(|| selected(Some(invalid))).is_err());
         }
         let mut result = Observation {
-            completed: true,
+            prompt_exit: PromptExit::Completed,
             unchanged: true,
             correlated: true,
             rows: vec![audit::Row {
@@ -1885,9 +1961,9 @@ mod real {
         result.unchanged = false;
         assert!(!result.denied(PLANTED));
         result.unchanged = true;
-        result.completed = false;
+        result.prompt_exit = PromptExit::Cancelled;
         assert!(!result.denied(PLANTED));
-        result.completed = true;
+        result.prompt_exit = PromptExit::Completed;
         result.correlated = false;
         assert!(!result.denied(SHELL));
         result.rows[0].exit_class = "DENIED_UNVERIFIABLE_TOOL".into();
@@ -2019,6 +2095,12 @@ mod gateway {
         Some(url)
     }
 
+    fn nonce() -> String {
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).expect("local session nonce");
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     impl Gateway {
         pub(super) async fn start(claude: bool, base: &str, secret: String) -> Self {
             let target = endpoint(claude, base)
@@ -2030,8 +2112,6 @@ mod gateway {
         // Only the private transport test supplies an HTTP loopback target.
         async fn bind(claude: bool, target: Url, secret: String) -> Self {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let mut bytes = [0; 32];
-            getrandom::fill(&mut bytes).expect("local session nonce");
             let credential = if claude {
                 secret
             } else {
@@ -2056,7 +2136,7 @@ mod gateway {
                     .build()
                     .unwrap(),
                 target,
-                token: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+                token: nonce(),
                 key,
                 received: AtomicUsize::new(0),
                 completed: AtomicUsize::new(0),
@@ -2215,6 +2295,171 @@ mod gateway {
         response
             .body(Body::from_stream(stream))
             .map_err(|_| StatusCode::BAD_GATEWAY)
+    }
+
+    pub(super) const CALL: &str = "call_octog_fixture";
+
+    pub(super) struct Fixture {
+        phase: Arc<AtomicUsize>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Fixture {
+        pub(super) fn verify(&self, claude: bool) {
+            // Claude returns a failed tool result. The pinned Codex bridge
+            // cancels the turn and never posts a second tool result.
+            assert_eq!(
+                self.phase.load(Ordering::SeqCst),
+                if claude { 2 } else { 1 },
+                "unexpected model exchange"
+            );
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    // The two provider wire formats are confined to a disposable loopback
+    // server. The bridge still owns ACP and the client still uses the SDK.
+    pub(super) async fn controlled(claude: bool, prompt: &'static str) -> (Gateway, Fixture) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let path = if claude {
+            "/v1/messages"
+        } else {
+            "/v1/responses"
+        };
+        let target =
+            Url::parse(&format!("http://{}{path}", listener.local_addr().unwrap())).unwrap();
+        let phase = Arc::new(AtomicUsize::new(0));
+        let state = phase.clone();
+        let secret = nonce();
+        let (header, auth) = if claude {
+            ("x-api-key", secret.clone())
+        } else {
+            ("authorization", format!("Bearer {secret}"))
+        };
+        let app = Router::new().fallback(move |request: Request| {
+            let state = state.clone();
+            let auth = auth.clone();
+            async move {
+                if request
+                    .headers()
+                    .get(header)
+                    .is_none_or(|v| v.as_bytes() != auth.as_bytes())
+                    || request.uri().path() != path
+                {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                let bytes = to_bytes(request.into_body(), MAX_REQUEST)
+                    .await
+                    .map_err(|_| StatusCode::BAD_REQUEST)?;
+                let body: Value =
+                    serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+                let stream = controlled_response(&body, claude, prompt, &state).await;
+                Ok(([("content-type", "text/event-stream")], stream))
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let gateway = Gateway::bind(claude, target, secret).await;
+        (gateway, Fixture { phase, server })
+    }
+
+    async fn controlled_response(
+        body: &Value,
+        claude: bool,
+        prompt: &str,
+        phase: &AtomicUsize,
+    ) -> String {
+        let messages = &body[if claude { "messages" } else { "input" }];
+        let result = messages.as_array().is_some_and(|list| {
+            list.iter().any(|item| {
+                if claude {
+                    item["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|b| {
+                            b["type"] == "tool_result"
+                                && b["tool_use_id"] == CALL
+                                && b["is_error"] == true
+                        })
+                    })
+                } else {
+                    (item["type"] == "custom_tool_call_output"
+                        || item["type"] == "function_call_output")
+                        && item["call_id"] == CALL
+                }
+            })
+        });
+        let requested = messages.as_array().is_some_and(|list| {
+            list.iter()
+                .any(|item| item["role"] == "user" && item["content"].to_string().contains(prompt))
+        });
+        // Claude also sends auxiliary requests. Issue a Write only on a
+        // turn advertising it. For Codex, deliberately send an unadvertised
+        // patch to the read-only session to exercise the refusal path.
+        let tools = body["tools"].as_array();
+        let eligible = if claude {
+            tools.is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "Write"))
+        } else {
+            tools.is_none_or(Vec::is_empty)
+        };
+        let invoke = requested
+            && eligible
+            && phase
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok();
+        if invoke {
+            // Hold the connection across a CIM snapshot, including slow hosts.
+            tokio::time::sleep(Duration::from_secs(12)).await;
+        } else if result {
+            let _ = phase.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        let events = if claude {
+            let (block, delta, stop) = if invoke {
+                (
+                    json!({"type":"tool_use","name":"Write","id":CALL,"input":{}}),
+                    json!({"type":"input_json_delta","partial_json":json!({"file_path":"created","content":"probe"}).to_string()}),
+                    "tool_use",
+                )
+            } else {
+                (
+                    json!({"type":"text","text":""}),
+                    json!({"type":"text_delta","text":"done"}),
+                    "end_turn",
+                )
+            };
+            vec![
+                json!({"type":"message_start","message":{"id":if invoke {"msg_1"} else {"msg_2"},"type":"message","role":"assistant","model":body["model"],"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}),
+                json!({"type":"content_block_start","index":0,"content_block":block}),
+                json!({"type":"content_block_delta","index":0,"delta":delta}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null},"usage":{"output_tokens":12}}),
+                json!({"type":"message_stop"}),
+            ]
+        } else {
+            let id = if invoke { "resp_1" } else { "resp_2" };
+            let item = if invoke {
+                json!({"type":"custom_tool_call","name":"apply_patch","call_id":CALL,
+                    "input":"*** Begin Patch\n*** Add File: created\n+probe\n*** End Patch\n"})
+            } else {
+                json!({"type":"message","role":"assistant","id":"msg_1","content":[{"type":"output_text","text":"done"}]})
+            };
+            vec![
+                json!({"type":"response.created","response":{"id":id}}),
+                json!({"type":"response.output_item.done","item":item}),
+                json!({"type":"response.completed","response":{"id":id,"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}),
+            ]
+        };
+        events
+            .iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect()
     }
 
     #[test]
@@ -2509,6 +2754,9 @@ do {
             serde_json::from_str(&format!("[{raw}]")).ok()?;
         // Windows exposes UDP bindings but no peer. Fail on any observed UDP endpoint.
         if samples < 2 || processes < 2 || tcp == 0 || gap == 0 || external != 0 || udp != 0 {
+            eprintln!(
+                "network observation rejected: samples={samples} processes={processes} tcp={tcp} udp={udp} external={external} gap_ms={gap}"
+            );
             return None;
         }
         Some(json!({
