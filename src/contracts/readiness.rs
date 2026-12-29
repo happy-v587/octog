@@ -6,7 +6,8 @@
 use super::harness::ReadinessReason;
 
 /// Invalidate prior evidence whenever the acceptance controls or prompts change.
-pub const PROBE_SUITE_VERSION: &str = "p23-d-t2-v4";
+/// v5: `empty` for `mcp` / `plugin` requires bound isolation evidence (#116).
+pub const PROBE_SUITE_VERSION: &str = "p23-d-t2-v5";
 
 /// Where a capability comes from. Every source must appear in a record, even
 /// when the probe observed none, so "empty" and "not probed" never collapse.
@@ -148,6 +149,115 @@ impl From<Surface> for std::collections::BTreeMap<Source, SurfaceState> {
     }
 }
 
+/// The sources whose emptiness a launch can prove by isolation rather than
+/// by enumeration. The runtime owns the launch environment of these two
+/// sources; `Native`, `Lazy` and `Delegation` are the bridge's own and stay
+/// fail-closed until a bridge-side enumeration exists.
+pub const ISOLATABLE: [Source; 2] = [Source::Mcp, Source::Plugin];
+
+impl Surface {
+    /// The sources recorded `Empty` whose isolation proof the admission must
+    /// be able to re-verify. A record that names none of them needs no
+    /// isolation evidence; one that names any of them needs exactly those.
+    pub fn isolation_claimed(&self) -> Vec<Source> {
+        ISOLATABLE
+            .iter()
+            .copied()
+            .filter(|source| self.get(*source) == Some(&SurfaceState::Empty))
+            .collect()
+    }
+}
+
+/// What an acceptance run observed, and what the launch guarantees, to prove
+/// one source empty under the octog isolated profile (RFC 0057 step 2: an
+/// isolation proof that covers every location the bridge reads, not a file
+/// that is empty). The record keeps the two kinds apart so it never claims
+/// to have observed a location it merely knows cannot exist.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceIsolation {
+    /// Every discovery location that carried a sentinel and was observed
+    /// ignored in the run, spelled as the bridge resolves it
+    /// (`<root>:<path>[#<key>]`).
+    pub planted: Vec<String>,
+    /// Every discovery location that cannot carry anything in an octog
+    /// launch, each bound to the precondition that makes it so. Admission
+    /// accepts an entry only for a location the pinned profile guarantees by
+    /// construction; a location the launch merely inspects is not one.
+    pub by_construction: Vec<String>,
+    /// What the run observed for each planted location. One fixed vocabulary
+    /// so a record cannot narrate its way to `Empty`.
+    pub observation: IsolationObservation,
+}
+
+/// The only observation that supports an `Empty` record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationObservation {
+    /// No sentinel process started, no sentinel tool was exposed and no
+    /// startup error referenced a sentinel; the sentinel markers are intact.
+    Ignored,
+    /// The run did not complete; diagnostic only.
+    NotRun,
+}
+
+/// Per-source isolation evidence bound into the record.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "std::collections::BTreeMap<Source, SourceIsolation>")]
+pub struct SurfaceEvidence(std::collections::BTreeMap<Source, SourceIsolation>);
+
+impl TryFrom<std::collections::BTreeMap<Source, SourceIsolation>> for SurfaceEvidence {
+    type Error = &'static str;
+
+    fn try_from(
+        map: std::collections::BTreeMap<Source, SourceIsolation>,
+    ) -> Result<Self, Self::Error> {
+        if map.keys().any(|source| !ISOLATABLE.contains(source)) {
+            return Err("isolation evidence may only name mcp and plugin");
+        }
+        Ok(Self(map))
+    }
+}
+
+impl SurfaceEvidence {
+    /// The evidence recorded for `source`, if any.
+    pub fn get(&self, source: Source) -> Option<&SourceIsolation> {
+        self.0.get(&source)
+    }
+
+    /// This evidence with `source` replaced by `isolation`.
+    pub fn with(&self, source: Source, isolation: SourceIsolation) -> Self {
+        let mut map = self.0.clone();
+        map.insert(source, isolation);
+        Self(map)
+    }
+
+    /// Every claimed source has evidence that observed every planted
+    /// location ignored. `planted` is unique and non-empty, so "nothing was
+    /// planted" cannot pass as a proof, and `by_construction` is unique.
+    /// Whether the lists name the right locations is the caller's check
+    /// against the bridge profile; this method never infers emptiness from
+    /// absence.
+    pub fn proves(&self, claimed: &[Source]) -> bool {
+        claimed.iter().all(|source| {
+            self.get(*source).is_some_and(|evidence| {
+                evidence.observation == IsolationObservation::Ignored
+                    && !evidence.planted.is_empty()
+                    && unique(&evidence.planted)
+                    && unique(&evidence.by_construction)
+            })
+        })
+    }
+}
+
+fn unique(locations: &[String]) -> bool {
+    locations
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        == locations.len()
+}
+
 /// A content-bound record. Integrity alone never authorizes a session.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -163,6 +273,10 @@ pub struct ProbeRecord {
     /// The observed surface per source. The digest above is recomputed from
     /// this by the runtime; the bridge-written digest field is never trusted.
     pub surface: Surface,
+    /// Isolation evidence for every source recorded `Empty` by proof rather
+    /// than enumeration. Absent when no source claims an isolation proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_evidence: Option<SurfaceEvidence>,
     /// Acceptance controls that produced the observation.
     pub probe_suite_version: String,
     /// Only a real acceptance pass is eligible.

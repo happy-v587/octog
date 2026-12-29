@@ -1,9 +1,13 @@
 // Copyright (c) 2026 octog Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Phase 23 acceptance tests through the product composition.
+//! Phase 23 acceptance tests through the product composition. Cargo builds
+//! only `main.rs` in this directory: a file that is not a module here is
+//! never compiled, linted or run.
 
 mod p23_approval_timeout;
+mod p23_run_readiness;
+mod p23_surface_isolation;
 
 #[path = "../sensitive_output_boundary/support/mod.rs"]
 pub mod boundary_support;

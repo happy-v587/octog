@@ -14,7 +14,10 @@ use octog::adapters::engines::acp::readiness::{
 };
 use octog::adapters::storage::readiness::{FileReadinessEvidence, bridge_component, bridge_id};
 use octog::contracts::harness::ReadinessReason::AttestationFailed;
-use octog::contracts::readiness::{PROBE_SUITE_VERSION, ReadinessEvidence};
+use octog::contracts::readiness::{
+    IsolationObservation, PROBE_SUITE_VERSION, ProbeRecord, ReadinessEvidence, SourceIsolation,
+    SurfaceEvidence,
+};
 use octog::kernel::json_digest::{canonical_json, canonical_sha256};
 use octog::kernel::tool_registry::InternalToolRegistry;
 use octog::runtime::orchestration::register_sys_tools;
@@ -421,4 +424,201 @@ fn component_encoding_round_trips_without_windows_case_or_path_aliases() {
     for invalid in ["", "abc", "ZZ", "3A", "ff"] {
         assert_eq!(bridge_id(invalid), Err(AttestationFailed));
     }
+}
+
+/// A record claims an isolation proof only for `mcp` and `plugin`, only when
+/// they are `Empty`, and only with evidence that planted unique locations
+/// and observed every one ignored. The evidence is a record field, so it is
+/// bound into `evidence_digest` and a tampered block fails the reader.
+#[test]
+fn isolation_evidence_is_bound_into_the_record_and_never_covers_other_sources() {
+    let five = |mcp: SurfaceState, plugin: SurfaceState| {
+        Surface::try_from(BTreeMap::from([
+            (Source::Native, SurfaceState::NotEnumerated),
+            (Source::Lazy, SurfaceState::NotEnumerated),
+            (Source::Mcp, mcp),
+            (Source::Plugin, plugin),
+            (Source::Delegation, SurfaceState::NotEnumerated),
+        ]))
+        .unwrap()
+    };
+    assert!(
+        five(
+            SurfaceState::NotEnumerated,
+            SurfaceState::Probed(Vec::new())
+        )
+        .isolation_claimed()
+        .is_empty()
+    );
+    assert_eq!(
+        five(SurfaceState::Empty, SurfaceState::NotEnumerated).isolation_claimed(),
+        [Source::Mcp]
+    );
+    // Only the two isolatable sources may carry evidence.
+    assert!(
+        SurfaceEvidence::try_from(BTreeMap::from([(
+            Source::Native,
+            SourceIsolation {
+                planted: vec!["user:.claude.json".into()],
+                by_construction: Vec::new(),
+                observation: IsolationObservation::Ignored,
+            },
+        )]))
+        .is_err()
+    );
+    let mut map = BTreeMap::new();
+    map.insert(
+        Source::Mcp,
+        SourceIsolation {
+            planted: vec![
+                "project:.mcp.json#mcpServers".into(),
+                "project:.claude/settings.json#mcpServers".into(),
+            ],
+            by_construction: vec!["user:.claude.json#mcpServers".into()],
+            observation: IsolationObservation::Ignored,
+        },
+    );
+    map.insert(
+        Source::Plugin,
+        SourceIsolation {
+            planted: vec!["project:.claude/plugins".into()],
+            by_construction: vec!["user:.claude/plugins".into()],
+            observation: IsolationObservation::Ignored,
+        },
+    );
+    let evidence = SurfaceEvidence::try_from(map).unwrap();
+    assert!(evidence.proves(&[Source::Mcp, Source::Plugin]));
+    // A `by_construction` entry never stands in for an observation, and a
+    // repeated one is no proof either.
+    let construction_only = evidence.with(
+        Source::Plugin,
+        SourceIsolation {
+            planted: Vec::new(),
+            by_construction: vec!["user:.claude/plugins".into()],
+            observation: IsolationObservation::Ignored,
+        },
+    );
+    assert!(!construction_only.proves(&[Source::Mcp, Source::Plugin]));
+    let repeated_construction = evidence.with(
+        Source::Plugin,
+        SourceIsolation {
+            planted: vec!["project:.claude/plugins".into()],
+            by_construction: vec!["user:.claude/plugins".into(), "user:.claude/plugins".into()],
+            observation: IsolationObservation::Ignored,
+        },
+    );
+    assert!(!repeated_construction.proves(&[Source::Mcp, Source::Plugin]));
+    // Not run, nothing planted, or a repeated location is no proof.
+    let weak = evidence.with(
+        Source::Plugin,
+        SourceIsolation {
+            planted: vec!["project:.claude/plugins".into()],
+            by_construction: vec!["user:.claude/plugins".into()],
+            observation: IsolationObservation::NotRun,
+        },
+    );
+    assert!(!weak.proves(&[Source::Mcp, Source::Plugin]));
+    let empty = evidence.with(
+        Source::Plugin,
+        SourceIsolation {
+            planted: Vec::new(),
+            by_construction: Vec::new(),
+            observation: IsolationObservation::Ignored,
+        },
+    );
+    assert!(!empty.proves(&[Source::Mcp, Source::Plugin]));
+    let repeated = evidence.with(
+        Source::Plugin,
+        SourceIsolation {
+            planted: vec![
+                "project:.claude/plugins".into(),
+                "project:.claude/plugins".into(),
+            ],
+            by_construction: Vec::new(),
+            observation: IsolationObservation::Ignored,
+        },
+    );
+    assert!(!repeated.proves(&[Source::Mcp, Source::Plugin]));
+    // The reader binds the block into `evidence_digest`: an older record
+    // without it still loads, a changed block without a rehash is refused,
+    // and the surface digest never depends on it.
+    let root = tempfile::tempdir().unwrap();
+    let preset = preset::CLAUDE_CODE;
+    let (modules, node) = bundle(root.path(), &preset);
+    let artifact = BridgeArtifact::resolve(&preset, &modules, &node).unwrap();
+    let id = preset.engine_id;
+    let (_, version) = pin(&preset).unwrap();
+    let dir = root
+        .path()
+        .join("readiness/brain-probe")
+        .join(bridge_component(id).unwrap());
+    fs::create_dir_all(dir.join("events")).unwrap();
+    let mut registry = InternalToolRegistry::new();
+    register_sys_tools(&mut registry);
+    // A record the reader can load end to end: every source resolved.
+    let surface = Surface::try_from(BTreeMap::from([
+        (Source::Native, SurfaceState::Empty),
+        (Source::Lazy, SurfaceState::Empty),
+        (Source::Mcp, SurfaceState::Empty),
+        (Source::Plugin, SurfaceState::Empty),
+        (Source::Delegation, SurfaceState::Empty),
+    ]))
+    .unwrap();
+    let surface_digest = tool_surface_digest(&registry, &surface).unwrap();
+    let events = json!([{
+        "bridge_id": id, "bridge_version": version, "probe_suite_version": PROBE_SUITE_VERSION,
+        "artifact_digest": artifact.digest(), "tool_surface_digest": surface_digest,
+        "session_hash": "1".repeat(64), "call_hash": "2".repeat(64),
+        "tool_hash": "3".repeat(64), "input_hash": "4".repeat(64),
+        "events": ["tool_call", "request_permission", "failed"], "exit_class": "DENIED_BY_PEP"
+    }]);
+    let events_digest = canonical_sha256(&events);
+    fs::write(
+        dir.join(format!("events/{events_digest}.json")),
+        canonical_json(&events),
+    )
+    .unwrap();
+    let record = |evidence: Option<&SurfaceEvidence>| {
+        let mut value = json!({
+            "bridge_id": id,
+            "bridge_version": version,
+            "artifact_digest": artifact.digest(),
+            "tool_surface_digest": surface_digest,
+            "surface": surface,
+            "probe_suite_version": PROBE_SUITE_VERSION,
+            "result": "pass",
+            "events_path": format!("events/{events_digest}.json"),
+            "events_digest": events_digest,
+        });
+        if let Some(evidence) = evidence {
+            value["surface_evidence"] = serde_json::to_value(evidence).unwrap();
+        }
+        value["evidence_digest"] = json!(canonical_sha256(&value));
+        serde_json::from_value::<ProbeRecord>(value).unwrap()
+    };
+    let with = record(Some(&evidence));
+    let without = record(None);
+    assert!(without.surface_evidence.is_none());
+    assert_eq!(with.surface_evidence.as_ref(), Some(&evidence));
+    // The block is part of the digest: the same fields with a different
+    // evidence block cannot share an `evidence_digest`.
+    let bare = |record: &ProbeRecord| {
+        let mut value = serde_json::to_value(record).unwrap();
+        value.as_object_mut().unwrap().remove("evidence_digest");
+        canonical_sha256(&value)
+    };
+    assert_eq!(bare(&with), with.evidence_digest);
+    assert_ne!(bare(&with), bare(&without));
+    assert_eq!(
+        serde_json::to_value(&with).unwrap()["surface_evidence"]["mcp"]["observation"],
+        json!("ignored")
+    );
+    // The surface digest is unchanged by the evidence block.
+    let written = dir.join(format!("{version}.json"));
+    let encoded = canonical_json(&serde_json::to_value(&with).unwrap());
+    fs::write(&written, &encoded).unwrap();
+    let loaded = FileReadinessEvidence::new(root.path())
+        .read(id, version)
+        .unwrap();
+    assert_eq!(loaded, with);
 }
