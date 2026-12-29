@@ -74,8 +74,6 @@ use crate::contracts::ports::{
     StartupReconciliation, ToolExecutor, ToolOperationLedger,
 };
 use crate::contracts::readiness::ReadinessEvidence;
-#[cfg(test)]
-use crate::contracts::readiness::release;
 use crate::contracts::reconciliation::{CandidateSource, ExternalBinding, SideEffectVerifier};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::policy::{NamedPolicy, NamedPolicyPermissionHandler};
@@ -2395,6 +2393,7 @@ mod tests {
 #[cfg(test)]
 mod preflight_tests {
     use super::*;
+    use crate::contracts::readiness::release;
 
     #[test]
     fn cache_discovery_rejects_an_unsafe_manifest_even_beside_a_valid_pin() {
