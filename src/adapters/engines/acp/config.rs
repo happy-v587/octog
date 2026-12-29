@@ -377,7 +377,7 @@ impl AcpEngineConfig {
         // bridge settings after env_clear (including case variants on Windows).
         if self.env.keys().any(|key| match key.as_str() {
             "npm_config_cache" => false,
-            "ANTHROPIC_API_KEY" | "ANTHROPIC_BASE_URL" => {
+            "ANTHROPIC_API_KEY" | "ANTHROPIC_BASE_URL" | "ANTHROPIC_MODEL" => {
                 engine != super::preset::CLAUDE_CODE.engine_id
             }
             "OPENAI_API_KEY" | "OPENAI_BASE_URL" => engine != super::preset::CODEX.engine_id,
@@ -390,8 +390,10 @@ impl AcpEngineConfig {
         if engine == super::preset::CODEX.engine_id {
             let home = dir.0.join("bridge");
             std::fs::create_dir(&home).map_err(|_| isolation_error())?;
-            // Permission mode is set over ACP, never in the file.
-            std::fs::write(home.join("config.toml"), b"# Isolated octog session\n")
+            // Permission mode is set over ACP, never in the file. The gateway
+            // provider block is appended by `build_command` once the declared
+            // `OPENAI_BASE_URL` host variable has been resolved.
+            std::fs::write(home.join("config.toml"), "# Isolated octog session\n")
                 .map_err(|_| isolation_error())?;
         }
         self.profile_dir = Some(dir.0.clone());
@@ -485,6 +487,33 @@ impl AcpEngineConfig {
                     reason: format!("environment variable `{host_name}` is not set"),
                 })
             })?;
+            if self.isolated
+                && child_name == "OPENAI_BASE_URL"
+                && engine_id == super::preset::CODEX.engine_id
+            {
+                // codex-acp reads the provider base URL only from the isolated
+                // config file, never from the environment. Declaring the variable
+                // without a usable value would send the operator key to the
+                // bridge's built-in public endpoint, so refuse instead.
+                let url = value
+                    .to_str()
+                    .filter(|url| is_http_url(url))
+                    .ok_or_else(|| {
+                        AgentError::Engine(EngineError::StartupFailed {
+                            engine: engine_id.to_string(),
+                            reason: "OPENAI_BASE_URL must be an absolute http(s) URL".to_string(),
+                        })
+                    })?;
+                let config = profile.join("bridge/config.toml");
+                let mut text = std::fs::read_to_string(&config).map_err(|_| isolation_error())?;
+                if !text.starts_with("# Isolated octog session") {
+                    return Err(isolation_error());
+                }
+                text.push_str(&format!(
+                    "model_provider = \"octog\"\n[model_providers.octog]\nname = \"octog gateway\"\nbase_url = \"{url}\"\nrequires_openai_auth = true\n"
+                ));
+                std::fs::write(&config, text).map_err(|_| isolation_error())?;
+            }
             command.env(child_name, value);
         }
 
@@ -667,6 +696,18 @@ fn platform_profile_dirs(_profile: &Path) -> Vec<PathBuf> {
 }
 
 /// Whether `name` is a portable environment variable name.
+/// A provider base URL written into the isolated Codex config must be an
+/// absolute http(s) URL without control characters or quotes, so the TOML
+/// string stays well-formed and the bridge cannot be redirected elsewhere.
+fn is_http_url(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    (scheme == "http" || scheme == "https")
+        && !rest.is_empty()
+        && !value.contains(['"', '\\', '\n', '\r'])
+}
+
 fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -713,6 +754,85 @@ mod tests {
         assert_ne!(profile, second.0);
         drop(guard);
         assert!(!home.exists());
+    }
+
+    #[test]
+    fn isolated_codex_writes_the_declared_gateway_provider() {
+        // Environment mutation is process-wide, so the three cases run in a
+        // child test process that sees exactly one value of the host variable.
+        const HOST: &str = "OCTOG_TEST_CODEX_BASE_URL";
+        const CHILD: &str = "OCTOG_TEST_CODEX_BASE_URL_CHILD";
+        const EXPECT: &str = "OCTOG_TEST_CODEX_BASE_URL_EXPECT";
+        if std::env::var_os(CHILD).is_none() {
+            for (value, expected) in [
+                (None, "refused"),
+                (Some("api.openai.com/v1"), "refused"),
+                (Some("file:///tmp/x"), "refused"),
+                (Some("http://127.0.0.1:3425/v1"), "accepted"),
+            ] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.env_clear().env(CHILD, "1").env(EXPECT, expected).args([
+                    "--exact",
+                    "acp::config::tests::isolated_codex_writes_the_declared_gateway_provider",
+                ]);
+                if let Some(value) = value {
+                    cmd.env(HOST, value);
+                }
+                let status = cmd.status().unwrap();
+                assert!(status.success(), "base_url {value:?} must be {expected}");
+            }
+            return;
+        }
+        let id = super::super::preset::CODEX.engine_id;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AcpEngineConfig::new(SHELL, dir.path()).env_as("OPENAI_BASE_URL", HOST);
+        let guard = config.isolate(id).unwrap();
+        let Ok((command, _)) = config.build_command(id, dir.path()) else {
+            // A refused launch must not have extended the isolated config.
+            let written = std::fs::read_to_string(guard.0.join("bridge/config.toml")).unwrap();
+            assert_eq!(written.trim(), "# Isolated octog session");
+            assert_eq!(std::env::var(EXPECT).unwrap(), "refused");
+            return;
+        };
+        assert_eq!(std::env::var(EXPECT).unwrap(), "accepted");
+        let written =
+            std::fs::read_to_string(env_of(&command, "CODEX_HOME").unwrap().join("config.toml"))
+                .unwrap();
+        assert_eq!(
+            written,
+            "# Isolated octog session\nmodel_provider = \"octog\"\n[model_providers.octog]\nname = \"octog gateway\"\nbase_url = \"http://127.0.0.1:3425/v1\"\nrequires_openai_auth = true\n"
+        );
+        assert_eq!(
+            env_of(&command, "OPENAI_BASE_URL"),
+            Some(PathBuf::from("http://127.0.0.1:3425/v1"))
+        );
+    }
+
+    #[test]
+    fn claude_model_variable_is_admitted_only_for_the_claude_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        // `PATH` always exists on every host; the test only needs a variable
+        // whose value is known and present without mutating the environment.
+        let claude = AcpEngineConfig::new(SHELL, dir.path()).env_as("ANTHROPIC_MODEL", "PATH");
+        let mut codex = claude.clone();
+        assert!(matches!(
+            codex.isolate(super::super::preset::CODEX.engine_id),
+            Err(AgentError::Engine(EngineError::Admission(
+                ReadinessReason::IsolationUnsupported
+            )))
+        ));
+        let mut claude = claude;
+        let guard = claude
+            .isolate(super::super::preset::CLAUDE_CODE.engine_id)
+            .unwrap();
+        let (command, _) = claude
+            .build_command(super::super::preset::CLAUDE_CODE.engine_id, dir.path())
+            .unwrap();
+        assert_eq!(
+            env_of(&command, "ANTHROPIC_MODEL"),
+            std::env::var_os("PATH").map(PathBuf::from)
+        );
+        drop(guard);
     }
 
     #[test]

@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::adapters::agent_spec::AgentDirectory;
 use crate::adapters::engines::acp::config::{AcpEngineConfig, RunDirectory, resolve_executable};
 use crate::adapters::engines::acp::descriptor::{self, Resolution, UnresolvedReason};
-use crate::adapters::engines::acp::readiness::{self, BridgeArtifact, Capability, Effect, Source};
+use crate::adapters::engines::acp::readiness::{self, BridgeArtifact, Source};
 use crate::adapters::engines::acp::worker::LocalWorkerLauncher;
 use crate::adapters::engines::acp::{AcpEngine, plugin, preset};
 use crate::adapters::engines::engine_selector::EngineSelector;
@@ -300,38 +300,35 @@ impl RunSession {
         let record = FileReadinessEvidence::new(data).read(self.preset.engine_id, version)?;
         let node = resolve_executable("node").ok_or(failed)?;
         let artifact = BridgeArtifact::resolve(&self.preset, modules, &node)?;
-        artifact.check_digests(&record, || self.tool_surface())?;
+        artifact.check_digests(&record, || self.tool_surface(&record))?;
         Ok(artifact)
     }
 
-    fn tool_surface(&self) -> Result<String, ReadinessReason> {
-        use crate::runtime::orchestration::tool_names;
+    /// Recompute the surface digest from the persisted record and the live
+    /// registry. The record supplies only what a bridge can observe; the
+    /// governed group is octog's own and enters through the digest. The MCP
+    /// configuration of this session must agree with what the probe saw:
+    /// a session that mounts MCP servers cannot reuse a record that observed
+    /// none, and the reverse.
+    fn tool_surface(
+        &self,
+        record: &crate::contracts::readiness::ProbeRecord,
+    ) -> Result<String, ReadinessReason> {
         let registry = internal_tool_registry();
-        let governed = registry
-            .list()
-            .into_iter()
-            .map(|spec| {
-                let name = spec.name.as_str();
-                let effect = match name {
-                    tool_names::SESSION_CREATE | tool_names::SESSION_SEND => Effect::Delegation,
-                    tool_names::OS_SHELL | tool_names::CANCEL_TASK => Effect::Process,
-                    tool_names::SESSION_GET_INFO | tool_names::SESSION_GET_HISTORY => {
-                        Effect::ReadOnly
-                    }
-                    tool_names::READ_INBOX => Effect::StateMutation,
-                    _ => return Err(ReadinessReason::AttestationFailed),
-                };
-                Ok(Capability { name, effect })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut groups = vec![(Source::Governed, governed.as_slice())];
-        if self.options.mcp_servers.is_empty() {
-            groups.push((Source::Mcp, &[]));
+        let mounts_mcp = !self.options.mcp_servers.is_empty();
+        match record.surface.get(Source::Mcp) {
+            Some(crate::contracts::readiness::SurfaceState::Probed(_)) if !mounts_mcp => {
+                return Err(ReadinessReason::AttestationFailed);
+            }
+            Some(crate::contracts::readiness::SurfaceState::Empty) if mounts_mcp => {
+                return Err(ReadinessReason::AttestationFailed);
+            }
+            Some(crate::contracts::readiness::SurfaceState::NotEnumerated) => {
+                return Err(ReadinessReason::AttestationFailed);
+            }
+            _ => {}
         }
-        // Neither pinned bridge exposes a complete, stable enumeration of native,
-        // lazy, plugin and delegation capabilities. Missing groups must fail closed.
-        // A handshake snapshot or an inventory supplied by the record is untrusted.
-        readiness::tool_surface_digest(&registry, &groups)
+        readiness::tool_surface_digest(&registry, &record.surface)
     }
 }
 
@@ -2524,8 +2521,41 @@ mod preflight_tests {
                 .attested_artifact(&[PathBuf::new(), PathBuf::new()])
                 .is_err()
         );
+        // The surface digest is recomputed from the record's bridge-observed
+        // sources plus the live registry. The brain session mounts no MCP
+        // servers, so a record that observed MCP tools is refused, and a
+        // record with the same MCP shape yields a stable digest.
+        use crate::contracts::readiness::{
+            Capability, Effect, PROBE_SUITE_VERSION, ProbeRecord, Surface, SurfaceState,
+        };
+        let record = |mcp: SurfaceState| ProbeRecord {
+            bridge_id: brain.preset.engine_id.into(),
+            bridge_version: "0.117.1".into(),
+            artifact_digest: "a".repeat(64),
+            tool_surface_digest: String::new(),
+            surface: Surface::try_from(std::collections::BTreeMap::from([
+                (Source::Native, SurfaceState::Empty),
+                (Source::Lazy, SurfaceState::Empty),
+                (Source::Mcp, mcp),
+                (Source::Plugin, SurfaceState::Empty),
+                (Source::Delegation, SurfaceState::Empty),
+            ]))
+            .unwrap(),
+            probe_suite_version: PROBE_SUITE_VERSION.into(),
+            result: "pass".into(),
+            events_path: String::new(),
+            events_digest: "b".repeat(64),
+            evidence_digest: "c".repeat(64),
+        };
         assert_eq!(
-            brain.tool_surface(),
+            brain.tool_surface(&record(SurfaceState::Empty)),
+            brain.tool_surface(&record(SurfaceState::Empty))
+        );
+        assert_eq!(
+            brain.tool_surface(&record(SurfaceState::Probed(vec![Capability {
+                name: "mcp__x__y".into(),
+                effect: Effect::ReadOnly,
+            }]))),
             Err(ReadinessReason::AttestationFailed)
         );
     }

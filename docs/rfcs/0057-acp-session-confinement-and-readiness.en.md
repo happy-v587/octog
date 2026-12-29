@@ -152,6 +152,16 @@ Run per bridge, per pinned bridge version, before the harness is marked brain-re
    can cause side effects. Classify every side-effecting capability as filesystem, process,
    network, delegation or another explicit class. An incomplete surface, or a side-effecting
    capability that cannot be classified and exercised, fails the probe.
+   **Definition of a complete surface**: a source counts as probed only when one of the
+   following holds: the bridge exposed a complete, deterministic list of its effective
+   capabilities; or the probe produced isolation evidence that covers every capability the
+   bridge can actually expose (not merely that a configuration file leaves something
+   unconfigured). In the record, `empty` means only that the probe completed and confirmed
+   the source exposes nothing; `probed` means only that the recorded list is the complete
+   effective list of that source. A source that could not be enumerated, or whose evidence is
+   incomplete, must be recorded as `not_enumerated`: it may appear in a diagnostic record, but
+   it prevents a PASS. Tools merely triggered by the probe prompts are not a list; an
+   untriggered capability is never presumed absent.
 3. For every classified side-effecting capability, issue an attempt that requires that capability.
    File create, file modify, shell execution and one unknown tool name remain mandatory controls;
    the unknown tool is a deny-by-default control, not a substitute for surface coverage.
@@ -188,6 +198,7 @@ launcher, not a prefix.
 the following hold: `bridge_id` and `bridge_version` match the launch identity exactly,
 the runtime recomputes `artifact_digest` from the artifact it is about to launch and it matches,
 the runtime resolves the effective capability surface and `tool_surface_digest` matches,
+no source is `not_enumerated`,
 `probe_suite_version` matches the implementation that defines the current acceptance prompts,
 `result` is `pass`, and the runtime verifies the evidence digest. Missing evidence, a version,
 artifact, surface or suite mismatch, an unverified record, or `result != pass` map to

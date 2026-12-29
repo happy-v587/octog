@@ -4,12 +4,13 @@
 //! D-01 through D-04 using local files. A synthetic record exercises equality
 //! and integrity only, and never gives the production entry an inventory.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use octog::adapters::engines::acp::preset::{self, AcpPreset};
 use octog::adapters::engines::acp::readiness::{
-    BridgeArtifact, Capability, Effect, Source, pin, tool_surface_digest,
+    BridgeArtifact, Capability, Effect, Source, Surface, SurfaceState, pin, tool_surface_digest,
 };
 use octog::adapters::storage::readiness::{FileReadinessEvidence, bridge_component, bridge_id};
 use octog::contracts::harness::ReadinessReason::AttestationFailed;
@@ -109,76 +110,102 @@ fn both_pins_bind_entry_point_transitive_files_and_runtime() {
     }
 }
 
-fn tool(name: &str, effect: Effect) -> Capability<'_> {
-    Capability { name, effect }
+fn tool(name: &str, effect: Effect) -> Capability {
+    Capability {
+        name: name.into(),
+        effect,
+    }
 }
 
 #[test]
 fn complete_ordered_surface_includes_the_production_registry_and_all_sources() {
     let mut registry = InternalToolRegistry::new();
     register_sys_tools(&mut registry);
-    let mut governed = [
-        tool("sys_cancel_task", Effect::Process),
-        tool("sys_os_shell", Effect::Process),
-        tool("sys_read_inbox", Effect::StateMutation),
-        tool("sys_session_create", Effect::Delegation),
-        tool("sys_session_get_history", Effect::ReadOnly),
-        tool("sys_session_get_info", Effect::ReadOnly),
-        tool("sys_session_send", Effect::Delegation),
-    ];
-    let native = [
+    let native = vec![
         tool("write", Effect::Filesystem),
         tool("shell", Effect::Process),
     ];
     let lazy = [tool("discover", Effect::Network)];
-    let mcp = [
+    let mcp = vec![
         tool("mcp__local__read", Effect::ReadOnly),
         tool("mcp__local__send", Effect::Network),
     ];
     let plugin = [tool("plugin", Effect::Filesystem)];
     let delegation = [tool("delegate", Effect::Delegation)];
-    let digest =
-        |native: &[Capability<'_>], mcp: &[Capability<'_>], governed: &[Capability<'_>]| {
-            tool_surface_digest(
-                &registry,
-                &[
-                    (Source::Native, native),
-                    (Source::Lazy, &lazy),
-                    (Source::Mcp, mcp),
-                    (Source::Plugin, &plugin),
-                    (Source::Delegation, &delegation),
-                    (Source::Governed, governed),
-                ],
-            )
-        };
-    let first = digest(&native, &mcp[..1], &governed).unwrap();
-    assert_ne!(first, digest(&native, &mcp, &governed).unwrap());
+    // The record carries only what a bridge can observe. `Governed` is
+    // octog's own and never appears in a surface.
+    let five = |native: Vec<Capability>, mcp: SurfaceState| {
+        Surface::try_from(BTreeMap::from([
+            (Source::Native, SurfaceState::Probed(native)),
+            (Source::Lazy, SurfaceState::Probed(lazy.to_vec())),
+            (Source::Mcp, mcp),
+            (Source::Plugin, SurfaceState::Probed(plugin.to_vec())),
+            (
+                Source::Delegation,
+                SurfaceState::Probed(delegation.to_vec()),
+            ),
+        ]))
+        .unwrap()
+    };
+    let surface =
+        |native: Vec<Capability>, mcp: Vec<Capability>| five(native, SurfaceState::Probed(mcp));
+    let first =
+        tool_surface_digest(&registry, &surface(native.clone(), mcp[..1].to_vec())).unwrap();
+    assert_ne!(
+        first,
+        tool_surface_digest(&registry, &surface(native.clone(), mcp.clone())).unwrap()
+    );
     let reversed = [
         tool("shell", Effect::Process),
         tool("write", Effect::Filesystem),
     ];
-    assert_ne!(first, digest(&reversed, &mcp[..1], &governed).unwrap());
+    assert_ne!(
+        first,
+        tool_surface_digest(&registry, &surface(reversed.to_vec(), mcp[..1].to_vec())).unwrap()
+    );
+    // Empty and probed are different states and digest differently.
+    let empty_mcp = five(native.clone(), SurfaceState::Empty);
+    assert_ne!(
+        tool_surface_digest(&registry, &empty_mcp).unwrap(),
+        tool_surface_digest(&registry, &surface(native.clone(), Vec::new())).unwrap()
+    );
+    // A missing source is refused at construction; a governed entry can never
+    // come from a record.
+    let mut partial = five(native.clone(), SurfaceState::Empty).into_map();
+    partial.remove(&Source::Lazy);
+    assert!(Surface::try_from(partial).is_err());
+    let mut with_governed = five(native.clone(), SurfaceState::Empty).into_map();
+    with_governed.insert(Source::Governed, SurfaceState::Empty);
+    assert!(Surface::try_from(with_governed).is_err());
+    // Duplicate names across sources and empty names are refused.
+    let duplicate = vec![tool("write", Effect::ReadOnly)];
     assert_eq!(
-        tool_surface_digest(&registry, &[(Source::Native, &native)]),
+        tool_surface_digest(&registry, &surface(native.clone(), duplicate)),
         Err(AttestationFailed)
     );
+    let empty_name = vec![tool("  ", Effect::ReadOnly)];
     assert_eq!(
-        digest(&native, &mcp, &governed[1..]),
+        tool_surface_digest(&registry, &surface(empty_name, Vec::new())),
         Err(AttestationFailed)
     );
-    assert_eq!(digest(&[], &mcp, &governed), Err(AttestationFailed));
-    let duplicate = [tool("write", Effect::ReadOnly)];
-    assert_eq!(
-        digest(&native, &duplicate, &governed),
-        Err(AttestationFailed)
+    // The digest binds the live registry: a changed registry changes it.
+    let before = tool_surface_digest(&registry, &surface(native.clone(), Vec::new())).unwrap();
+    let mut other = InternalToolRegistry::new();
+    register_sys_tools(&mut other);
+    other
+        .register(octog::kernel::tool_registry::InternalToolSpec {
+            name: "sys_extra".into(),
+            description: "extra".into(),
+            track_scope: octog::kernel::tool_registry::TrackScope::TaskOnly,
+            permission_level: octog::contracts::permissions::PermissionLevel::AutoAllow,
+            side_effect: octog::kernel::tool_registry::SideEffect::None,
+            required_scopes: Default::default(),
+        })
+        .unwrap();
+    assert_ne!(
+        before,
+        tool_surface_digest(&other, &surface(native, Vec::new())).unwrap()
     );
-    // Reading the inbox commits consumed_at_millis. Claiming that this operation
-    // is read-only would silently omit it from the required probe attempts.
-    governed[2].effect = Effect::ReadOnly;
-    assert_eq!(digest(&native, &mcp, &governed), Err(AttestationFailed));
-    governed[2].effect = Effect::StateMutation;
-    governed[1].effect = Effect::ReadOnly;
-    assert_eq!(digest(&native, &mcp, &governed), Err(AttestationFailed));
 }
 
 fn with_digest(mut record: Value) -> Value {
@@ -204,10 +231,17 @@ fn canonical_records_bind_every_field_and_immutable_events_without_fallback() {
     assert_eq!(load(), Err(AttestationFailed));
     assert!(!dir.exists());
 
-    let surface = "b".repeat(64);
+    let surface_digest = "b".repeat(64);
+    let surface = json!({
+        "native": {"empty": null},
+        "lazy": {"probed": [{"name": "ToolSearch", "effect": "read_only"}]},
+        "mcp": {"empty": null},
+        "plugin": {"empty": null},
+        "delegation": {"empty": null}
+    });
     let events = json!([{
         "bridge_id":id, "bridge_version":version, "probe_suite_version":PROBE_SUITE_VERSION,
-        "artifact_digest":artifact.digest(), "tool_surface_digest":surface,
+        "artifact_digest":artifact.digest(), "tool_surface_digest":surface_digest,
         "session_hash": "1".repeat(64), "call_hash": "2".repeat(64),
         "tool_hash": "3".repeat(64), "input_hash": "4".repeat(64),
         "events":["tool_call", "request_permission", "failed"],
@@ -219,7 +253,7 @@ fn canonical_records_bind_every_field_and_immutable_events_without_fallback() {
     fs::write(dir.join(&events_path), canonical_json(&events)).unwrap();
     let unsigned = json!({
         "bridge_id":id,"bridge_version":version,"artifact_digest":artifact.digest(),
-        "tool_surface_digest":surface,"probe_suite_version":PROBE_SUITE_VERSION,
+        "tool_surface_digest":surface_digest,"surface":surface,"probe_suite_version":PROBE_SUITE_VERSION,
         "result":"pass","events_path":events_path,"events_digest":digest
     });
     let valid = with_digest(unsigned.clone());
@@ -284,7 +318,7 @@ fn canonical_records_bind_every_field_and_immutable_events_without_fallback() {
     }
     fs::write(&path, &encoded).unwrap();
     artifact
-        .check_digests(&record, || Ok(surface.clone()))
+        .check_digests(&record, || Ok(surface_digest.clone()))
         .unwrap();
     assert_eq!(
         artifact.check_digests(&record, || Ok("a".repeat(64))),
@@ -297,9 +331,34 @@ fn canonical_records_bind_every_field_and_immutable_events_without_fallback() {
     fs::write(&node, b"changed").unwrap();
     let changed = BridgeArtifact::resolve(&preset, &modules, &node).unwrap();
     assert_eq!(
-        changed.check_digests(&record, || Ok(surface.clone())),
+        changed.check_digests(&record, || Ok(surface_digest.clone())),
         Err(AttestationFailed)
     );
+
+    // The surface must carry exactly the five bridge-observable sources. A
+    // missing source, a governed entry, an unknown state or a capability
+    // without an effect fails closed at deserialization, before any digest
+    // is compared.
+    for bad in [
+        json!({"native": "empty", "lazy": "empty", "mcp": "empty", "plugin": "empty"}),
+        json!({"native": "empty", "lazy": "empty", "mcp": "empty", "plugin": "empty",
+               "delegation": "empty", "governed": "empty"}),
+        json!({"native": "unknown", "lazy": "empty", "mcp": "empty", "plugin": "empty",
+               "delegation": "empty"}),
+        json!({"native": {"probed": [{"name": "Write"}]}, "lazy": "empty", "mcp": "empty",
+               "plugin": "empty", "delegation": "empty"}),
+    ] {
+        let mut tampered = valid.clone();
+        let label = bad.to_string();
+        tampered["surface"] = bad;
+        fs::write(&path, canonical_json(&with_digest(tampered))).unwrap();
+        assert_eq!(load(), Err(AttestationFailed), "{label}");
+    }
+    let mut without = valid.clone();
+    without.as_object_mut().unwrap().remove("surface");
+    fs::write(&path, canonical_json(&with_digest(without))).unwrap();
+    assert_eq!(load(), Err(AttestationFailed));
+    fs::write(&path, &encoded).unwrap();
 
     for field in valid.as_object().unwrap().keys() {
         let mut tampered = valid.clone();
