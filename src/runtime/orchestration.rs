@@ -23,10 +23,10 @@ use crate::contracts::models::{AttemptId, TaskId, TaskStatus};
 use crate::contracts::orchestration::{
     AgentInbox, AgentResolver, AuthorizationDecision, ChildWorktrees, CreateChildOutcome,
     CreateChildRefusal, CreateChildRequest, DispatchRecord, DispatchRefusal, DriftVerdict,
-    InboxDelivery, InboxKind, LaunchedWorker, ParentWait, ParentWaitRepository, ProcessEvidence,
-    ProcessStopEvidence, Purpose, StandingAuthorization, StandingAuthorizationStore, StopVerdict,
-    SubTaskLineage, SubTaskRepository, WorkerLauncher, WorktreeBaseline,
-    WorktreeBaselineRepository,
+    InboxDelivery, InboxKind, LaunchedWorker, ParentWait, ParentWaitRepository, ParkOutcome,
+    ProcessEvidence, ProcessStopEvidence, Purpose, StandingAuthorization,
+    StandingAuthorizationStore, StopVerdict, SubTaskLineage, SubTaskRepository, WorkerLauncher,
+    WorktreeBaseline, WorktreeBaselineRepository,
 };
 use crate::contracts::ports::{
     CancellationDispatch, StoredTaskEvent, TaskRecord, TaskRepository, TaskTransition,
@@ -129,6 +129,17 @@ impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T> {
     /// this to inject a completed run snapshot; production declaration checks do not.
     #[cfg(test)]
     pub(crate) fn with_harnesses(mut self, harnesses: Harnesses) -> Self {
+        self.harnesses = Some(harnesses);
+        self
+    }
+
+    /// Installs the admission snapshot a completed `octog run` preflight produced.
+    ///
+    /// Only a run snapshot may admit a launch (`Harnesses::Run`); the declaration-only
+    /// service never receives one. This is the production counterpart of the test-only
+    /// `with_harnesses`.
+    #[must_use]
+    pub(crate) fn with_run_admission(mut self, harnesses: Harnesses) -> Self {
         self.harnesses = Some(harnesses);
         self
     }
@@ -239,14 +250,22 @@ pub struct TaskAddress {
 
 /// The existing service can queue declarations without starting a run. Only a run
 /// snapshot may admit a launch, and a failed probe also prevents queueing for that run.
+/// The readiness snapshot a `SubTaskOrchestrator` admits launches against.
+///
+/// A `Declarations` snapshot (the declaration-only service) never admits a launch. A `Run`
+/// snapshot exists only after the `octog run` preflight probed the brain and the workers, and
+/// is the only snapshot under which `spawn_worker` may start a child.
 #[derive(Debug, Clone)]
-pub(crate) enum Harnesses {
+pub enum Harnesses {
+    /// Package declarations checked without a session handshake; no launch is admitted.
     Declarations(BTreeMap<String, ReadinessStatus>),
+    /// Results of the preflight probes; only a `Ready` row admits a launch.
     Run(BTreeMap<String, ReadinessStatus>),
 }
 
 impl Harnesses {
-    pub(crate) fn statuses(&self) -> &BTreeMap<String, ReadinessStatus> {
+    /// The per-harness readiness rows of this snapshot.
+    pub fn statuses(&self) -> &BTreeMap<String, ReadinessStatus> {
         match self {
             Self::Declarations(rows) | Self::Run(rows) => rows,
         }
@@ -275,8 +294,9 @@ impl Harnesses {
         let agents = resolver.list();
         let declaration_only = matches!(self, Self::Declarations(_));
         SessionInfo {
-            // Worker status never establishes confinement of the brain.
-            brain_readiness: false,
+            // Only a `Run` snapshot exists after the brain probe passed; worker status
+            // alone (a declaration snapshot) never establishes confinement of the brain.
+            brain_readiness: !declaration_only,
             spawnable_agents: agents
                 .iter()
                 .filter(|agent| self.check(&agent.executor.config.harness, false).is_ok())
@@ -433,6 +453,11 @@ pub struct SessionSendRequest {
     pub title: String,
     /// Message handed to the child.
     pub message: String,
+    /// Purpose the dispatched child runs under (`explore`, `search`, `review`,
+    /// `implement`). Absent inherits the caller's authorized purpose; an unknown
+    /// value is refused before any reservation is made.
+    #[serde(default)]
+    pub purpose: Option<String>,
 }
 
 /// Result of `sys_session_send`.
@@ -472,6 +497,22 @@ pub enum SendRefusal {
         used: u32,
         /// Limit.
         limit: u32,
+    },
+    /// The requested purpose is not one of the four admitted values.
+    #[error("unknown dispatch purpose `{purpose}`")]
+    InvalidPurpose {
+        /// The rejected purpose string.
+        purpose: String,
+    },
+    /// An `implement` dispatch was requested. Write dispatches are not admitted in
+    /// this slice; the refusal happens before any reservation is made.
+    #[error("implement dispatches are not admitted in this slice")]
+    ImplementNotAdmitted,
+    /// The operator grant does not cover the requested purpose (fail-closed).
+    #[error("dispatch purpose `{purpose}` is not covered by the operator authorization")]
+    PurposeNotCovered {
+        /// The requested purpose.
+        purpose: String,
     },
     /// Persistence failed.
     #[error(transparent)]
@@ -573,8 +614,23 @@ where
             }
             .into());
         }
+        // Purpose admission happens before the grant is touched: an unknown purpose or an
+        // `implement` request is refused with no quota charge, no child Task and no
+        // `Executing` row (T3 boundary).
+        let requested = match request.purpose.as_deref() {
+            None => None,
+            Some(raw) => match Purpose::parse(raw) {
+                Some(Purpose::Implement) => return Err(SendRefusal::ImplementNotAdmitted),
+                Some(purpose) => Some(purpose),
+                None => {
+                    return Err(SendRefusal::InvalidPurpose {
+                        purpose: raw.to_string(),
+                    });
+                }
+            },
+        };
         let purpose = self
-            .authorized_purpose(parent, &request.agent, tool_names::SESSION_SEND)
+            .authorized_purpose(parent, &request.agent, tool_names::SESSION_SEND, requested)
             .await?;
         let lineage = SubTaskLineage {
             task_id: self.child_task_id(&parent.task_id, &title).await?,
@@ -640,7 +696,7 @@ where
             .into());
         }
         let purpose = self
-            .authorized_purpose(parent, &request.agent, tool_names::SESSION_CREATE)
+            .authorized_purpose(parent, &request.agent, tool_names::SESSION_CREATE, None)
             .await?;
         let created = self
             .subtasks
@@ -1109,16 +1165,18 @@ where
     /// The purpose a dispatched child runs under, decided against the standing
     /// authorization (RFC §2.3, C-11 / C-19 / C-23).
     ///
-    /// The dispatch tool must be inside the caller's grant, and the child inherits the
-    /// grant's purpose. A read-only grant therefore denies a dispatch that would run an
-    /// `implement` child, and a read-only child can never widen itself through a child of
-    /// its own. Without a grant the caller's own lineage purpose is inherited, so the
+    /// The dispatch tool must be inside the caller's grant, and the child runs under the
+    /// requested purpose when the grant covers it. A read-only grant therefore denies a
+    /// dispatch that would run an `implement` child (the explicit request is refused even
+    /// earlier, in `session_send`), and a read-only child can never widen itself through a
+    /// child of its own. Without a grant the caller's own lineage purpose is inherited, so the
     /// boundary stays closed for a Task that was never authorized to dispatch.
     async fn authorized_purpose(
         &self,
         parent: &ToolExecutionIdentity,
         agent: &str,
         tool: &str,
+        requested: Option<Purpose>,
     ) -> Result<Purpose, crate::contracts::errors::StorageError> {
         let caller = self.caller_purpose(parent).await?;
         let now = (self.clock)();
@@ -1154,7 +1212,37 @@ where
             .decide(&parent.task_id, &parent.attempt_id, caller, tool, true, now)
             .await?
         {
-            AuthorizationDecision::Allowed => Ok(caller),
+            AuthorizationDecision::Allowed => {
+                let _ = agent;
+                match requested {
+                    None => Ok(caller),
+                    Some(purpose) => {
+                        // Fail-closed narrowing: the requested purpose must be covered by the
+                        // bound grant. With the flat purpose set, coverage means equality, or a
+                        // read-only request under an `implement` grant (the widest category).
+                        let covered = self
+                            .auth
+                            .get(&parent.task_id, &parent.attempt_id)
+                            .await?
+                            .map(|bundle| {
+                                purpose == bundle.purpose
+                                    || (bundle.purpose == Purpose::Implement
+                                        && purpose.is_read_only())
+                            })
+                            .unwrap_or(false);
+                        if covered {
+                            Ok(purpose)
+                        } else {
+                            Err(crate::contracts::errors::StorageError::PreconditionFailed {
+                                reason: SendRefusal::PurposeNotCovered {
+                                    purpose: purpose.as_str().to_string(),
+                                }
+                                .to_string(),
+                            })
+                        }
+                    }
+                }
+            }
             AuthorizationDecision::Denied { .. } => {
                 let _ = agent;
                 Err(crate::contracts::errors::StorageError::PreconditionFailed {
@@ -1255,6 +1343,287 @@ where
             )
             .await?;
         Ok(true)
+    }
+
+    /// Binds the root Task of one `octog run` and opens its first Attempt.
+    ///
+    /// Enforcement point: the root Task is created only through the Task repository (no
+    /// direct storage write), every transition follows the FSM through `commit_transition`
+    /// with its event and outbox row in the same transaction, and the Attempt opens in its
+    /// own `BEGIN IMMEDIATE` transaction before any turn is driven. The returned identity
+    /// is the durable context of every `sys_*` call the brain makes in this Attempt.
+    pub async fn bind_root(
+        &self,
+        goal: &str,
+        snapshot_hash: &str,
+    ) -> Result<ToolExecutionIdentity, crate::contracts::errors::StorageError> {
+        let now = (self.clock)();
+        let digest = crate::kernel::json_digest::canonical_sha256(&serde_json::json!([
+            goal,
+            now.to_string()
+        ]));
+        let task_id = TaskId::new(format!("run.{digest}"));
+        self.tasks
+            .create(crate::contracts::ports::CreateTaskRequest {
+                task_id: task_id.clone(),
+                status: TaskStatus::Created,
+                created_at_millis: now,
+            })
+            .await?;
+        let transition = |from: TaskStatus, to: TaskStatus, kind: &str, outbox_id: String| {
+            crate::contracts::ports::TaskTransition {
+                task_id: task_id.clone(),
+                from,
+                to,
+                event_kind: kind.to_string(),
+                event_payload: serde_json::json!({ "goal_chars": goal.len() }).to_string(),
+                outbox_event_id: outbox_id,
+                outbox_topic: "task.orchestration".to_string(),
+                timestamp_millis: (self.clock)(),
+            }
+        };
+        self.tasks
+            .commit_transition(transition(
+                TaskStatus::Created,
+                TaskStatus::Queued,
+                "run.queued",
+                format!("run-queued-{task_id}"),
+            ))
+            .await?;
+        self.tasks
+            .commit_transition(transition(
+                TaskStatus::Queued,
+                TaskStatus::Running,
+                "run.started",
+                format!("run-started-{task_id}"),
+            ))
+            .await?;
+        let session_id = format!("run-{task_id}");
+        let attempt_id = AttemptId::new(format!("attempt-run-{task_id}-{}", (self.clock)()));
+        self.subtasks
+            .open_attempt(&task_id, &attempt_id, &session_id, "run", (self.clock)())
+            .await?;
+        Ok(ToolExecutionIdentity {
+            task_id: task_id.clone(),
+            attempt_id,
+            root_task_id: task_id,
+            snapshot_hash: snapshot_hash.to_string(),
+        })
+    }
+
+    /// Parks the run root in `WaitingChildren` once its turn ended after a dispatch
+    /// handle (RFC §2.1). The deadline is the configured `ask_timeout`.
+    pub async fn park_root(
+        &self,
+        root: &ToolExecutionIdentity,
+    ) -> Result<ParkOutcome, crate::contracts::errors::StorageError> {
+        self.waits
+            .park(
+                ParentWait {
+                    parent_task_id: root.task_id.clone(),
+                    parent_attempt_id: root.attempt_id.clone(),
+                    deadline_millis: (self.clock)().saturating_add(self.ask_timeout_millis),
+                },
+                (self.clock)(),
+            )
+            .await
+    }
+
+    /// Waits until a parked root leaves `WaitingChildren` (a child woke it, or it was
+    /// cancelled / timed out). Returns the status observed.
+    pub async fn await_wake(
+        &self,
+        root: &ToolExecutionIdentity,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<TaskStatus, crate::contracts::errors::StorageError> {
+        loop {
+            let status = self.tasks.get(&root.task_id).await?.status;
+            if status != TaskStatus::WaitingChildren {
+                return Ok(status);
+            }
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Ok(TaskStatus::WaitingChildren),
+                () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+        }
+    }
+
+    /// Opens the next Attempt of a woken root and moves it back to `Running`.
+    pub async fn rewake_root(
+        &self,
+        root_task_id: &TaskId,
+        snapshot_hash: &str,
+    ) -> Result<ToolExecutionIdentity, crate::contracts::errors::StorageError> {
+        let now = (self.clock)();
+        self.tasks
+            .commit_transition(crate::contracts::ports::TaskTransition {
+                task_id: root_task_id.clone(),
+                from: TaskStatus::Queued,
+                to: TaskStatus::Running,
+                event_kind: "run.resumed".to_string(),
+                event_payload: serde_json::json!({}).to_string(),
+                outbox_event_id: format!("run-resumed-{root_task_id}-{}", now),
+                outbox_topic: "task.orchestration".to_string(),
+                timestamp_millis: now,
+            })
+            .await?;
+        let session_id = format!("run-{root_task_id}");
+        let attempt_id = AttemptId::new(format!("attempt-run-{root_task_id}-{now}"));
+        self.subtasks
+            .open_attempt(root_task_id, &attempt_id, &session_id, "wake", now)
+            .await?;
+        Ok(ToolExecutionIdentity {
+            task_id: root_task_id.clone(),
+            attempt_id,
+            root_task_id: root_task_id.clone(),
+            snapshot_hash: snapshot_hash.to_string(),
+        })
+    }
+
+    /// Moves the root Task to `Completed` at the end of a successful run.
+    pub async fn complete_root(
+        &self,
+        root_task_id: &TaskId,
+        summary: &str,
+    ) -> Result<(), crate::contracts::errors::StorageError> {
+        let now = (self.clock)();
+        self.tasks
+            .commit_transition(crate::contracts::ports::TaskTransition {
+                task_id: root_task_id.clone(),
+                from: TaskStatus::Running,
+                to: TaskStatus::Completed,
+                event_kind: "run.completed".to_string(),
+                event_payload: serde_json::json!({ "summary_chars": summary.len() }).to_string(),
+                outbox_event_id: format!("run-completed-{root_task_id}"),
+                outbox_topic: "task.orchestration".to_string(),
+                timestamp_millis: now,
+            })
+            .await?;
+        self.subtasks.end_attempt(root_task_id, now).await?;
+        Ok(())
+    }
+
+    /// The non-terminal children of one parent, with their lineage.
+    pub async fn pending_children(
+        &self,
+        parent: &TaskId,
+    ) -> Result<Vec<SubTaskLineage>, crate::contracts::errors::StorageError> {
+        let children = self.subtasks.children(parent).await?;
+        let mut pending = Vec::new();
+        for child in children {
+            if !self.tasks.get(&child.task_id).await?.status.is_terminal() {
+                pending.push(child);
+            }
+        }
+        Ok(pending)
+    }
+
+    /// The lineage of one child, when it exists.
+    pub async fn lineage_of(
+        &self,
+        child: &TaskId,
+    ) -> Result<Option<SubTaskLineage>, crate::contracts::errors::StorageError> {
+        self.subtasks.lineage(child).await
+    }
+
+    /// The allocated worktree path of one child (`ensure` is idempotent, so this returns
+    /// the recorded path without creating a second worktree).
+    pub async fn worktree_of(
+        &self,
+        child: &TaskId,
+    ) -> Result<Option<String>, crate::contracts::errors::StorageError> {
+        let Some(worktrees) = &self.worktrees else {
+            return Ok(None);
+        };
+        worktrees.ensure(child, None).await.map(Some)
+    }
+
+    /// The Attempt a child's live dispatch opened (`attempt-<operation>`).
+    pub async fn child_attempt(
+        &self,
+        child: &TaskId,
+    ) -> Result<Option<crate::contracts::models::AttemptId>, crate::contracts::errors::StorageError>
+    {
+        Ok(self.subtasks.latest_dispatch(child).await?.map(|dispatch| {
+            crate::contracts::models::AttemptId::new(format!(
+                "attempt-{}",
+                dispatch.operation_id.as_str()
+            ))
+        }))
+    }
+
+    /// Completes one dispatched child: ends the dispatch under its fencing token, moves
+    /// the child Task to its terminal state and applies the wake rules (C-05).
+    ///
+    /// Enforcement point: the dispatch Operation must still be `Executing` under the
+    /// recorded fencing token. A fenced-out completion (for example after restart
+    /// reconciliation moved the Operation to `Unknown`) is reported as a typed
+    /// [`StorageError::Conflict`], never as a silent success (#109 semantics).
+    pub async fn complete_child(
+        &self,
+        child_task_id: &TaskId,
+        output: Option<&str>,
+        failed: bool,
+    ) -> Result<bool, crate::contracts::errors::StorageError> {
+        let now = (self.clock)();
+        let dispatch = self.subtasks.latest_dispatch(child_task_id).await?;
+        if let Some(dispatch) = &dispatch {
+            let outcome = if failed {
+                crate::contracts::ports::OperationOutcome::Failed
+            } else {
+                crate::contracts::ports::OperationOutcome::Succeeded
+            };
+            let committed = self
+                .subtasks
+                .complete_dispatch(&dispatch.operation_id, dispatch.fencing_token, outcome, now)
+                .await?;
+            if committed != crate::contracts::orchestration::FencedWrite::Committed {
+                return Err(StorageError::Conflict {
+                    resource: format!(
+                        "dispatch {} of {child_task_id} was fenced out",
+                        dispatch.operation_id.as_str()
+                    ),
+                });
+            }
+        }
+        let task = self.tasks.get(child_task_id).await?;
+        if !task.status.is_terminal() {
+            let to = if failed {
+                TaskStatus::Failed
+            } else {
+                TaskStatus::Completed
+            };
+            self.tasks
+                .commit_transition(crate::contracts::ports::TaskTransition {
+                    task_id: child_task_id.clone(),
+                    from: task.status,
+                    to,
+                    event_kind: if failed {
+                        "child.failed".to_string()
+                    } else {
+                        "child.completed".to_string()
+                    },
+                    event_payload: serde_json::json!({
+                        "output_chars": output.map(str::len).unwrap_or(0),
+                    })
+                    .to_string(),
+                    outbox_event_id: format!(
+                        "child-{}-{child_task_id}-{}",
+                        if failed { "failed" } else { "completed" },
+                        now
+                    ),
+                    outbox_topic: "task.orchestration".to_string(),
+                    timestamp_millis: now,
+                })
+                .await?;
+        }
+        let status = if failed {
+            TaskStatus::Failed
+        } else {
+            TaskStatus::Completed
+        };
+        self.on_child_terminal(child_task_id, status).await
     }
 
     /// Records a child's terminal outcome and applies the wake rules (C-05).

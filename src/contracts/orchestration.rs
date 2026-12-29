@@ -260,6 +260,28 @@ pub trait SubTaskRepository: Send + Sync {
         fencing_token: u64,
         evidence: ProcessEvidence,
     ) -> Result<FencedWrite, StorageError>;
+
+    /// Opens one Attempt of a Task outside the dispatch reservation path (the root of an
+    /// `octog run` and its wake re-entries).
+    ///
+    /// One `BEGIN IMMEDIATE` transaction: the session row is inserted idempotently and the
+    /// Attempt row is created, so the two-plane rule (an open Attempt makes a new dispatch
+    /// `Busy`) also holds for the run root.
+    async fn open_attempt(
+        &self,
+        task_id: &TaskId,
+        attempt_id: &AttemptId,
+        session_id: &str,
+        reason: &str,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError>;
+
+    /// Ends every still-open Attempt of one Task (terminal root of a run).
+    async fn end_attempt(
+        &self,
+        task_id: &TaskId,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError>;
 }
 
 /// Outcome of a fencing-checked write.

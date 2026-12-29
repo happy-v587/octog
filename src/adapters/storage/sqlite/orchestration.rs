@@ -770,6 +770,58 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         tx.commit().await.map_err(unavailable)?;
         Ok(FencedWrite::Committed)
     }
+
+    async fn open_attempt(
+        &self,
+        task_id: &TaskId,
+        attempt_id: &AttemptId,
+        session_id: &str,
+        reason: &str,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = millis(timestamp_millis, "timestamp_millis")?;
+        sqlx::query(
+            "INSERT INTO sessions (id, created_at) VALUES (?, ?)
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(session_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        sqlx::query(
+            "INSERT INTO attempts (id, task_id, session_id, reason, started_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(attempt_id.as_str())
+        .bind(task_id.as_str())
+        .bind(session_id)
+        .bind(reason)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(())
+    }
+
+    async fn end_attempt(
+        &self,
+        task_id: &TaskId,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = millis(timestamp_millis, "timestamp_millis")?;
+        sqlx::query("UPDATE attempts SET ended_at = ? WHERE task_id = ? AND ended_at IS NULL")
+            .bind(now)
+            .bind(task_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_row)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(())
+    }
 }
 
 fn dispatch_row(

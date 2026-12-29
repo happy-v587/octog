@@ -65,6 +65,7 @@ use crate::contracts::agent_spec::AgentSpecError;
 use crate::contracts::errors::{AgentError, EngineError, StorageError};
 use crate::contracts::events::DomainEvent;
 use crate::contracts::harness::{PluginLoadResult, ReadinessReason, ReadinessStatus};
+use crate::contracts::models::TaskStatus;
 use crate::contracts::notices::NoticeRepository;
 use crate::contracts::orchestration::{
     AgentResolver, ChildWorktrees, LaunchCommand, WorkerLauncher,
@@ -88,12 +89,13 @@ use crate::runtime::evolution_tool::{ToolLimits, ToolValidator};
 use crate::runtime::interactive_track::InteractiveTrack;
 use crate::runtime::notice_worker::{NoticeGate, NoticeMetrics};
 use crate::runtime::operation_review_host::{OperationReviewHostError, OperationReviewHostService};
+use crate::runtime::orchestration::tool_names;
 use crate::runtime::orchestration::{
     DEFAULT_ASK_TIMEOUT_MILLIS, Harnesses, OperatorGrant, OrchestrationPorts, SessionInfo,
     SubTaskOrchestrator, SystemToolRouter, register_sys_tools,
 };
 use crate::runtime::orchestrator::{
-    Application, EngineSessionFactory, Orchestrator, SessionFactory,
+    Application, EngineSessionFactory, Orchestrator, SessionFactory, TurnRequest,
 };
 use crate::runtime::outbox_publisher::OutboxPublisher;
 use crate::runtime::reconciliation::{self, Bindings, ReviewSubmitter};
@@ -375,13 +377,18 @@ pub(super) struct RunReport {
     pub info: SessionInfo,
     pub failure: Option<RunFailure>,
     pub unavailable: Vec<&'static str>,
+    /// The admission snapshot, present only when the preflight passed. It is what
+    /// `build_persistent_for_run` installs so the brain may dispatch.
+    pub harnesses: Option<Harnesses>,
+    /// Session options of the admitted brain, with the isolated run directory as workdir.
+    pub brain: Option<SessionOptions>,
 }
 
 /// Refuse before opening the service, creating a task or starting a worker.
 /// A bridge acknowledgement never substitutes for version-bound evidence.
 async fn check_run(
     directory: &AgentDirectory,
-) -> Result<(Harnesses, Vec<&'static str>), RunFailure> {
+) -> Result<(Harnesses, Vec<&'static str>, RunSession), RunFailure> {
     let brain = RunSession::compile(&directory.spec, SessionRole::Brain).ok_or(
         RunFailure::Brain("unresolved", ReadinessReason::BinaryMissing),
     )?;
@@ -393,7 +400,8 @@ async fn check_run(
     if !authenticated {
         return Err(RunFailure::Brain(id, ReadinessReason::NeedsAuth));
     }
-    Ok(probe_workers(directory, probe_session).await)
+    let (harnesses, unavailable) = probe_workers(directory, probe_session).await;
+    Ok((harnesses, unavailable, brain))
 }
 
 pub(super) fn run_preflight(root: &Path) -> Option<RunReport> {
@@ -402,12 +410,13 @@ pub(super) fn run_preflight(root: &Path) -> Option<RunReport> {
         .enable_all()
         .build()
         .ok()?;
-    let (harnesses, unavailable, failure) = match runtime.block_on(check_run(&directory)) {
-        Ok((harnesses, unavailable)) => (harnesses, unavailable, None),
+    let (harnesses, unavailable, failure, brain) = match runtime.block_on(check_run(&directory)) {
+        Ok((harnesses, unavailable, brain)) => (harnesses, unavailable, None, Some(brain)),
         Err(reason) => (
             Harnesses::Run(unverified_harnesses()),
             Vec::new(),
             Some(reason),
+            None,
         ),
     };
     let info = harnesses.session_info(&directory);
@@ -425,10 +434,18 @@ pub(super) fn run_preflight(root: &Path) -> Option<RunReport> {
             .is_empty()
             .then_some(RunFailure::NoWorker)
     });
+    let admitted = failure.is_none();
     Some(RunReport {
         info,
         failure,
         unavailable,
+        harnesses: admitted.then_some(harnesses),
+        brain: brain.filter(|_| admitted).map(|mut session| {
+            // The brain investigates the agent directory's project; it never sees the
+            // user's shell working directory.
+            session.options.workdir = root.display().to_string();
+            session.options
+        }),
     })
 }
 
@@ -614,6 +631,27 @@ pub struct Composition {
     /// Phase 23-C review coordinator over immutable snapshots (C-13 / C-15); present only
     /// inside a build-time workspace checkout, which is where snapshots can be taken.
     review: Option<ReviewCoordinatorHandle>,
+    /// The production `SubTaskOrchestrator` behind the `sys_*` tools, so the `octog run`
+    /// success path can bind its root Task through the same governed component.
+    subtask_orchestrator: Option<SubTaskOrchestratorHandle>,
+}
+
+/// Debug wrapper for the production `SubTaskOrchestrator` over the SQLite stores.
+pub struct SubTaskOrchestratorHandle(
+    Arc<
+        SubTaskOrchestrator<
+            crate::adapters::storage::sqlite::orchestration::SqliteSubTaskRepository,
+            crate::adapters::storage::sqlite::orchestration::SqliteAgentInbox,
+            crate::adapters::storage::sqlite::orchestration::SqliteParentWaitRepository,
+            SqliteTaskLedger,
+        >,
+    >,
+);
+
+impl std::fmt::Debug for SubTaskOrchestratorHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SubTaskOrchestrator")
+    }
 }
 
 /// Debug wrapper for the review coordinator over the concrete SQLite and Git adapters.
@@ -971,6 +1009,22 @@ impl Composition {
     > {
         self.review.as_ref().map(|handle| &handle.0)
     }
+
+    /// The production `SubTaskOrchestrator`, present when persistence was wired.
+    pub fn subtask_orchestrator(
+        &self,
+    ) -> Option<
+        &Arc<
+            SubTaskOrchestrator<
+                crate::adapters::storage::sqlite::orchestration::SqliteSubTaskRepository,
+                crate::adapters::storage::sqlite::orchestration::SqliteAgentInbox,
+                crate::adapters::storage::sqlite::orchestration::SqliteParentWaitRepository,
+                SqliteTaskLedger,
+            >,
+        >,
+    > {
+        self.subtask_orchestrator.as_ref().map(|handle| &handle.0)
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -1016,6 +1070,7 @@ fn build_with_registry(config: &Config, registry: EngineCatalog) -> Composition 
         tool_permission: None,
         tool_executor: None,
         review: None,
+        subtask_orchestrator: None,
     }
 }
 
@@ -1049,7 +1104,7 @@ pub async fn build_persistent_with_governance(
     ),
     crate::contracts::errors::StorageError,
 > {
-    build_persistent_with_registry(config, None, governance, None, None).await
+    build_persistent_with_registry(config, None, governance, None, None, None).await
 }
 
 /// Supplies a trusted per-request authorization and evidence policy for operation review only.
@@ -1061,7 +1116,7 @@ pub async fn build_persistent_with_review_host(
     governance: ToolGovernance,
     host: Arc<dyn ReviewHost>,
 ) -> Result<(Composition, Arc<OutboxPublisher>), StorageError> {
-    build_persistent_with_registry(config, None, governance, None, Some(host)).await
+    build_persistent_with_registry(config, None, governance, None, Some(host), None).await
 }
 
 /// Builds the persistent runtime with an explicit Core source checkout.
@@ -1084,12 +1139,152 @@ pub async fn build_persistent_with_core_source(
         ToolGovernance::default(),
         core_source_override,
         None,
+        None,
     )
     .await
 }
 
-/// The ``evolution.core`` inputs once validated: the policy, the resolved primary checkout
-/// and the Worktree root. `None` when `evolution` is absent.
+/// Builds the persistent runtime for one `octog run` success path.
+///
+/// `harnesses` is the admission snapshot a completed preflight produced. The service
+/// composed here never serves HTTP; it exists only so the root Task is bound and the
+/// brain turn is driven through the same governed executor and `sys_*` tools as a Task
+/// dispatched by the service.
+pub async fn build_persistent_for_run(
+    config: &Config,
+    harnesses: crate::runtime::orchestration::Harnesses,
+) -> Result<
+    (
+        Composition,
+        std::sync::Arc<crate::runtime::outbox_publisher::OutboxPublisher>,
+    ),
+    crate::contracts::errors::StorageError,
+> {
+    build_persistent_with_registry(
+        config,
+        None,
+        ToolGovernance::default(),
+        None,
+        None,
+        Some(harnesses),
+    )
+    .await
+}
+
+/// Outcome of one `octog run` success path.
+#[derive(Debug)]
+pub enum RunOutcome {
+    /// The root Task reached `Completed` after every dispatched child finished.
+    Completed {
+        /// The root Task id.
+        task_id: crate::contracts::models::TaskId,
+        /// Final brain output of the summary turn.
+        summary: String,
+    },
+    /// The run failed; the root Task is left in its current state for inspection.
+    Failed {
+        /// The root Task id, when one was bound.
+        task_id: Option<crate::contracts::models::TaskId>,
+        /// Sanitized reason (no prompt or model output).
+        reason: String,
+    },
+}
+
+/// Drives one `octog run` to completion through the production composition.
+///
+/// Enforcement point: the root Task and its Attempt are created only through the
+/// `SubTaskOrchestrator` (FSM transitions with event + outbox rows); the brain turn runs
+/// through `Orchestrator::run_turn` so every `sys_*` call is ledger-bound; a dispatch
+/// parks the root in `WaitingChildren` and the process waits for the wake; the summary
+/// turn opens a new Attempt. Cancellation stops the wait and leaves the root as is.
+pub async fn run_root(
+    composition: &Composition,
+    brain: SessionOptions,
+    goal: &str,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> Result<RunOutcome, crate::contracts::errors::StorageError> {
+    let orchestration = composition
+        .subtask_orchestrator()
+        .ok_or_else(|| StorageError::Unavailable {
+            reason: "no orchestration was wired".to_string(),
+        })?
+        .clone();
+    let orchestrator = composition
+        .orchestrator()
+        .ok_or_else(|| StorageError::Unavailable {
+            reason: "no governed orchestrator was wired".to_string(),
+        })?
+        .clone();
+    let snapshot_hash = crate::kernel::json_digest::canonical_sha256(&serde_json::json!({
+        "harnesses": orchestration.session_get_info().configured_harnesses,
+    }));
+    let root = orchestration.bind_root(goal, &snapshot_hash).await?;
+    let mut options = brain;
+    options.workdir = options.workdir.trim().to_string();
+    let first = orchestrator
+        .run_turn(
+            TurnRequest::new(
+                root.task_id.clone(),
+                root.attempt_id.clone(),
+                goal,
+                options.clone(),
+            )
+            .with_snapshot_hash(snapshot_hash.clone())
+            .with_cancellation(cancellation.clone()),
+        )
+        .await;
+    let first_output = first.output.map_err(|error| StorageError::Unavailable {
+        reason: format!("brain turn failed: {error}"),
+    })?;
+    let dispatched = first
+        .tool_calls
+        .iter()
+        .any(|call| call.normalized_name == tool_names::SESSION_SEND);
+    if !dispatched {
+        orchestration
+            .complete_root(&root.task_id, &first_output)
+            .await?;
+        return Ok(RunOutcome::Completed {
+            task_id: root.task_id,
+            summary: first_output,
+        });
+    }
+    orchestration.park_root(&root).await?;
+    let status = orchestration
+        .await_wake(&root, cancellation.clone())
+        .await?;
+    if status != TaskStatus::Queued {
+        orchestration.complete_root(&root.task_id, "").await?;
+        return Ok(RunOutcome::Failed {
+            task_id: Some(root.task_id),
+            reason: format!("root did not wake: {status:?}"),
+        });
+    }
+    let resumed = orchestration
+        .rewake_root(&root.task_id, &snapshot_hash)
+        .await?;
+    let second = orchestrator
+        .run_turn(
+            TurnRequest::new(
+                resumed.task_id.clone(),
+                resumed.attempt_id.clone(),
+                goal,
+                options,
+            )
+            .with_snapshot_hash(snapshot_hash)
+            .with_cancellation(cancellation),
+        )
+        .await;
+    let summary = second.output.map_err(|error| StorageError::Unavailable {
+        reason: format!("summary turn failed: {error}"),
+    })?;
+    orchestration.complete_root(&root.task_id, &summary).await?;
+    Ok(RunOutcome::Completed {
+        task_id: root.task_id,
+        summary,
+    })
+}
+
 struct CoreInputs {
     policy: CorePolicy,
     source: PathBuf,
@@ -1254,6 +1449,7 @@ async fn build_persistent_with_registry(
     governance: ToolGovernance,
     core_source_override: Option<&Path>,
     review_host: Option<Arc<dyn ReviewHost>>,
+    run_admission: Option<crate::runtime::orchestration::Harnesses>,
 ) -> Result<
     (
         Composition,
@@ -1334,11 +1530,14 @@ async fn build_persistent_with_registry(
     // The `sys_*` orchestration tools sit upstream of the governed executor (RFC 0006 §2.5
     // item 5): every call still passes the PermissionHandler and gets its `Executing` row
     // before the orchestrator runs. The router forwards every other tool to the MCP proxy.
-    let orchestration = Arc::new(
+    let mut orchestration =
         build_orchestration(config, &pool, core_inputs.as_ref(), directory, commands)
             .with_declared_package_harnesses(unverified_harnesses())
-            .with_ask_timeout_millis(timeouts.parent_millis),
-    );
+            .with_ask_timeout_millis(timeouts.parent_millis);
+    if let Some(harnesses) = run_admission {
+        orchestration = orchestration.with_run_admission(harnesses);
+    }
+    let orchestration = Arc::new(orchestration);
     let upstream = Arc::new(SystemToolRouter::new(
         orchestration.clone(),
         Arc::new(McpToolProxy::new(governance.mcp_servers().to_vec())),
@@ -1637,6 +1836,7 @@ async fn build_persistent_with_registry(
     )));
     composition.tool_permission = Some(PermissionHandle(permission_handler));
     composition.tool_executor = Some(ToolExecutorHandle(governed_executor));
+    composition.subtask_orchestrator = Some(SubTaskOrchestratorHandle(orchestration));
     if let Some(inputs) = core_inputs.as_ref() {
         composition.review = Some(ReviewCoordinatorHandle(Arc::new(ReviewCoordinator::new(
             Arc::new(GitReviewSnapshots::new(
@@ -2386,6 +2586,7 @@ mod tests {
             ToolGovernance::default(),
             None,
             None,
+            None,
         )
         .await
         .expect("persistent composition");
@@ -2661,6 +2862,7 @@ mod preflight_tests {
                     agent: "codex".into(),
                     title: "blocked".into(),
                     message: "blocked".into(),
+                    purpose: None,
                 },
             )
             .await;
