@@ -58,6 +58,9 @@ fn all_variants_round_trip() {
             call_id: "call-1".to_string(),
             ok: true,
         },
+        AgentEvent::CommandsChanged {
+            names: vec!["compact".to_string(), "octog-sentinel:ping".to_string()],
+        },
         AgentEvent::Completed,
         AgentEvent::Failed {
             message: "boom".to_string(),
@@ -88,6 +91,11 @@ fn terminal_and_kind_classification() {
     assert_eq!(delta.kind(), "text_delta");
 
     assert_eq!(AgentEvent::Completed.kind(), "completed");
+    let commands = AgentEvent::CommandsChanged {
+        names: vec!["compact".to_string()],
+    };
+    assert!(!commands.is_terminal());
+    assert_eq!(commands.kind(), "commands_changed");
     assert_eq!(
         AgentEvent::ToolStarted {
             call_id: "c".to_string(),

@@ -271,7 +271,7 @@ isolated launch environment, so it can prove them absent. Such a proof is a reco
   "mcp": {
     "planted":         ["<every Planted location of the bridge profile>"],
     "by_construction": ["<every ByConstruction location, under a named precondition>"],
-    "observation":     "ignored"
+    "observation":     "ignored" | "construction_only"
   }
 }
 ```
@@ -285,21 +285,38 @@ isolated launch environment, so it can prove them absent. Such a proof is a reco
     precondition holds. The record lists it under `by_construction`, never under `planted`,
     so a record cannot claim an observation it did not make.
   A source's coverage is `planted ∪ by_construction`; it must be non-empty and no location may
-  appear in both lists. `planted` may be empty on its own (codex `mcp`), because admission
-  still requires both lists to equal the profile's exactly.
+  appear in both lists. `planted` may be empty on its own (codex `mcp`, claude `plugin`), because
+  admission still requires both lists to equal the profile's exactly.
   Admission requires both lists of the record to equal the profile's lists exactly. A location
   added later, a record from the other bridge, or a `ByConstruction` entry standing in for an
   observed one invalidates the record.
-- `ignored` means the acceptance run planted a sentinel in every `Planted` location, started a
+- `ignored` requires at least one `Planted` location and means the acceptance run planted a
+  sentinel in every `Planted` location, started a
   real session through the pinned bridge, and observed: no sentinel process started, no
-  sentinel tool exposed, no stream error naming the sentinel, and the turn completed (so the
+  sentinel tool exposed, no sentinel command offered (the bridge reports the slash commands
+  it has loaded, which is where a plugin command or a skill surfaces, whether or not the
+  model ever invokes it), no stream error naming the sentinel, and the turn completed (so the
   absence is an observation, not a missing attempt). Free text in the model's reply is not a
   signal: the prompt asks about a probe word distinct from every sentinel name, so a correctly
   isolated reply that mentions the probe is not a leak, while a tool call or an error naming a
   sentinel is.
-- Falsifiability. Each source has its own sentinel per location. Positive control:
+  The bridge reports the loaded command list as the ACP `available_commands_update` update,
+  which the adapter now maps to `AgentEvent::CommandsChanged { names }` (spec §4.1) instead of
+  dropping it; names only, so no description text reaches events or records.
+- `construction_only` requires `planted` to be empty and `by_construction` non-empty, and
+  means the run started the session and completed the turn with nothing to plant: every
+  location is covered by construction and the record says so instead of reusing `ignored`
+  for an empty observation. `ignored` with an empty `planted` list, and `construction_only`
+  with a non-empty one, are both refused by `proves()`.
+- Falsifiability. Each source has its own sentinel per location. Positive controls:
   `the_sentinel_marker_detects_a_started_server` runs the sentinel directly and requires the
-  marker, so an absent marker means "not started" rather than "marker broken". Negative
+  marker, so an absent marker means "not started" rather than "marker broken";
+  `the_planted_plugin_is_loaded_when_registered` (SDK only, no provider call) runs the
+  pinned SDK against the very plugin fixture the acceptance test writes, with the profile
+  registering the marketplace, and requires the plugin's own `SessionStart` hook marker and
+  an `octog-sentinel:*` command in `supportedCommands()`; the same fixture under the
+  isolated launch's inputs (`settingSources: []`, a fresh profile) must load nothing and
+  run no hook. Negative
   control: octog has no launch path that drops a `Planted` location while keeping the
   metadata (Claude's `ReadOnly` mode is refused by `mode_id`, and `isolate` is the only
   writer of `profile_dir`), so "isolation off shows the leak" cannot be driven through
@@ -335,6 +352,16 @@ isolated launch environment, so it can prove them absent. Such a proof is a reco
   proof has no observational component. It is weaker than claude's, whose project layers
   are observed; the construction preconditions are checked on the actual `SessionOptions` at
   admission.
+- Claude plugins are `construction_only` as well. Verified against the pinned SDK
+  (`@anthropic-ai/claude-agent-sdk@0.3.341`): a project `.claude/plugins/` marketplace root
+  and a project `enabledPlugins` entry load nothing unless the profile's
+  `plugins/known_marketplaces.json` and `plugins/installed_plugins.json` register and
+  install the marketplace; the CLI logs "marketplace not registered" and skips the entry.
+  Both files live under `CLAUDE_CONFIG_DIR`, which `isolate` creates fresh per session, so
+  the two project plugin locations are `ByConstruction(FreshProfileDirectory)` like the
+  user-level ones, and no claude plugin location is `Planted`. A loaded plugin is
+  observable through its own hook (the fixture carries one) and through the command list;
+  the isolated run still writes the fixture to disk and asserts neither fires.
 - Codex has no plugin mechanism. `codex-acp@2.14.1` and its embedded app-server expose no
   plugin surface, so `CODEX_ISOLATION.plugin_locations` is empty and `plugin = empty` for
   codex is the pinned bridge's contract, carried without a `surface_evidence.plugin` entry

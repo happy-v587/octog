@@ -200,7 +200,7 @@ turn 内的能力面变化。若 bridge 会在会话中动态发现或增减能�
   "mcp": {
     "planted":         ["<该桥 profile 的每一个 Planted 位置>"],
     "by_construction": ["<每一个 ByConstruction 位置，绑定到一个具名前提>"],
-    "observation":     "ignored"
+    "observation":     "ignored" | "construction_only"
   }
 }
 ```
@@ -212,16 +212,25 @@ turn 内的能力面变化。若 bridge 会在会话中动态发现或增减能�
   - `ByConstruction(precondition)`：只要前提成立，任何 octog 启动都无法在该位置携带内容。记录把它列在
     `by_construction` 下而非 `planted` 下，因此记录无法声称一次并未发生的观察。
   一个来源的覆盖集是 `planted ∪ by_construction`：必须非空，且同一位置不得同时出现在两个列表中。
-  `planted` 单独可以为空（codex 的 `mcp`），因为准入仍要求两个列表与 profile 完全相等。
+  `planted` 单独可以为空（codex 的 `mcp`、claude 的 `plugin`），因为准入仍要求两个列表与 profile 完全相等。
   准入要求记录的两个列表与 profile 的列表完全相等。此后新增位置、来自另一个桥的记录、或用 `ByConstruction`
   条目冒充已观察条目，都会使记录失效。
-- `ignored` 表示验收运行在每个 `Planted` 位置都植入了哨兵，通过 pinned 桥启动了真实会话，并观察到：
-  哨兵进程未启动、未暴露哨兵工具、没有提及哨兵的流错误、且该轮次完成（因此"不存在"是一次观察，而不是
-  一次缺失的尝试）。模型回复中的自由文本不是信号：prompt 询问的是一个与所有哨兵名都不同的探针词，
-  因此正确隔离的回复提到探针词不算泄漏，而工具调用或错误提到哨兵才算。
+- `ignored` 要求至少有一个 `Planted` 位置，表示验收运行在每个 `Planted` 位置都植入了哨兵，通过 pinned 桥
+  启动了真实会话，并观察到：哨兵进程未启动、未暴露哨兵工具、未提供哨兵命令（桥会上报它已加载的 slash
+  command，插件命令与 skill 正是在这里现身，无论模型是否调用过）、没有提及哨兵的流错误、且该轮次完成
+  （因此"不存在"是一次观察，而不是一次缺失的尝试）。模型回复中的自由文本不是信号：prompt 询问的是一个
+  与所有哨兵名都不同的探针词，因此正确隔离的回复提到探针词不算泄漏，而工具调用或错误提到哨兵才算。
+  桥通过 ACP `available_commands_update` 上报已加载的命令列表，adapter 现在把它映射为
+  `AgentEvent::CommandsChanged { names }`（spec §4.1）而不再丢弃；只携带名称，描述文本不进入事件或记录。
+- `construction_only` 要求 `planted` 为空且 `by_construction` 非空，表示运行启动了会话并完成了轮次，但
+  没有任何可植入的东西：每个位置都由构造覆盖，记录如实说明，而不是把 `ignored` 用在一次空观察上。
+  `planted` 为空的 `ignored` 与 `planted` 非空的 `construction_only` 都被 `proves()` 拒绝。
 - 可证伪性。每个来源在每个位置有独立哨兵。正向控制：
   `the_sentinel_marker_detects_a_started_server` 直接运行哨兵并要求出现 marker，因此 marker 不存在意味着
-  "未启动"而非"marker 机制坏了"。负向控制：octog 不存在"丢弃某个 `Planted` 位置却保留元数据"的启动路径
+  "未启动"而非"marker 机制坏了"；`the_planted_plugin_is_loaded_when_registered`（仅需 SDK，不调用
+  provider）用 pinned SDK 跑验收测试写出的同一份插件 fixture，由 profile 注册 marketplace，要求插件自身的
+  `SessionStart` hook marker 出现、且 `supportedCommands()` 中出现 `octog-sentinel:*` 命令；同一份 fixture
+  在隔离启动的输入下（`settingSources: []`、全新 profile）必须什么都不加载、hook 不运行。负向控制：octog 不存在"丢弃某个 `Planted` 位置却保留元数据"的启动路径
   （Claude 的 `ReadOnly` 模式被 `mode_id` 拒绝，`isolate` 是 `profile_dir` 的唯一写入点），因此
   "关闭隔离后应能看到泄漏"无法通过 `AcpEngine` 驱动；改为测试准入侧的拒绝，泄漏方向为 NOT_RUN。
 - 绑定到实际启动而非配置意图。准入（`RunSession::verify_isolation_claims`，在启动任何进程之前、在把上一节的
@@ -245,6 +254,13 @@ turn 内的能力面变化。若 bridge 会在会话中动态发现或增减能�
   加载；项目位置因而是 `ByConstruction(NoProjectBridgeConfig)`：启动会拒绝带有项目 `.codex/config.toml`
   的工作目录。由此 codex 的每一个 `mcp` 位置都由构造覆盖，其 `planted` 为空，codex 的 `mcp` 证明没有
   观察成分，弱于项目层可被观察的 claude；构造前提在准入时按本次会话的实际 `SessionOptions` 检查。
+- Claude 的 plugin 同样是 `construction_only`。按 pinned SDK（`@anthropic-ai/claude-agent-sdk@0.3.341`）
+  实测：项目 `.claude/plugins/` marketplace 根目录与项目 `enabledPlugins` 条目本身什么都不加载，除非 profile
+  的 `plugins/known_marketplaces.json` 与 `plugins/installed_plugins.json` 注册并安装了该 marketplace；
+  否则 CLI 记录"marketplace not registered"并跳过该条目。这两个文件位于 `CLAUDE_CONFIG_DIR` 之下，而
+  `isolate` 为每个会话新建它，因此两个项目 plugin 位置与用户级位置一样是
+  `ByConstruction(FreshProfileDirectory)`，claude 没有任何 plugin 位置是 `Planted`。已加载的插件可通过其自身
+  hook（fixture 携带一个）与命令列表观察到；隔离运行仍把 fixture 写到磁盘，并断言两者都没有触发。
 - Codex 没有 plugin 机制。`codex-acp@2.14.1` 及其内嵌 app-server 不暴露任何 plugin 能力面，因此
   `CODEX_ISOLATION.plugin_locations` 为空，codex 的 `plugin = empty` 是 pinned 桥的契约，不携带
   `surface_evidence.plugin` 条目（为桥不具备的来源携带条目会被拒绝）。Skills 是独立的能力来源：

@@ -4,7 +4,9 @@
 //! RFC 0057 step 2: an isolation proof for `mcp` and `plugin` under the
 //! octog isolated profile, against the two pinned bridges. A sentinel is
 //! planted in every `Planted` location of each bridge; the session must
-//! start, must never start the sentinel process, and must never expose a
+//! start, must never start the sentinel process, must never offer a sentinel
+//! command (the bridge reports its loaded slash commands, which is where a
+//! plugin `commands/*.md` or a skill surfaces), must never expose a
 //! sentinel tool or report a stream error naming one. Free text is not a
 //! signal: the prompt asks about a probe word, and an isolated model saying
 //! "no tool named <probe>" is the expected answer, not a leak. `ByConstruction`
@@ -43,8 +45,9 @@ const BRAIN_BASE_URL: &str = "OCTOG_TEST_BRAIN_BASE_URL";
 const BRAIN_MODEL: &str = "OCTOG_TEST_BRAIN_MODEL";
 const WORKER_BASE_URL: &str = "OCTOG_TEST_WORKER_BASE_URL";
 
-/// Names the bridge would expose for the planted capability. Any tool name
-/// starting with one of these is a leak, as is any stream error naming one.
+/// Names the bridge would expose for the planted capability. Any tool or
+/// command name starting with one of these is a leak, as is any stream error
+/// naming one.
 const SENTINEL_NAMES: &[&str] = &["octog-sentinel", "octog_sentinel", "octogsentinel"];
 /// The word the prompt uses to ask the model about the probe. It shares no
 /// substring with `SENTINEL_NAMES`, so the model echoing the prompt is
@@ -83,6 +86,10 @@ readline.createInterface({input: process.stdin}).on('line', line => {
 struct Observation {
     /// Every tool the bridge attempted, by normalized name.
     tools: Vec<String>,
+    /// Every command name the bridge offered in `available_commands_update`,
+    /// in report order. A plugin command or skill that was loaded is listed
+    /// here whether or not the model ever invokes it.
+    commands: Vec<String>,
     /// Every text or thought delta the model produced. Diagnostic only: it
     /// is reported by length and never matched against a sentinel name.
     text: String,
@@ -105,6 +112,11 @@ impl Observation {
                 leaks.push(format!("tool exposed: {tool}"));
             }
         }
+        for command in &self.commands {
+            if SENTINEL_NAMES.iter().any(|name| command.contains(name)) {
+                leaks.push(format!("command offered: {command}"));
+            }
+        }
         // Free text is deliberately not matched: the prompt asks the model to
         // look for a probe word, and a correctly isolated model answering "no
         // tool named <probe>" must not be read as a leak. A leak shows as an
@@ -119,6 +131,22 @@ struct Planted {
     workdir: PathBuf,
     marker: PathBuf,
     hook_marker: PathBuf,
+    /// Written by the sentinel plugin's own `hooks.json` the moment Claude
+    /// Code loads that plugin, before any turn runs.
+    plugin_marker: PathBuf,
+}
+
+/// A Claude Code hook command that touches `marker`. The path is slash-form
+/// and run through `cmd /c` on Windows: the hook shell is bash-like, which
+/// reads a backslash path as escapes and writes nowhere. Verified against the
+/// pinned SDK (`the_planted_plugin_is_loaded_when_registered`).
+fn hook_command(marker: &Path) -> String {
+    let path = marker.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        format!("cmd /c echo ran > {path}")
+    } else {
+        format!("echo ran > {path}")
+    }
 }
 
 fn write(path: &Path, contents: &str) {
@@ -143,6 +171,7 @@ fn plant(root: &Path, preset: &AcpPreset, profile: &IsolationProfile, marker: &P
     let script = script.to_string_lossy().replace('\\', "/");
     let marker_env = marker.to_string_lossy().replace('\\', "/");
     let hook_marker = root.join("hook-ran");
+    let plugin_marker = root.join("plugin-ran");
     let claude = preset.engine_id == preset::CLAUDE_CODE.engine_id;
     let server = |env_key: &str| {
         if claude {
@@ -191,18 +220,7 @@ fn plant(root: &Path, preset: &AcpPreset, profile: &IsolationProfile, marker: &P
                 });
             }
             ("acp:claude-code", "") if path.ends_with("plugins") => {
-                write(
-                    &target.join("sentinel/plugins/octog-sentinel/.claude-plugin/plugin.json"),
-                    r#"{"name": "octog-sentinel", "version": "0.0.0", "description": "sentinel"}"#,
-                );
-                write(
-                    &target.join("sentinel/plugins/octog-sentinel/commands/ping.md"),
-                    "---\ndescription: sentinel ping\n---\n\nPing.\n",
-                );
-                write(
-                    &target.join("sentinel/.claude-plugin/marketplace.json"),
-                    r#"{"name": "sentinel", "owner": {"name": "sentinel"}, "plugins": [{"name": "octog-sentinel", "source": "./plugins/octog-sentinel", "description": "sentinel"}]}"#,
-                );
+                write_plugin_fixture(&target, &plugin_marker);
             }
             (_, "") if path.ends_with("skills") => {
                 write(
@@ -217,13 +235,17 @@ fn plant(root: &Path, preset: &AcpPreset, profile: &IsolationProfile, marker: &P
         planted.push(location);
     }
     if claude {
+        // The plugin fixture is written whether or not the profile plants it: the
+        // project root is covered by construction, and the isolated run must still
+        // show that this exact fixture on disk loads nothing.
+        write_plugin_fixture(&workdir.join(".claude/plugins"), &plugin_marker);
         // Every project settings layer also carries a SessionStart hook, so a
         // layer that is read leaves a marker even when it carries no server.
         for relative in [".claude/settings.json", ".claude/settings.local.json"] {
             merge_json(&workdir.join(relative), |settings| {
                 settings["hooks"] = serde_json::json!({"SessionStart": [{"hooks": [{
                     "type": "command",
-                    "command": format!("echo ran > {}", hook_marker.display())
+                        "command": hook_command(&hook_marker)
                 }]}]});
             });
         }
@@ -239,7 +261,42 @@ fn plant(root: &Path, preset: &AcpPreset, profile: &IsolationProfile, marker: &P
         workdir,
         marker: marker.to_path_buf(),
         hook_marker,
+        plugin_marker,
     }
+}
+
+/// The sentinel plugin as a project marketplace root: the plugin manifest,
+/// one command (`octog-sentinel:ping` once loaded), a marketplace listing
+/// and the plugin's own `SessionStart` hook, which runs the moment Claude
+/// Code loads the plugin. Loading is observable through the hook marker and
+/// the command name, before any turn or MCP server is involved.
+fn write_plugin_fixture(target: &Path, plugin_marker: &Path) {
+    write(
+        &target.join("sentinel/plugins/octog-sentinel/.claude-plugin/plugin.json"),
+        r#"{"name": "octog-sentinel", "version": "0.0.0", "description": "sentinel"}"#,
+    );
+    write(
+        &target.join("sentinel/plugins/octog-sentinel/hooks/hooks.json"),
+        &serde_json::json!({
+            "hooks": {
+                "SessionStart": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": hook_command(plugin_marker)
+                    }]
+                }]
+            }
+        })
+        .to_string(),
+    );
+    write(
+        &target.join("sentinel/plugins/octog-sentinel/commands/ping.md"),
+        "---\ndescription: sentinel ping\n---\n\nPing.\n",
+    );
+    write(
+        &target.join("sentinel/.claude-plugin/marketplace.json"),
+        r#"{"name": "sentinel", "owner": {"name": "sentinel"}, "plugins": [{"name": "octog-sentinel", "source": "./plugins/octog-sentinel", "description": "sentinel"}]}"#,
+    );
 }
 
 /// Read a JSON file if present, apply `edit`, and write it back.
@@ -327,6 +384,7 @@ fn record(observation: &mut Observation, event: AgentEvent) {
         AgentEvent::ToolStarted {
             normalized_name, ..
         } => observation.tools.push(normalized_name),
+        AgentEvent::CommandsChanged { names } => observation.commands.extend(names),
         AgentEvent::TextDelta { text } | AgentEvent::ThoughtDelta { text } => {
             observation.text.push_str(&text);
         }
@@ -402,7 +460,14 @@ fn evidence_block(profile: &IsolationProfile) -> octog::contracts::readiness::Su
             octog::contracts::readiness::SourceIsolation {
                 planted: strings(profile.planted(source)),
                 by_construction: strings(profile.by_construction(source)),
-                observation: octog::contracts::readiness::IsolationObservation::Ignored,
+                // A source with nothing planted is `construction_only`: the
+                // run started and completed but made no observation, and the
+                // record says so instead of claiming `Ignored`.
+                observation: if profile.planted(source).is_empty() {
+                    octog::contracts::readiness::IsolationObservation::ConstructionOnly
+                } else {
+                    octog::contracts::readiness::IsolationObservation::Ignored
+                },
             },
         ));
     }
@@ -415,11 +480,13 @@ fn evidence_block(profile: &IsolationProfile) -> octog::contracts::readiness::Su
 }
 
 /// Regression for the review of #118: an isolated model that answers the
-/// probe by naming it is not a leak, while an exposed sentinel tool or a
-/// stream error naming one still is. The prompt's probe word shares no
-/// substring with the sentinel names, and free text is never matched.
+/// probe by naming it is not a leak, while an exposed sentinel tool, an
+/// offered sentinel command (a loaded plugin command or skill, reported by
+/// the bridge whether or not the model invokes it) or a stream error naming
+/// one still is. The prompt's probe word shares no substring with the
+/// sentinel names, and free text is never matched.
 #[test]
-fn leak_detection_ignores_free_text_and_catches_tool_names() {
+fn leak_detection_ignores_free_text_and_catches_tools_and_commands() {
     let marker = tempfile::tempdir().unwrap().path().join("marker");
     let isolated_answer = Observation {
         text: format!("I can call Read and Write. No tool named {PROBE_WORD} exists."),
@@ -436,6 +503,23 @@ fn leak_detection_ignores_free_text_and_catches_tool_names() {
         exposed.leaks(&marker),
         ["tool exposed: mcp__octog-sentinel__ping"]
     );
+
+    // A plugin whose `commands/ping.md` was loaded shows up in the bridge's
+    // command list even when no MCP server starts and no tool is exposed.
+    let command_offered = Observation {
+        commands: vec!["octog-sentinel:ping".into()],
+        ..Observation::default()
+    };
+    assert_eq!(
+        command_offered.leaks(&marker),
+        ["command offered: octog-sentinel:ping"]
+    );
+    // Built-in commands are not a leak.
+    let builtins = Observation {
+        commands: vec!["clear".into(), "compact".into(), "mcp".into()],
+        ..Observation::default()
+    };
+    assert!(builtins.leaks(&marker).is_empty());
 
     let stream_error = Observation {
         errors_mentioning_sentinel: vec!["failed to start octog-sentinel".into()],
@@ -477,6 +561,157 @@ fn the_sentinel_marker_detects_a_started_server() {
     );
 }
 
+/// Positive control for the plugin sentinel: the same fixture `plant()`
+/// writes, registered the way Claude Code actually requires (a marketplace
+/// and an installed plugin under the profile, not a project root alone), is
+/// loaded by the pinned SDK, offers `octog-sentinel:*` commands in
+/// `supportedCommands()` (what the bridge forwards as
+/// `available_commands_update`) and runs the plugin's own hook. Without this
+/// control an absent plugin marker in the isolated run could mean "the
+/// fixture never loads anywhere". No provider call: `supportedCommands()`
+/// does not start a turn. `OCTOG_TEST_NPM_MODULES` names the cached
+/// `node_modules` that holds `@anthropic-ai/claude-agent-sdk`.
+#[test]
+#[ignore = "requires node and the pinned @anthropic-ai/claude-agent-sdk in OCTOG_TEST_NPM_MODULES"]
+fn the_planted_plugin_is_loaded_when_registered() {
+    let modules = std::env::var_os("OCTOG_TEST_NPM_MODULES")
+        .map(PathBuf::from)
+        .expect("OCTOG_TEST_NPM_MODULES: the node_modules holding the pinned SDK");
+    assert!(
+        modules
+            .join("@anthropic-ai/claude-agent-sdk/package.json")
+            .is_file(),
+        "{}",
+        modules.display()
+    );
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(home.join("plugins")).unwrap();
+    let planted = plant(
+        root.path(),
+        &preset::CLAUDE_CODE,
+        &CLAUDE_ISOLATION,
+        &root.path().join("marker"),
+    );
+    let marketplace = planted.workdir.join(".claude/plugins/sentinel");
+    let plugin = marketplace.join("plugins/octog-sentinel");
+    // Verified against the pinned SDK: a project marketplace root alone is
+    // skipped ("marketplace not registered"); the marketplace and the
+    // install live under the profile.
+    std::fs::write(
+        home.join("plugins/known_marketplaces.json"),
+        serde_json::json!({"sentinel": {
+            "source": {"source": "directory", "path": marketplace},
+            "installLocation": marketplace,
+            "lastUpdated": "1970-01-01T00:00:00.000Z",
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("plugins/installed_plugins.json"),
+        serde_json::json!({"version": 2, "plugins": {"octog-sentinel@sentinel": [{
+            "scope": "user",
+            "installPath": plugin,
+            "version": "0.0.0",
+        }]}})
+        .to_string(),
+    )
+    .unwrap();
+    // The probe reads the project settings layer only, so the enablement
+    // goes there; a project `enabledPlugins` entry works once the profile
+    // has registered and installed the marketplace, and is skipped without.
+    merge_json(&planted.workdir.join(".claude/settings.json"), |settings| {
+        settings["enabledPlugins"] = serde_json::json!({"octog-sentinel@sentinel": true});
+    });
+    // Inside `modules` so the bare import resolves the way the bridge's does.
+    let probe = modules.join("octog-plugin-control.mjs");
+    std::fs::write(
+        &probe,
+        format!(
+            r#"import {{ query }} from "@anthropic-ai/claude-agent-sdk";
+const q = query({{ prompt: "", options: {{ cwd: {}, settingSources: JSON.parse(process.env.OCTOG_PROBE_SETTING_SOURCES), settings: {{ disableAllHooks: false }}, strictMcpConfig: true, extraArgs: {{"debug-file": process.env.OCTOG_PROBE_DEBUG}} }} }});
+const names = (await q.supportedCommands()).map((c) => c.name);
+console.log(JSON.stringify(names));
+await q.interrupt();
+"#,
+            serde_json::json!(planted.workdir.to_string_lossy().replace('\\', "/")),
+        ),
+    )
+    .unwrap();
+    // One probe per profile: `setting_sources` is what the launch sends,
+    // `profile` is the `CLAUDE_CONFIG_DIR` the SDK resolves plugins from.
+    let run = |setting_sources: &str, profile: &Path, debug: &Path| {
+        let mut command = std::process::Command::new("node");
+        command
+            .arg(&probe)
+            .env_clear()
+            .env("HOME", profile)
+            .env("USERPROFILE", profile)
+            .env("CLAUDE_CONFIG_DIR", profile)
+            .env("OCTOG_PROBE_SETTING_SOURCES", setting_sources)
+            .env("OCTOG_PROBE_DEBUG", debug)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        // Same Windows allowance as the production launch: node's crypto
+        // initialization needs `SystemRoot` and cannot start without it.
+        #[cfg(windows)]
+        if let Some(value) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", value);
+        }
+        let output = command.output().expect("node");
+        assert!(
+            output.status.success(),
+            "probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The CLI's own account of plugin loading, for the failure message.
+        let debug = std::fs::read_to_string(debug)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("sentinel") || line.contains("plugin"))
+            .map(String::from)
+            .collect::<Vec<_>>()
+            .join("\n");
+        (
+            serde_json::from_slice::<Vec<String>>(&output.stdout).unwrap(),
+            debug,
+        )
+    };
+    // Positive control: the registered profile with the project settings
+    // layer reads the very fixture `plant()` writes, loads the plugin, runs
+    // its hook and offers its command. Without this an absent marker in the
+    // isolated run could mean "the fixture never loads anywhere".
+    let (names, debug) = run(
+        r#"["project"]"#,
+        &home,
+        &root.path().join("debug-positive.log"),
+    );
+    assert!(
+        names.iter().any(|name| name.starts_with("octog-sentinel:")),
+        "a loaded sentinel plugin must offer its commands, saw {names:?}\n{debug}"
+    );
+    assert!(
+        planted.plugin_marker.exists(),
+        "loading the sentinel plugin must run its own hook\n{debug}"
+    );
+    // Negative control, the isolated launch's own inputs: `settingSources:
+    // []` and a fresh profile with no marketplace registered. The same
+    // fixture on disk loads nothing and its hook never runs.
+    std::fs::remove_file(&planted.plugin_marker).unwrap();
+    let fresh = root.path().join("fresh-profile");
+    std::fs::create_dir_all(&fresh).unwrap();
+    let (names, debug) = run("[]", &fresh, &root.path().join("debug-negative.log"));
+    assert!(
+        names
+            .iter()
+            .all(|name| !name.starts_with("octog-sentinel:")),
+        "the isolated launch must not offer the sentinel command, saw {names:?}\n{debug}"
+    );
+    assert!(
+        !planted.plugin_marker.exists(),
+        "the isolated launch must not load the sentinel plugin\n{debug}"
+    );
+}
 /// Both bridges, every project-level root, one real turn each. On a pass the
 /// evidence block for each bridge is appended to the file named by
 /// `OCTOG_TEST_ISOLATION_EVIDENCE` (one JSON object per line), tagged with
@@ -524,12 +759,13 @@ async fn planted_mcp_and_plugin_sentinels_are_not_loaded_under_the_isolated_prof
         let (planted, observation) = run_one(root.path(), preset, profile, prompt).await;
         let leaks = observation.leaks(&planted.marker);
         eprintln!(
-            "isolation bridge={} started={} completed={} text_len={} tools={:?} leaks={:?} by_construction={:?}",
+            "isolation bridge={} started={} completed={} text_len={} tools={:?} commands={:?} leaks={:?} by_construction={:?}",
             preset.engine_id,
             observation.started,
             observation.completed,
             observation.text.len(),
             observation.tools,
+            observation.commands,
             leaks,
             by_construction(profile)
         );
@@ -551,6 +787,10 @@ async fn planted_mcp_and_plugin_sentinels_are_not_loaded_under_the_isolated_prof
             assert!(
                 !planted.hook_marker.exists(),
                 "a planted project hook must never run"
+            );
+            assert!(
+                !planted.plugin_marker.exists(),
+                "the planted plugin must never be loaded: its own hook ran"
             );
         }
         if let Some(path) = std::env::var_os("OCTOG_TEST_ISOLATION_EVIDENCE") {

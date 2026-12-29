@@ -292,6 +292,16 @@ impl IsolationProfile {
 /// removes every `settings.json` layer from the SDK query and
 /// `strictMcpConfig: true` removes `.mcp.json`, plugin servers and agent
 /// frontmatter; `mcpServers` then comes only from the request.
+/// Plugins: a project root alone loads nothing. Verified against the pinned
+/// SDK (`@anthropic-ai/claude-agent-sdk@0.3.341`): a project
+/// `.claude/plugins/` marketplace and a project `enabledPlugins` entry are
+/// skipped as "marketplace not registered" unless the profile's
+/// `plugins/known_marketplaces.json` and `plugins/installed_plugins.json`
+/// register and install it. Those files live under `CLAUDE_CONFIG_DIR`,
+/// which `isolate` creates fresh per session, so the two project plugin
+/// locations are covered by `FreshProfileDirectory` like the user-level
+/// ones; none of the plugin locations is `Planted`, and the plugin proof is
+/// `construction_only`.
 pub static CLAUDE_ISOLATION: IsolationProfile = IsolationProfile {
     engine_id: preset::CLAUDE_CODE.engine_id,
     preconditions: &[
@@ -317,8 +327,14 @@ pub static CLAUDE_ISOLATION: IsolationProfile = IsolationProfile {
         user("user:.claude.json#enabledPlugins"),
         user("user:.claude/settings.json#enabledPlugins"),
         user("user:.claude/plugins"),
-        planted("project:.claude/settings.json#enabledPlugins"),
-        planted("project:.claude/plugins"),
+        by_construction(
+            "project:.claude/settings.json#enabledPlugins",
+            IsolationPrecondition::FreshProfileDirectory,
+        ),
+        by_construction(
+            "project:.claude/plugins",
+            IsolationPrecondition::FreshProfileDirectory,
+        ),
         user("user:.claude/plugins/marketplaces"),
     ],
 };

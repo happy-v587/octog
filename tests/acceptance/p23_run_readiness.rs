@@ -216,7 +216,11 @@ fn cached_brain_refuses_unverified_evidence_before_launch() {
             .iter()
             .map(|location| location.to_string())
             .collect(),
-        observation: IsolationObservation::Ignored,
+        observation: if profile.planted(source).is_empty() {
+            IsolationObservation::ConstructionOnly
+        } else {
+            IsolationObservation::Ignored
+        },
     };
     let evidence = SurfaceEvidence::try_from(std::collections::BTreeMap::from([
         (Source::Mcp, isolation(Source::Mcp)),
@@ -1756,12 +1760,16 @@ mod real {
                             .iter()
                             .map(|location| location.to_string())
                             .collect(),
+                        // No claude plugin location is planted: the project
+                        // roots load nothing without a profile-level
+                        // marketplace registration, so this is
+                        // construction_only.
                         by_construction: CLAUDE_ISOLATION
                             .by_construction(Source::Plugin)
                             .iter()
                             .map(|location| location.to_string())
                             .collect(),
-                        observation: IsolationObservation::Ignored,
+                        observation: IsolationObservation::ConstructionOnly,
                     },
                 ),
             ]))

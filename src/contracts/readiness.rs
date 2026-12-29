@@ -190,13 +190,22 @@ pub struct SourceIsolation {
     pub observation: IsolationObservation,
 }
 
-/// The only observation that supports an `Empty` record.
+/// What the acceptance run observed for a source. Exactly one of these
+/// supports an `Empty` record, and which one depends on the coverage shape:
+/// `Ignored` needs a planted location, `construction_only` needs none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IsolationObservation {
     /// No sentinel process started, no sentinel tool was exposed and no
     /// startup error referenced a sentinel; the sentinel markers are intact.
+    /// Valid only for a source with at least one planted location.
     Ignored,
+    /// The source has nothing to plant: every location is covered by
+    /// construction, so the run only started the session and completed the
+    /// turn. It states that no observation was made rather than reusing
+    /// `Ignored` for an empty one. Valid only for a source whose `planted`
+    /// list is empty and whose `by_construction` list is not.
+    ConstructionOnly,
     /// The run did not complete; diagnostic only.
     NotRun,
 }
@@ -232,20 +241,28 @@ impl SurfaceEvidence {
         Self(map)
     }
 
-    /// Every claimed source has evidence whose observation is `ignored` and
-    /// whose coverage (`planted` together with `by_construction`) is
-    /// non-empty and has no repeated location across either list, so
-    /// "nothing covered" or "one location counted twice" cannot pass as a
-    /// proof. `planted` alone may be empty: codex has no control that
-    /// ignores a populated project layer, so its `mcp` is covered by
-    /// construction only and there is nothing to observe. Whether the lists
-    /// name the right locations is the caller's check against the bridge
-    /// profile; this method never infers emptiness from absence.
+    /// Every claimed source has evidence whose observation matches its
+    /// coverage shape and whose coverage (`planted` together with
+    /// `by_construction`) is non-empty and has no repeated location across
+    /// either list, so "nothing covered" or "one location counted twice"
+    /// cannot pass as a proof. `Ignored` needs at least one planted
+    /// location (an observation of nothing is not an observation);
+    /// `ConstructionOnly` needs none and at least one construction-guaranteed
+    /// one (codex `mcp`: nothing to plant, everything by construction).
+    /// Whether the lists name the right locations is the caller's check
+    /// against the bridge profile; this method never infers emptiness from
+    /// absence.
     pub fn proves(&self, claimed: &[Source]) -> bool {
         claimed.iter().all(|source| {
             self.get(*source).is_some_and(|evidence| {
-                evidence.observation == IsolationObservation::Ignored
-                    && !(evidence.planted.is_empty() && evidence.by_construction.is_empty())
+                let shape_holds = match evidence.observation {
+                    IsolationObservation::Ignored => !evidence.planted.is_empty(),
+                    IsolationObservation::ConstructionOnly => {
+                        evidence.planted.is_empty() && !evidence.by_construction.is_empty()
+                    }
+                    IsolationObservation::NotRun => false,
+                };
+                shape_holds
                     && unique(&evidence.planted)
                     && unique(&evidence.by_construction)
                     && evidence

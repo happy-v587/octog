@@ -490,8 +490,7 @@ fn isolation_evidence_is_bound_into_the_record_and_never_covers_other_sources() 
     let evidence = SurfaceEvidence::try_from(map).unwrap();
     assert!(evidence.proves(&[Source::Mcp, Source::Plugin]));
     // A `by_construction` entry never stands in for an observation: the
-    // observation must still be `Ignored`. A repeated one is no proof
-    // either.
+    // source with nothing planted cannot claim `Ignored`.
     let construction_only = evidence.with(
         Source::Plugin,
         SourceIsolation {
@@ -500,17 +499,42 @@ fn isolation_evidence_is_bound_into_the_record_and_never_covers_other_sources() 
             observation: IsolationObservation::Ignored,
         },
     );
-    // Codex `mcp` has this shape: every location is covered by
-    // construction and there is nothing to plant.
+    assert!(!construction_only.proves(&[Source::Mcp, Source::Plugin]));
+    // Codex `mcp` and claude `plugin` have this shape: every location is
+    // covered by construction, there is nothing to plant, and the record
+    // says so with `construction_only` rather than reusing `Ignored`.
+    let construction_only = evidence.with(
+        Source::Plugin,
+        SourceIsolation {
+            planted: Vec::new(),
+            by_construction: vec!["user:.claude/plugins".into()],
+            observation: IsolationObservation::ConstructionOnly,
+        },
+    );
     assert!(construction_only.proves(&[Source::Mcp, Source::Plugin]));
+    // `construction_only` claims there was nothing to plant, so it is
+    // refused for a source that did plant a location, and for one that
+    // covers nothing at all.
+    assert!(
+        !construction_only
+            .with(
+                Source::Plugin,
+                SourceIsolation {
+                    planted: vec!["project:.claude/plugins".into()],
+                    by_construction: vec!["user:.claude/plugins".into()],
+                    observation: IsolationObservation::ConstructionOnly,
+                },
+            )
+            .proves(&[Source::Mcp, Source::Plugin])
+    );
     assert!(
         !construction_only
             .with(
                 Source::Plugin,
                 SourceIsolation {
                     planted: Vec::new(),
-                    by_construction: vec!["user:.claude/plugins".into()],
-                    observation: IsolationObservation::NotRun,
+                    by_construction: Vec::new(),
+                    observation: IsolationObservation::ConstructionOnly,
                 },
             )
             .proves(&[Source::Mcp, Source::Plugin])

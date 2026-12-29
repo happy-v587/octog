@@ -2857,6 +2857,15 @@ mod preflight_tests {
         let strings = |locations: Vec<&'static str>| -> Vec<String> {
             locations.iter().map(|s| s.to_string()).collect()
         };
+        // The observation a profile-shaped record must carry: `Ignored`
+        // when something was planted, `ConstructionOnly` when nothing was.
+        let shaped = |profile: &IsolationProfile, source: Source| {
+            if profile.planted(source).is_empty() {
+                IsolationObservation::ConstructionOnly
+            } else {
+                IsolationObservation::Ignored
+            }
+        };
         let evidence = |observation: IsolationObservation,
                         planted: Vec<&'static str>,
                         by_construction: Vec<&'static str>| {
@@ -2874,7 +2883,7 @@ mod preflight_tests {
                     SourceIsolation {
                         planted: strings(profile.planted(Source::Plugin)),
                         by_construction: strings(profile.by_construction(Source::Plugin)),
-                        observation,
+                        observation: shaped(profile, Source::Plugin),
                     },
                 ),
             ]))
@@ -2982,7 +2991,7 @@ mod preflight_tests {
             SourceIsolation {
                 planted: strings(codex_profile.planted(Source::Mcp)),
                 by_construction: strings(codex_profile.by_construction(Source::Mcp)),
-                observation: IsolationObservation::Ignored,
+                observation: shaped(codex_profile, Source::Mcp),
             },
         )]))
         .unwrap();
@@ -2991,10 +3000,25 @@ mod preflight_tests {
         codex_only.surface_evidence = Some(codex_evidence.clone());
         let codex_launch = AcpEngineConfig::new("node", workdir.path());
         // Construction-only coverage is admitted for codex (nothing is
-        // planted), and the Claude-shaped evidence is refused for it.
+        // planted) only as `construction_only`: the same lists claiming
+        // `Ignored` are refused, since there was nothing to observe, and
+        // the Claude-shaped evidence is refused for it as well.
         codex
             .verify_isolation_claims(&codex_launch, &options, &codex_only)
             .unwrap();
+        let mut claimed_ignored = codex_only.clone();
+        claimed_ignored.surface_evidence = Some(codex_evidence.with(
+            Source::Mcp,
+            SourceIsolation {
+                planted: strings(codex_profile.planted(Source::Mcp)),
+                by_construction: strings(codex_profile.by_construction(Source::Mcp)),
+                observation: IsolationObservation::Ignored,
+            },
+        ));
+        assert_eq!(
+            codex.verify_isolation_claims(&codex_launch, &options, &claimed_ignored),
+            failed
+        );
         let mut claude_shaped = codex_only.clone();
         claude_shaped.surface_evidence = Some(codex_evidence.with(
             Source::Mcp,
