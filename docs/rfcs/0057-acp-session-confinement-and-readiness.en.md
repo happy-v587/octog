@@ -217,11 +217,14 @@ check; re-running the acceptance test is the only way to produce new evidence.
 ### Effective capability manifest (bridge → octog, octog/octog#115)
 
 ACP v1 has no agent → client interface that returns the effective tool inventory of the running
-session, so octog defines a `_meta` extension contract. In the `session/new` request octog sends
-`_meta.octog.launchDigest`: the canonical digest of the request it is actually sending (covering
-cwd, `settingSources`, MCP mounts, mode and the rest of the launch configuration, with
-`_meta.octog` itself excluded). A bridge that supports the contract answers on the `session/new`
-response under `_meta.octog`:
+session, so octog defines a `_meta` extension contract. octog sends
+`_meta.octog.launchDigest` on both the `session/new` request and the `session/set_mode` request
+that follows it: the canonical digest of the whole launch it is performing (the `session/new`
+request covering cwd, `settingSources`, MCP mounts and the rest of the launch configuration,
+plus the mode id it is about to set, with the `launchDigest` echo field itself excluded). The
+bridge answers on the **`session/set_mode` response** under `_meta.octog`, because the mode is
+part of the launch and the surface to attest is the one in effect after it; an answer on
+`session/new` alone describes a pre-mode surface and is not consumed:
 
 - `version`: currently `"1"`; any other version counts as no answer;
 - `bridge_id`, `bridge_version`, `artifact_digest`: must equal the pin and artifact digest octog
@@ -249,7 +252,7 @@ capability added or omitted). Neither pinned bridge currently answers the contra
 bridge side is upstream work.
 
 **Time boundary of the manifest.** The manifest is a **static snapshot** taken at admission (the
-`session/new` answer); octog verifies it once at that moment and does not observe capability
+`session/set_mode` answer); octog verifies it once at that moment and does not observe capability
 changes inside a turn. A bridge that discovers, adds or removes capabilities during the session
 (lazy tools after `ToolSearch`, delegation from subagents or dynamic workflows) **must** mark the
 affected source `incomplete`; otherwise octog keeps using a surface that has already gone stale.

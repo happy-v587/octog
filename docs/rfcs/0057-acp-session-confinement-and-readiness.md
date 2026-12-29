@@ -159,9 +159,11 @@ ACP 中模式 id 是字符串。`PermissionMode::Default -> "default"`（claude�
 ### 有效能力清单（bridge → octog，octog/octog#115）
 
 ACP v1 没有 agent → client 的"当前会话有效工具清单"接口，octog 因此定义一个 `_meta` 扩展契约。octog 在
-`session/new` 请求的 `_meta.octog.launchDigest` 中携带它对**实际发出的请求**计算的 canonical digest（覆盖
-cwd、`settingSources`、MCP 挂载、模式等启动配置，计算时剔除 `_meta.octog` 本身）；支持该契约的 bridge 在
-`session/new` 响应的 `_meta.octog` 中返回：
+`session/new` 请求及其后的 `session/set_mode` 请求上都携带 `_meta.octog.launchDigest`：对**整个启动序列**
+计算的 canonical digest——`session/new` 请求（覆盖 cwd、`settingSources`、MCP 挂载等启动配置）加上即将设置的
+mode id，计算时剔除 `launchDigest` 回显字段本身。bridge 在 **`session/set_mode` 响应**的 `_meta.octog` 中
+应答：mode 是启动的一部分，需要证明的是 mode 生效之后的能力面；仅在 `session/new` 上的应答描述的是
+mode 之前的能力面，octog 不消费它：
 
 - `version`：当前为 `"1"`；其他版本视为未应答；
 - `bridge_id`、`bridge_version`、`artifact_digest`：必须与 octog 独立解析出的 pin 与产物摘要一致；
@@ -181,7 +183,7 @@ octog 在 admission 时的处理：没有 `_meta.octog`、版本不符、来源�
 `attestation-failed`，且发生在任何 prompt 发出之前。当前两个 pinned bridge 均未应答该契约，因此 `native`、
 `lazy`、`delegation` 仍为 `not_enumerated`，brain readiness 维持 BLOCKED；bridge 侧实现属于上游工作。
 
-**清单的时间边界。** 清单是 admission 时（`session/new` 应答）的**静态快照**，octog 只在该时刻校验一次，不感知
+**清单的时间边界。** 清单是 admission 时（`session/set_mode` 应答）的**静态快照**，octog 只在该时刻校验一次，不感知
 turn 内的能力面变化。若 bridge 会在会话中动态发现或增减能力（例如 `ToolSearch` 之后的 lazy 工具、子 agent
 或动态工作流带来的 delegation 能力），它**必须**把受影响来源标为 `incomplete`，否则 octog 会在不知情的
 情况下沿用一份已经过期的 surface。按能力面 generation 更新清单、并在每次工具调用前比对，属于 bridge 侧

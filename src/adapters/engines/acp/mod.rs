@@ -39,7 +39,8 @@ use agent_client_protocol::v1::schema::{
     AuthMethod, AuthState, AuthStatusRequest, AuthStatusResponse, AuthenticateRequest,
     CancelNotification, ContentBlock, InitializeRequest, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, TextContent,
+    SelectedPermissionOutcome, SessionNotification, SessionUpdate, SetSessionModeRequest,
+    StopReason, TextContent,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client};
 use async_trait::async_trait;
@@ -631,9 +632,9 @@ async fn run_driver(
 async fn require_mode<T, E>(
     budget: Duration,
     response: impl std::future::Future<Output = Result<T, E>>,
-) -> Result<(), AgentError> {
+) -> Result<T, AgentError> {
     match timeout(budget, response).await {
-        Ok(Ok(_)) => Ok(()),
+        Ok(Ok(response)) => Ok(response),
         _ => Err(EngineError::Admission(ReadinessReason::ModeUnsupported).into()),
     }
 }
@@ -692,6 +693,7 @@ async fn run_session(
 
     // Assigned on the only `initialize` outcome that does not return early.
     let new_session;
+    let mut set_mode;
     let launch_digest;
     let auth_status;
     let initialized = timeout(
@@ -769,9 +771,10 @@ async fn run_session(
                 &state.options,
                 &response.agent_capabilities.session_capabilities,
                 state.config.is_isolated(),
+                assembly::mode_id(engine_id, &state.options),
             ) {
                 Ok(built) => {
-                    (new_session, launch_digest) = built;
+                    (new_session, set_mode, launch_digest) = built;
                 }
                 Err(error) => {
                     report_handshake(ready, Err(error));
@@ -782,7 +785,7 @@ async fn run_session(
     }
 
     let new_session = timeout(handshake, cx.send_request(new_session).block_task()).await;
-    let (session_id, manifest) = match new_session {
+    let session_id = match new_session {
         Err(_) => {
             report_handshake(
                 ready,
@@ -813,10 +816,11 @@ async fn run_session(
                     .initial_mode
                     .set(modes.current_mode_id.0.to_string());
             }
-            let manifest = assembly::answered_manifest(response.meta.as_ref());
-            (response.session_id.0.to_string(), manifest)
+            response.session_id.0.to_string()
         }
     };
+    set_mode = SetSessionModeRequest::new(session_id.clone(), set_mode.mode_id.clone());
+    let mut manifest = None;
 
     // Bootstrap the driver internally. connect() is awaiting this handshake and
     // cannot enqueue a command on a session handle that does not exist yet.
@@ -825,19 +829,20 @@ async fn run_session(
         match command {
             Command::SetMode => {
                 if state.config.is_isolated() {
-                    let Some(mode) = assembly::set_mode(engine_id, &session_id, &state.options)
-                    else {
-                        report_handshake(
-                            ready,
-                            Err(EngineError::Admission(ReadinessReason::ModeUnsupported).into()),
-                        );
-                        return Ok(());
-                    };
-                    if let Err(error) =
-                        require_mode(handshake, cx.send_request(mode).block_task()).await
+                    // The manifest is collected on the `set_mode` answer, not
+                    // on `session/new`: the mode octog sets right after session
+                    // creation is part of the launch, and the surface the bridge
+                    // must attest is the one in effect after it.
+                    match require_mode(handshake, cx.send_request(set_mode.clone()).block_task())
+                        .await
                     {
-                        report_handshake(ready, Err(error));
-                        return Ok(());
+                        Ok(answered) => {
+                            manifest = assembly::answered_manifest(answered.meta.as_ref())
+                        }
+                        Err(error) => {
+                            report_handshake(ready, Err(error));
+                            return Ok(());
+                        }
                     }
                     if state.config.has_provider_key(engine_id)
                         && let Err(error) = confirm_auth(auth_status, handshake, |request| {
