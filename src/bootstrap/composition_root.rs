@@ -333,8 +333,9 @@ impl RunSession {
 /// Admit the live session's capability manifest (octog/octog#115).
 ///
 /// The manifest must be bound to the identity octog resolved independently
-/// and to the exact `session/new` request it sent (`launch`). Its surface
-/// must equal the surface the acceptance run recorded: a manifest that omits
+/// and to the exact launch it performed (`launch`: the `session/new` request
+/// plus the mode it set). Its surface must equal the surface the acceptance
+/// run recorded: a manifest that omits
 /// a capability the runtime exposes, or adds one the probe never confined,
 /// differs from the record and is refused. Every `incomplete` source stays
 /// `NotEnumerated` and fails closed at the digest. The MCP configuration of

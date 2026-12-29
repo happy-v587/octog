@@ -81,8 +81,9 @@ const NAME_CACHE_LIMIT: usize = 256;
 /// generic "connection ended" instead of the agent's own exit status and stderr size. Both parties take
 /// the sender, and the first one to take it is the one that reports the outcome.
 /// The session id plus whatever capability manifest the bridge answered on
-/// `session/new`. A bridge that answers nothing yields `None`; only brain
-/// admission requires the manifest, a worker session does not.
+/// the `session/set_mode` response, plus the launch digest. A bridge that
+/// answers nothing yields `None`; only brain admission requires the manifest,
+/// a worker session does not.
 type Handshake = (String, Option<CapabilityManifest>, String);
 type HandshakeSlot = Arc<Mutex<Option<oneshot::Sender<Result<Handshake, AgentError>>>>>;
 

@@ -243,9 +243,10 @@ impl BridgeArtifact {
 
 pub use crate::contracts::readiness::{Capability, Effect, Source, Surface, SurfaceState};
 
-/// The manifest a bridge answered under `_meta.octog` on `session/new`, or
-/// `None` when it did not answer the contract. Exposed for the composition
-/// root and its admission tests; the driver calls the same function.
+/// The manifest a bridge answered under `_meta.octog` on the `session/set_mode`
+/// response, or `None` when it did not answer the contract. Exposed for the
+/// composition root and its admission tests; the driver calls the same
+/// function, and only on that response.
 pub fn answered_manifest(
     meta: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Option<crate::contracts::readiness::CapabilityManifest> {

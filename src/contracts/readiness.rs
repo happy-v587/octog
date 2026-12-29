@@ -181,8 +181,10 @@ pub struct ProbeRecord {
 pub const CAPABILITY_MANIFEST_VERSION: &str = "1";
 
 /// The `_meta` key under which a bridge returns its effective capability
-/// manifest on `session/new`. The namespace is octog's own so the extension
-/// never collides with a bridge-vendor key such as `claudeCode`.
+/// manifest on the `session/set_mode` response (octog sends the launch digest
+/// under the same key on both the `session/new` and the `session/set_mode`
+/// request). The namespace is octog's own so the extension never collides
+/// with a bridge-vendor key such as `claudeCode`.
 pub const CAPABILITY_MANIFEST_KEY: &str = "octog";
 
 /// One source in a bridge's effective capability manifest. `Complete` is the
@@ -200,11 +202,15 @@ pub enum ManifestState {
 
 /// The effective capability manifest a bridge returns for one session.
 ///
-/// The manifest is bound to the exact launch configuration octog sent in
-/// `session/new`: the bridge echoes `launch_digest`, which octog recomputes
-/// from the request it actually sent, so a manifest describing another cwd,
-/// settings tier, MCP mount set or mode is refused. The identity fields must
-/// equal the pinned bridge and the artifact octog resolved independently.
+/// The manifest is bound to the exact launch octog performed — the
+/// `session/new` request plus the mode it set right after: the bridge echoes
+/// `launch_digest`, which octog recomputes from what it actually sent, so a
+/// manifest describing another cwd, settings tier, MCP mount set or mode is
+/// refused. The identity fields must equal the pinned bridge and the artifact
+/// octog resolved independently. The manifest is consumed only from the
+/// `session/set_mode` response, i.e. the surface in effect after the mode; an
+/// answer on `session/new` alone describes the pre-mode surface and is not
+/// consumed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilityManifest {
@@ -216,7 +222,8 @@ pub struct CapabilityManifest {
     pub bridge_version: String,
     /// Artifact digest octog computed for the bundle it launched.
     pub artifact_digest: String,
-    /// Echo of the launch digest octog sent in `session/new`.
+    /// Echo of the launch digest octog sent on `session/new` and
+    /// `session/set_mode`.
     pub launch_digest: String,
     /// Every bridge-observable source, exactly once.
     pub sources: std::collections::BTreeMap<Source, ManifestState>,
