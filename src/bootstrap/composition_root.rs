@@ -1104,7 +1104,7 @@ pub async fn build_persistent_with_governance(
     ),
     crate::contracts::errors::StorageError,
 > {
-    build_persistent_with_registry(config, None, governance, None, None, None).await
+    build_persistent_with_registry(config, None, governance, None, None, None, None).await
 }
 
 /// Supplies a trusted per-request authorization and evidence policy for operation review only.
@@ -1116,7 +1116,7 @@ pub async fn build_persistent_with_review_host(
     governance: ToolGovernance,
     host: Arc<dyn ReviewHost>,
 ) -> Result<(Composition, Arc<OutboxPublisher>), StorageError> {
-    build_persistent_with_registry(config, None, governance, None, Some(host), None).await
+    build_persistent_with_registry(config, None, governance, None, Some(host), None, None).await
 }
 
 /// Builds the persistent runtime with an explicit Core source checkout.
@@ -1140,6 +1140,7 @@ pub async fn build_persistent_with_core_source(
         core_source_override,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1153,6 +1154,7 @@ pub async fn build_persistent_with_core_source(
 pub async fn build_persistent_for_run(
     config: &Config,
     harnesses: crate::runtime::orchestration::Harnesses,
+    launcher: Option<Arc<dyn WorkerLauncher>>,
 ) -> Result<
     (
         Composition,
@@ -1171,7 +1173,16 @@ pub async fn build_persistent_for_run(
             .copied()
             .filter(|name| *name != tool_names::OS_SHELL),
     ));
-    build_persistent_with_registry(config, None, governance, None, None, Some(harnesses)).await
+    build_persistent_with_registry(
+        config,
+        None,
+        governance,
+        None,
+        None,
+        Some(harnesses),
+        launcher,
+    )
+    .await
 }
 
 /// Outcome of one `octog run` success path.
@@ -1262,6 +1273,39 @@ pub async fn run_root(
             summary: first_output,
         });
     }
+    // Launch every reserved child while the root is still `Running`: `reserve_dispatch`
+    // requires a `Running` parent, and a child that never launches would leave the root
+    // parked until `ask_timeout`. A launch that cannot start fails that child only.
+    for child in orchestration.pending_children(&root.task_id).await? {
+        if let Err(refusal) = orchestration.spawn_worker(&child.task_id, None).await {
+            orchestration
+                .fail_child(&child.task_id, &refusal.to_string())
+                .await?;
+        }
+    }
+    // A child that could not launch was cancelled and already delivered its failed inbox
+    // entry to the still-`Running` root. With no live child left there is nothing to wait
+    // for, so the run proceeds to the summary turn instead of parking until `ask_timeout`.
+    if orchestration
+        .pending_children(&root.task_id)
+        .await?
+        .is_empty()
+    {
+        let resumed = orchestration
+            .open_root_attempt(&root.task_id, &snapshot_hash)
+            .await?;
+        return summary_turn(
+            &orchestration,
+            &orchestrator,
+            &root,
+            resumed,
+            goal,
+            options,
+            snapshot_hash,
+            cancellation,
+        )
+        .await;
+    }
     orchestration.park_root(&root).await?;
     let status = orchestration
         .await_wake(&root, cancellation.clone())
@@ -1276,6 +1320,39 @@ pub async fn run_root(
     let resumed = orchestration
         .rewake_root(&root.task_id, &snapshot_hash)
         .await?;
+    summary_turn(
+        &orchestration,
+        &orchestrator,
+        &root,
+        resumed,
+        goal,
+        options,
+        snapshot_hash,
+        cancellation,
+    )
+    .await
+}
+
+/// Runs the summary turn on `resumed` and completes the root, or fails the root when the
+/// turn errors.
+#[allow(clippy::too_many_arguments)]
+async fn summary_turn(
+    orchestration: &Arc<
+        SubTaskOrchestrator<
+            crate::adapters::storage::sqlite::orchestration::SqliteSubTaskRepository,
+            crate::adapters::storage::sqlite::orchestration::SqliteAgentInbox,
+            crate::adapters::storage::sqlite::orchestration::SqliteParentWaitRepository,
+            SqliteTaskLedger,
+        >,
+    >,
+    orchestrator: &Arc<Orchestrator>,
+    root: &crate::runtime::orchestration::ToolExecutionIdentity,
+    resumed: crate::runtime::orchestration::ToolExecutionIdentity,
+    goal: &str,
+    options: SessionOptions,
+    snapshot_hash: String,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> Result<RunOutcome, StorageError> {
     let second = orchestrator
         .run_turn(
             TurnRequest::new(
@@ -1296,14 +1373,14 @@ pub async fn run_root(
                 .fail_root(&root.task_id, &error_class(&reason))
                 .await?;
             return Ok(RunOutcome::Failed {
-                task_id: Some(root.task_id),
+                task_id: Some(root.task_id.clone()),
                 reason,
             });
         }
     };
     orchestration.complete_root(&root.task_id, &summary).await?;
     Ok(RunOutcome::Completed {
-        task_id: root.task_id,
+        task_id: root.task_id.clone(),
         summary,
     })
 }
@@ -1484,6 +1561,7 @@ async fn build_persistent_with_registry(
     core_source_override: Option<&Path>,
     review_host: Option<Arc<dyn ReviewHost>>,
     run_admission: Option<crate::runtime::orchestration::Harnesses>,
+    launcher: Option<Arc<dyn WorkerLauncher>>,
 ) -> Result<
     (
         Composition,
@@ -1564,10 +1642,16 @@ async fn build_persistent_with_registry(
     // The `sys_*` orchestration tools sit upstream of the governed executor (RFC 0006 §2.5
     // item 5): every call still passes the PermissionHandler and gets its `Executing` row
     // before the orchestrator runs. The router forwards every other tool to the MCP proxy.
-    let mut orchestration =
-        build_orchestration(config, &pool, core_inputs.as_ref(), directory, commands)
-            .with_declared_package_harnesses(unverified_harnesses())
-            .with_ask_timeout_millis(timeouts.parent_millis);
+    let mut orchestration = build_orchestration(
+        config,
+        &pool,
+        core_inputs.as_ref(),
+        directory,
+        commands,
+        launcher,
+    )
+    .with_declared_package_harnesses(unverified_harnesses())
+    .with_ask_timeout_millis(timeouts.parent_millis);
     if let Some(harnesses) = run_admission {
         orchestration = orchestration.with_run_admission(harnesses);
     }
@@ -1924,6 +2008,7 @@ fn build_orchestration(
     core_inputs: Option<&CoreInputs>,
     directory: Option<AgentDirectory>,
     commands: Vec<(String, LaunchCommand)>,
+    launcher_override: Option<Arc<dyn WorkerLauncher>>,
 ) -> SubTaskOrchestrator<
     SqliteSubTaskRepository,
     SqliteAgentInbox,
@@ -1959,7 +2044,9 @@ fn build_orchestration(
                     Arc::new(system_epoch_millis),
                 )) as Arc<dyn ChildWorktrees>
             }),
-            launcher: Some(Arc::new(LocalWorkerLauncher::new(commands)) as Arc<dyn WorkerLauncher>),
+            launcher: Some(launcher_override.unwrap_or_else(|| {
+                Arc::new(LocalWorkerLauncher::new(commands)) as Arc<dyn WorkerLauncher>
+            })),
             baselines: Some(Arc::new(SqliteWorktreeBaselineRepository::new(
                 pool.clone(),
             ))),
@@ -2621,6 +2708,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("persistent composition");
@@ -2872,7 +2960,7 @@ mod preflight_tests {
         let temp = tempfile::tempdir().unwrap();
         let config = Config::new(temp.path());
         let pool = open(&config.database_path()).await.unwrap();
-        let service = build_orchestration(&config, &pool, None, Some(directory), Vec::new())
+        let service = build_orchestration(&config, &pool, None, Some(directory), Vec::new(), None)
             .with_harnesses(snapshot);
         assert_eq!(service.session_get_info(), expected);
         assert!(expected.declared_package_harnesses.is_empty());

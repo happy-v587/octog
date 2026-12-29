@@ -142,7 +142,7 @@ fn run_admitted(root: &std::path::Path, goal: &str, report: RunReport) -> ExitCo
         }
     };
     let result = runtime.block_on(async move {
-        let (composition, _publisher) = build_persistent_for_run(&config, harnesses).await?;
+        let (composition, _publisher) = build_persistent_for_run(&config, harnesses, None).await?;
         let cancellation = tokio_util::sync::CancellationToken::new();
         run_root(&composition, brain, goal, cancellation).await
     });

@@ -19,10 +19,45 @@ use octog::adapters::storage::sqlite::ledger::SqliteTaskLedger;
 use octog::bootstrap::composition_root::{RunOutcome, build_persistent_for_run, run_root};
 use octog::bootstrap::config::{Config, LlmSettings};
 use octog::contracts::models::TaskStatus;
+use octog::contracts::orchestration::{LaunchCommand, LaunchedWorker, WorkerLauncher};
 use octog::contracts::ports::{PermissionMode, SessionOptions, SessionRole, TaskRepository};
 use octog::runtime::orchestration::{Harnesses, tool_names};
 use provider::{FakeProvider, Reply};
 use tokio_util::sync::CancellationToken;
+
+/// Stands in for the worker launcher: reports a worker identity without starting a process,
+/// so the scripted rows exercise the launch path without a real bridge.
+struct ScriptedLauncher;
+
+#[async_trait::async_trait]
+impl WorkerLauncher for ScriptedLauncher {
+    fn command_of(&self, harness_id: &str) -> Option<LaunchCommand> {
+        (harness_id == "codex-native").then(|| LaunchCommand {
+            executable: "scripted-worker".to_string(),
+            arguments: Vec::new(),
+            env_allowlist: Vec::new(),
+            vendor: None,
+        })
+    }
+
+    async fn launch(
+        &self,
+        _command: &LaunchCommand,
+        _workdir: &str,
+    ) -> Result<LaunchedWorker, octog::contracts::errors::StorageError> {
+        Ok(LaunchedWorker {
+            pid: 4242,
+            process_start: "scripted".to_string(),
+        })
+    }
+
+    async fn terminate(
+        &self,
+        _worker: &LaunchedWorker,
+    ) -> Result<(), octog::contracts::errors::StorageError> {
+        Ok(())
+    }
+}
 
 const ROOT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
 const WORKER_YAML: &str = "spec_version: 1\nname: worker\ndescription: worker\nexecutor:\n  type: acp\n  config:\n    harness: codex-native\nprompt: worker\nos_env:\n  cwd: .\n";
@@ -135,9 +170,10 @@ async fn compose(
     } else {
         std::collections::BTreeMap::new()
     });
-    let (composition, _publisher) = build_persistent_for_run(&fx.config, harnesses)
-        .await
-        .expect("composition");
+    let (composition, _publisher) =
+        build_persistent_for_run(&fx.config, harnesses, Some(Arc::new(ScriptedLauncher)))
+            .await
+            .expect("composition");
     let orchestration = composition
         .subtask_orchestrator()
         .expect("orchestrator")
@@ -258,11 +294,10 @@ async fn r02_explore_dispatch_is_narrowed_and_parks_the_root() {
             purpose, "explore",
             "the child runs under the requested purpose"
         );
-        launch_reserved_child(&fx, &root, &children[0]).await;
         assert_eq!(
             status(&fx, &children[0]).await,
             TaskStatus::Running,
-            "the scheduler-side reservation moves the child to Running"
+            "run_root launches every reserved child through spawn_worker before parking"
         );
         assert_eq!(
             scalar(
@@ -347,75 +382,6 @@ async fn wait_for_root(fx: &Fixture) -> String {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("no root task was bound");
-}
-
-/// Stands in for the scheduler half of `spawn_worker`: reserves the launch dispatch and
-/// records worker evidence through the production repository, exactly as a real launch
-/// does, without starting a process. This is what moves the child `Queued -> Running`.
-async fn launch_reserved_child(fx: &Fixture, root: &str, child: &str) {
-    use octog::contracts::orchestration::{
-        DispatchRecord, FencedWrite, ProcessEvidence, SubTaskRepository,
-    };
-    let repo = octog::adapters::storage::sqlite::orchestration::SqliteSubTaskRepository::new(
-        fx.pool.clone(),
-    );
-    let parent_attempt: String = sqlx::query_scalar(
-        "SELECT parent_attempt_id FROM subtasks WHERE task_id = ? AND parent_task_id = ?",
-    )
-    .bind(child)
-    .bind(root)
-    .fetch_one(&fx.pool)
-    .await
-    .expect("lineage");
-    // The fixture's worker peer runs on `codex-native` (WORKER_YAML).
-    let agent_harness = "codex-native".to_string();
-    let operation = octog::contracts::models::OperationId::new(format!("dispatch-{child}-1"));
-    let session = format!("child-{child}");
-    // `spawn_worker` fences the launch with the clock, so the launch is always the newest
-    // dispatch of the child; `complete_child` resolves that one.
-    let token = now_millis().saturating_add(1);
-    let dispatch = repo
-        .reserve_dispatch(
-            DispatchRecord {
-                operation_id: operation.clone(),
-                parent_task_id: octog::contracts::models::TaskId::new(root),
-                parent_attempt_id: octog::contracts::models::AttemptId::new(parent_attempt),
-                child_task_id: octog::contracts::models::TaskId::new(child),
-                session_id: session.clone(),
-                engine_id: agent_harness,
-                fencing_token: token,
-                seq: 0,
-            },
-            session,
-            "codex-native".to_string(),
-            6,
-            now_millis(),
-        )
-        .await
-        .expect("reserve launch dispatch");
-    let dispatch = dispatch.dispatch;
-    let committed = repo
-        .record_worker_evidence(
-            &operation,
-            dispatch.fencing_token,
-            ProcessEvidence {
-                operation_id: operation.clone(),
-                pid: 4242,
-                process_start: "start".to_string(),
-                tree_snapshot: "[]".to_string(),
-                recorded_at_millis: now_millis(),
-            },
-        )
-        .await
-        .expect("worker evidence");
-    assert_eq!(committed, FencedWrite::Committed);
-}
-
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 async fn wait_status(fx: &Fixture, id: &str, expected: TaskStatus) {

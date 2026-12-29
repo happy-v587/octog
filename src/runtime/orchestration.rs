@@ -1468,6 +1468,22 @@ where
                 timestamp_millis: now,
             })
             .await?;
+        self.open_root_attempt(root_task_id, snapshot_hash).await
+    }
+
+    /// Opens the next Attempt of a root that is already `Running` (no state transition).
+    ///
+    /// Used when a root ends its turn without parking, for example because every reserved
+    /// child failed to launch and already reported back. The previous Attempt must have
+    /// been ended by the caller, or the two-plane rule refuses the open.
+    pub async fn open_root_attempt(
+        &self,
+        root_task_id: &TaskId,
+        snapshot_hash: &str,
+    ) -> Result<ToolExecutionIdentity, crate::contracts::errors::StorageError> {
+        let now = (self.clock)();
+        // The previous turn is over: close its Attempt so the root never has two open ones.
+        self.subtasks.end_attempt(root_task_id, now).await?;
         let session_id = format!("run-{root_task_id}");
         let attempt_id = AttemptId::new(format!("attempt-run-{root_task_id}-{now}"));
         self.subtasks
@@ -1501,6 +1517,23 @@ where
             })
             .await?;
         self.subtasks.end_attempt(root_task_id, now).await?;
+        Ok(())
+    }
+
+    /// Ends a child whose worker could not be launched: the never-started child is
+    /// cancelled (its stop is confirmed because no process exists) and the parent is woken
+    /// with a failed inbox entry. The launch refusal class is kept as the event payload.
+    pub async fn fail_child(
+        &self,
+        child_task_id: &TaskId,
+        refusal: &str,
+    ) -> Result<(), crate::contracts::errors::StorageError> {
+        tracing::warn!(
+            task_id = child_task_id.as_str(),
+            class = refusal.split(':').next().unwrap_or("launch"),
+            "a reserved child could not be launched; cancelling it"
+        );
+        self.cancel_tree(child_task_id, CancelOrigin::Tool).await?;
         Ok(())
     }
 
