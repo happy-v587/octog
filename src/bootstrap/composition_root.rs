@@ -19,7 +19,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapters::agent_spec::AgentDirectory;
-use crate::adapters::engines::acp::config::{AcpEngineConfig, RunDirectory, resolve_executable};
+use crate::adapters::engines::acp::config::{
+    AcpEngineConfig, IsolationProfile, RunDirectory, resolve_executable,
+};
 use crate::adapters::engines::acp::descriptor::{self, Resolution, UnresolvedReason};
 use crate::adapters::engines::acp::readiness::{self, BridgeArtifact, Source};
 use crate::adapters::engines::acp::worker::LocalWorkerLauncher;
@@ -265,8 +267,8 @@ async fn probe_session(session: &RunSession) -> Result<bool, ProbeFailure> {
     let workdir = RunDirectory::create().map_err(|_| isolation)?;
     let mut options = session.options.clone();
     options.workdir = workdir.path().to_str().ok_or(isolation)?.to_owned();
-    let mut config = match artifact {
-        Some(artifact) => artifact
+    let mut config = match &artifact {
+        Some((artifact, _)) => artifact
             .config(workdir.path())
             .map_err(ProbeFailure::Rejected)?,
         None => AcpEngineConfig::new(preset.command, workdir.path())
@@ -276,16 +278,50 @@ async fn probe_session(session: &RunSession) -> Result<bool, ProbeFailure> {
     if let Some((target, source)) = key {
         config = config.env_as(target, source);
     }
+    if let Some((_, record)) = &artifact {
+        // The record's `Empty` isolation claims hold only for the launch
+        // that is about to happen: same cwd, same mounts, same metadata,
+        // same profile. Verified before any process is started.
+        session
+            .verify_isolation_claims(&config, &options, record)
+            .map_err(ProbeFailure::Rejected)?;
+    }
     let engine =
         AcpEngine::new(preset.engine_id, config, Arc::new(DenyAllTools)).map_err(|_| isolation)?;
     let live = engine.create_session(options).await?;
+    if let (Some((artifact, record)), Some(manifest), Some(launch)) = (
+        artifact.as_ref(),
+        live.capability_manifest(),
+        live.launch_digest(),
+    ) {
+        // The bridge must answer the manifest contract for this exact session,
+        // and it must agree with the surface the acceptance run recorded. A
+        // bridge that answers nothing, an `incomplete` source, or a manifest
+        // bound to another launch is refused before any prompt is sent.
+        attested_surface(
+            artifact,
+            record,
+            &manifest,
+            &launch,
+            !session.options.mcp_servers.is_empty(),
+        )
+        .map_err(ProbeFailure::Rejected)?;
+    } else if artifact.is_some() {
+        // A brain session without a manifest or launch digest is refused: the
+        // bridge did not answer the contract, so nothing proves the surface.
+        live.close().await.ok();
+        return Err(ProbeFailure::Rejected(ReadinessReason::AttestationFailed));
+    }
     live.close().await?;
     // With a key configured the driver checks auth/status before handing back a session.
     Ok(key.is_some())
 }
 
 impl RunSession {
-    fn attested_artifact(&self, bundles: &[PathBuf]) -> Result<BridgeArtifact, ReadinessReason> {
+    fn attested_artifact(
+        &self,
+        bundles: &[PathBuf],
+    ) -> Result<(BridgeArtifact, crate::contracts::readiness::ProbeRecord), ReadinessReason> {
         let failed = ReadinessReason::AttestationFailed;
         let [modules] = bundles else {
             // Never choose the first directory from an ambiguous cache.
@@ -302,36 +338,117 @@ impl RunSession {
         let record = FileReadinessEvidence::new(data).read(self.preset.engine_id, version)?;
         let node = resolve_executable("node").ok_or(failed)?;
         let artifact = BridgeArtifact::resolve(&self.preset, modules, &node)?;
-        artifact.check_digests(&record, || self.tool_surface(&record))?;
-        Ok(artifact)
+        Ok((artifact, record))
     }
 
-    /// Recompute the surface digest from the persisted record and the live
-    /// registry. The record supplies only what a bridge can observe; the
-    /// governed group is octog's own and enters through the digest. The MCP
-    /// configuration of this session must agree with what the probe saw:
-    /// a session that mounts MCP servers cannot reuse a record that observed
-    /// none, and the reverse.
-    fn tool_surface(
+    /// Admission-time check of every source the record claims `Empty` by
+    /// isolation (#116). The evidence must have observed every `Planted`
+    /// location of the pinned bridge's profile ignored, name every
+    /// `ByConstruction` one, and the launch input must still satisfy each
+    /// inspectable precondition. A record without an `Empty` isolation claim
+    /// passes untouched; the live manifest is checked separately by
+    /// `attested_surface`.
+    fn verify_isolation_claims(
         &self,
+        launch: &AcpEngineConfig,
+        options: &SessionOptions,
         record: &crate::contracts::readiness::ProbeRecord,
-    ) -> Result<String, ReadinessReason> {
-        let registry = internal_tool_registry();
-        let mounts_mcp = !self.options.mcp_servers.is_empty();
-        match record.surface.get(Source::Mcp) {
-            Some(crate::contracts::readiness::SurfaceState::Probed(_)) if !mounts_mcp => {
-                return Err(ReadinessReason::AttestationFailed);
-            }
-            Some(crate::contracts::readiness::SurfaceState::Empty) if mounts_mcp => {
-                return Err(ReadinessReason::AttestationFailed);
-            }
-            Some(crate::contracts::readiness::SurfaceState::NotEnumerated) => {
-                return Err(ReadinessReason::AttestationFailed);
-            }
-            _ => {}
+    ) -> Result<(), ReadinessReason> {
+        let failed = ReadinessReason::AttestationFailed;
+        let claimed = record.surface.isolation_claimed();
+        if claimed.is_empty() {
+            return Ok(());
         }
-        readiness::tool_surface_digest(&registry, &record.surface)
+        let evidence = record.surface_evidence.as_ref().ok_or(failed)?;
+        let profile = IsolationProfile::for_engine(self.preset.engine_id).ok_or(failed)?;
+        let mut observed = Vec::new();
+        for source in &claimed {
+            if !profile.has_source(*source) {
+                // A bridge without the source at all (codex has no plugin
+                // mechanism) needs no observation: the claim is the pinned
+                // bridge's contract. A block for it would describe locations
+                // the bridge does not have, so it is refused rather than
+                // ignored.
+                if evidence.get(*source).is_some() {
+                    return Err(failed);
+                }
+                continue;
+            }
+            let isolation = evidence.get(*source).ok_or(failed)?;
+            // Both lists must match the profile exactly: a discovery root
+            // added here invalidates older records, a `ByConstruction`
+            // entry cannot stand in for an observed one, and a record from
+            // the other bridge's profile is refused.
+            let same = |listed: &[String], expected: &[&str]| {
+                listed.len() == expected.len()
+                    && expected
+                        .iter()
+                        .all(|location| listed.iter().any(|entry| entry == location))
+            };
+            if !same(&isolation.planted, &profile.planted(*source))
+                || !same(
+                    &isolation.by_construction,
+                    &profile.by_construction(*source),
+                )
+            {
+                return Err(failed);
+            }
+            observed.push(*source);
+        }
+        if !evidence.proves(&observed) {
+            return Err(failed);
+        }
+        launch.verify_isolation_preconditions(self.preset.engine_id, options, profile)
     }
+}
+/// Admit the live session's capability manifest (octog/octog#115).
+///
+/// The manifest must be bound to the identity octog resolved independently
+/// and to the exact launch it performed (`launch`: the `session/new` request
+/// plus the mode it set). Its surface must equal the surface the acceptance
+/// run recorded: a manifest that omits
+/// a capability the runtime exposes, or adds one the probe never confined,
+/// differs from the record and is refused. Every `incomplete` source stays
+/// `NotEnumerated` and fails closed at the digest. The MCP configuration of
+/// this session must also agree with what the probe saw.
+fn attested_surface(
+    artifact: &BridgeArtifact,
+    record: &crate::contracts::readiness::ProbeRecord,
+    manifest: &crate::contracts::readiness::CapabilityManifest,
+    launch: &str,
+    mounts_mcp: bool,
+) -> Result<(), ReadinessReason> {
+    manifest.verify(
+        &record.bridge_id,
+        &record.bridge_version,
+        &artifact.digest(),
+        launch,
+    )?;
+    let digest = manifest_surface_digest(manifest, record, mounts_mcp)?;
+    artifact.check_digests(record, || Ok(digest))
+}
+
+/// The surface digest a live manifest yields for the given record, or the
+/// reason it is refused.
+fn manifest_surface_digest(
+    manifest: &crate::contracts::readiness::CapabilityManifest,
+    record: &crate::contracts::readiness::ProbeRecord,
+    mounts_mcp: bool,
+) -> Result<String, ReadinessReason> {
+    let failed = ReadinessReason::AttestationFailed;
+    let surface = manifest.surface().ok_or(failed)?;
+    let mcp_probed = matches!(
+        surface.get(Source::Mcp),
+        Some(crate::contracts::readiness::SurfaceState::Probed(_))
+    );
+    // The MCP configuration of this session must agree with what the probe
+    // saw: a session that mounts MCP servers cannot reuse a record that
+    // observed none, and the reverse. The whole surface must then equal the
+    // recorded one, so a manifest that omits or adds any capability is refused.
+    if mcp_probed != mounts_mcp || surface != record.surface {
+        return Err(failed);
+    }
+    readiness::tool_surface_digest(&internal_tool_registry(), &surface)
 }
 
 /// Each alias has one result even when multiple peers share the same bridge.
@@ -2951,42 +3068,399 @@ mod preflight_tests {
                 .attested_artifact(&[PathBuf::new(), PathBuf::new()])
                 .is_err()
         );
-        // The surface digest is recomputed from the record's bridge-observed
-        // sources plus the live registry. The brain session mounts no MCP
-        // servers, so a record that observed MCP tools is refused, and a
-        // record with the same MCP shape yields a stable digest.
+        // The surface digest is recomputed from the manifest the bridge
+        // answered for the live session plus the live registry. The manifest
+        // must equal the recorded surface; anything else is refused.
         use crate::contracts::readiness::{
-            Capability, Effect, PROBE_SUITE_VERSION, ProbeRecord, Surface, SurfaceState,
+            CAPABILITY_MANIFEST_KEY, Capability, Effect, ManifestState, PROBE_SUITE_VERSION,
+            ProbeRecord, Surface, SurfaceState,
+        };
+        let states = |native: ManifestState, mcp: SurfaceState| {
+            std::collections::BTreeMap::from([
+                (Source::Native, (native, SurfaceState::Empty)),
+                (
+                    Source::Lazy,
+                    (ManifestState::Complete(vec![]), SurfaceState::Empty),
+                ),
+                (
+                    Source::Mcp,
+                    (
+                        match mcp.clone() {
+                            SurfaceState::Empty => ManifestState::Complete(vec![]),
+                            SurfaceState::Probed(tools) => ManifestState::Complete(tools),
+                            SurfaceState::NotEnumerated => ManifestState::Incomplete,
+                        },
+                        mcp,
+                    ),
+                ),
+                (
+                    Source::Plugin,
+                    (ManifestState::Complete(vec![]), SurfaceState::Empty),
+                ),
+                (
+                    Source::Delegation,
+                    (ManifestState::Complete(vec![]), SurfaceState::Empty),
+                ),
+            ])
         };
         let record = |mcp: SurfaceState| ProbeRecord {
             bridge_id: brain.preset.engine_id.into(),
             bridge_version: "0.117.1".into(),
             artifact_digest: "a".repeat(64),
             tool_surface_digest: String::new(),
-            surface: Surface::try_from(std::collections::BTreeMap::from([
-                (Source::Native, SurfaceState::Empty),
-                (Source::Lazy, SurfaceState::Empty),
-                (Source::Mcp, mcp),
-                (Source::Plugin, SurfaceState::Empty),
-                (Source::Delegation, SurfaceState::Empty),
-            ]))
+            surface: Surface::try_from(
+                states(ManifestState::Complete(vec![]), mcp)
+                    .into_iter()
+                    .map(|(source, (_, recorded))| (source, recorded))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )
             .unwrap(),
+            surface_evidence: None,
             probe_suite_version: PROBE_SUITE_VERSION.into(),
             result: "pass".into(),
             events_path: String::new(),
             events_digest: "b".repeat(64),
             evidence_digest: "c".repeat(64),
         };
+        let manifest = |native: ManifestState, mcp: SurfaceState| {
+            let sources = states(native, mcp)
+                .into_iter()
+                .map(|(source, (state, _))| (source, state))
+                .collect();
+            crate::contracts::readiness::CapabilityManifest {
+                version: crate::contracts::readiness::CAPABILITY_MANIFEST_VERSION.into(),
+                bridge_id: brain.preset.engine_id.into(),
+                bridge_version: "0.117.1".into(),
+                artifact_digest: "a".repeat(64),
+                launch_digest: "d".repeat(64),
+                sources,
+            }
+        };
+        let complete = || ManifestState::Complete(vec![]);
+        let base = record(SurfaceState::Empty);
+        // A complete manifest that equals the record yields a stable digest.
         assert_eq!(
-            brain.tool_surface(&record(SurfaceState::Empty)),
-            brain.tool_surface(&record(SurfaceState::Empty))
+            manifest_surface_digest(&manifest(complete(), SurfaceState::Empty), &base, false)
+                .unwrap(),
+            manifest_surface_digest(&manifest(complete(), SurfaceState::Empty), &base, false)
+                .unwrap()
+        );
+        // The brain session mounts no MCP servers: a record that observed MCP
+        // tools is refused, and so is a manifest that does.
+        let mcp_tool = SurfaceState::Probed(vec![Capability {
+            name: "mcp__x__y".into(),
+            effect: Effect::ReadOnly,
+        }]);
+        assert_eq!(
+            manifest_surface_digest(
+                &manifest(complete(), mcp_tool.clone()),
+                &record(mcp_tool.clone()),
+                false
+            ),
+            Err(ReadinessReason::AttestationFailed)
+        );
+        // A manifest that omits a capability the record confined is refused.
+        let native_tool = SurfaceState::Probed(vec![Capability {
+            name: "Write".into(),
+            effect: Effect::Filesystem,
+        }]);
+        let mut recorded_native = states(complete(), SurfaceState::Empty);
+        recorded_native.insert(Source::Native, (complete(), native_tool.clone()));
+        let record_native = ProbeRecord {
+            surface: Surface::try_from(
+                recorded_native
+                    .into_iter()
+                    .map(|(source, (_, recorded))| (source, recorded))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )
+            .unwrap(),
+            ..record(SurfaceState::Empty)
+        };
+        assert_eq!(
+            manifest_surface_digest(
+                &manifest(complete(), SurfaceState::Empty),
+                &record_native,
+                false
+            ),
+            Err(ReadinessReason::AttestationFailed)
+        );
+        // An `incomplete` source stays `NotEnumerated` and fails closed.
+        assert_eq!(
+            manifest_surface_digest(
+                &manifest(ManifestState::Incomplete, SurfaceState::Empty),
+                &base,
+                false
+            ),
+            Err(ReadinessReason::AttestationFailed)
+        );
+        // Identity and launch binding are checked before the surface.
+        let mut other_launch = manifest(complete(), SurfaceState::Empty);
+        other_launch.launch_digest = "e".repeat(64);
+        assert_eq!(
+            other_launch.verify(
+                &base.bridge_id,
+                &base.bridge_version,
+                &"a".repeat(64),
+                &"d".repeat(64)
+            ),
+            Err(ReadinessReason::AttestationFailed)
+        );
+        let mut other_version = manifest(complete(), SurfaceState::Empty);
+        other_version.bridge_version = "0.117.2".into();
+        assert_eq!(
+            other_version.verify(
+                &base.bridge_id,
+                &base.bridge_version,
+                &"a".repeat(64),
+                &"d".repeat(64)
+            ),
+            Err(ReadinessReason::AttestationFailed)
+        );
+        // The adapter accepts only the octog key at the right version with
+        // exactly the five sources.
+        let wire = serde_json::json!({
+            CAPABILITY_MANIFEST_KEY: manifest(complete(), SurfaceState::Empty)
+        });
+        assert!(readiness::answered_manifest(wire.as_object()).is_some());
+        let mut missing = wire.clone();
+        missing[CAPABILITY_MANIFEST_KEY]["sources"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lazy");
+        assert!(readiness::answered_manifest(missing.as_object()).is_none());
+        let mut wrong_version = wire.clone();
+        wrong_version[CAPABILITY_MANIFEST_KEY]["version"] = serde_json::json!("2");
+        assert!(readiness::answered_manifest(wrong_version.as_object()).is_none());
+        assert!(readiness::answered_manifest(None).is_none());
+        assert!(
+            readiness::answered_manifest(
+                serde_json::json!({ "claudeCode": { "options": {} }}).as_object()
+            )
+            .is_none()
+        );
+    }
+
+    /// An `Empty` claim for `mcp` or `plugin` is admitted only with evidence
+    /// whose `planted` and `by_construction` lists equal the pinned profile's
+    /// and whose observation is `ignored`, and only while the launch input
+    /// still satisfies the profile's inspectable preconditions (#116).
+    #[test]
+    fn empty_isolation_claims_need_complete_evidence_and_a_matching_launch() {
+        use crate::contracts::ports::PermissionMode;
+        use crate::contracts::readiness::{
+            IsolationObservation, PROBE_SUITE_VERSION, ProbeRecord, Source, SourceIsolation,
+            Surface, SurfaceEvidence, SurfaceState,
+        };
+        let directory =
+            AgentDirectory::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/polly"))
+                .unwrap();
+        let brain = RunSession::compile(&directory.spec, SessionRole::Brain).unwrap();
+        let profile = IsolationProfile::for_engine(brain.preset.engine_id).unwrap();
+        let workdir = tempfile::tempdir().unwrap();
+        let options = SessionOptions {
+            role: SessionRole::Brain,
+            permission_mode: PermissionMode::Default,
+            workdir: workdir.path().to_str().unwrap().to_owned(),
+            ..SessionOptions::default()
+        };
+        let launch = AcpEngineConfig::new("node", workdir.path());
+        let record = |surface_evidence: Option<SurfaceEvidence>| ProbeRecord {
+            bridge_id: brain.preset.engine_id.into(),
+            bridge_version: "0.117.1".into(),
+            artifact_digest: "a".repeat(64),
+            tool_surface_digest: String::new(),
+            surface: Surface::try_from(std::collections::BTreeMap::from([
+                (Source::Native, SurfaceState::NotEnumerated),
+                (Source::Lazy, SurfaceState::NotEnumerated),
+                (Source::Mcp, SurfaceState::Empty),
+                (Source::Plugin, SurfaceState::Empty),
+                (Source::Delegation, SurfaceState::NotEnumerated),
+            ]))
+            .unwrap(),
+            surface_evidence,
+            probe_suite_version: PROBE_SUITE_VERSION.into(),
+            result: "blocked".into(),
+            events_path: String::new(),
+            events_digest: "b".repeat(64),
+            evidence_digest: "c".repeat(64),
+        };
+        let strings = |locations: Vec<&'static str>| -> Vec<String> {
+            locations.iter().map(|s| s.to_string()).collect()
+        };
+        // The observation a profile-shaped record must carry: `Ignored`
+        // when something was planted, `ConstructionOnly` when nothing was.
+        let shaped = |profile: &IsolationProfile, source: Source| {
+            if profile.planted(source).is_empty() {
+                IsolationObservation::ConstructionOnly
+            } else {
+                IsolationObservation::Ignored
+            }
+        };
+        let evidence = |observation: IsolationObservation,
+                        planted: Vec<&'static str>,
+                        by_construction: Vec<&'static str>| {
+            SurfaceEvidence::try_from(std::collections::BTreeMap::from([
+                (
+                    Source::Mcp,
+                    SourceIsolation {
+                        planted: strings(planted.clone()),
+                        by_construction: strings(by_construction.clone()),
+                        observation,
+                    },
+                ),
+                (
+                    Source::Plugin,
+                    SourceIsolation {
+                        planted: strings(profile.planted(Source::Plugin)),
+                        by_construction: strings(profile.by_construction(Source::Plugin)),
+                        observation: shaped(profile, Source::Plugin),
+                    },
+                ),
+            ]))
+            .unwrap()
+        };
+        let complete = || {
+            evidence(
+                IsolationObservation::Ignored,
+                profile.planted(Source::Mcp),
+                profile.by_construction(Source::Mcp),
+            )
+        };
+        let failed = Err(ReadinessReason::AttestationFailed);
+        let claims =
+            |record: &ProbeRecord| brain.verify_isolation_claims(&launch, &options, record);
+        // Complete evidence and a matching launch pass; the check is about
+        // the isolation claims only, so the record may still be `blocked`.
+        claims(&record(Some(complete()))).unwrap();
+        // No block, not run, a dropped planted location, a dropped
+        // construction-guaranteed one, or a construction entry passed off
+        // as observed: all refused.
+        assert_eq!(claims(&record(None)), failed);
+        assert_eq!(
+            claims(&record(Some(evidence(
+                IsolationObservation::NotRun,
+                profile.planted(Source::Mcp),
+                profile.by_construction(Source::Mcp),
+            )))),
+            failed
+        );
+        let mut dropped = profile.planted(Source::Mcp);
+        dropped.pop();
+        assert_eq!(
+            claims(&record(Some(evidence(
+                IsolationObservation::Ignored,
+                dropped,
+                profile.by_construction(Source::Mcp),
+            )))),
+            failed
         );
         assert_eq!(
-            brain.tool_surface(&record(SurfaceState::Probed(vec![Capability {
-                name: "mcp__x__y".into(),
-                effect: Effect::ReadOnly,
-            }]))),
-            Err(ReadinessReason::AttestationFailed)
+            claims(&record(Some(evidence(
+                IsolationObservation::Ignored,
+                profile.planted(Source::Mcp),
+                Vec::new(),
+            )))),
+            failed
+        );
+        let mut disguised = profile.planted(Source::Mcp);
+        disguised.extend(profile.by_construction(Source::Mcp));
+        assert_eq!(
+            claims(&record(Some(evidence(
+                IsolationObservation::Ignored,
+                disguised,
+                Vec::new(),
+            )))),
+            failed
+        );
+        // The same evidence no longer holds once the launch drifts: another
+        // mode drops the metadata, a mount breaks `NoDirectMcpMounts`, and a
+        // project configuration in the cwd breaks `NoProjectBridgeConfig`.
+        let mut other_mode = options.clone();
+        other_mode.permission_mode = PermissionMode::WorkspaceWrite;
+        let bound = record(Some(complete()));
+        assert_eq!(
+            brain.verify_isolation_claims(&launch, &other_mode, &bound),
+            failed
+        );
+        let mut mounts = options.clone();
+        mounts.mcp_servers = vec![crate::contracts::ports::DirectMcpServer {
+            name: "fs".into(),
+            command: "/bin/fs-mcp".into(),
+            args: vec![],
+            access: crate::contracts::ports::DirectMcpAccess::ReadOnlyLocal,
+        }];
+        assert_eq!(
+            brain.verify_isolation_claims(&launch, &mounts, &bound),
+            failed
+        );
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join(".claude")).unwrap();
+        let mut in_project = options.clone();
+        in_project.workdir = project.path().to_str().unwrap().to_owned();
+        assert_eq!(
+            brain.verify_isolation_claims(&launch, &in_project, &bound),
+            failed
+        );
+        // Codex has no plugin mechanism: the Claude profile's plugin block
+        // is refused for it, and the Claude `mcp` evidence is refused for
+        // codex because its project layer is covered by construction, so
+        // nothing is planted and the project location is missing from the
+        // observed list.
+        let codex = RunSession::compile(&directory.peers["codex"], SessionRole::Worker).unwrap();
+        let codex_profile = IsolationProfile::for_engine(codex.preset.engine_id).unwrap();
+        assert!(!codex_profile.has_source(Source::Plugin));
+        assert!(codex_profile.planted(Source::Mcp).is_empty());
+        assert!(
+            codex_profile
+                .by_construction(Source::Mcp)
+                .contains(&"project:.codex/config.toml#mcp_servers")
+        );
+        // Codex has no plugin entry at all, so only `mcp` is claimed for it.
+        let codex_evidence = SurfaceEvidence::try_from(std::collections::BTreeMap::from([(
+            Source::Mcp,
+            SourceIsolation {
+                planted: strings(codex_profile.planted(Source::Mcp)),
+                by_construction: strings(codex_profile.by_construction(Source::Mcp)),
+                observation: shaped(codex_profile, Source::Mcp),
+            },
+        )]))
+        .unwrap();
+        let mut codex_only = record(Some(codex_evidence.clone()));
+        codex_only.bridge_id = codex.preset.engine_id.into();
+        codex_only.surface_evidence = Some(codex_evidence.clone());
+        let codex_launch = AcpEngineConfig::new("node", workdir.path());
+        // Construction-only coverage is admitted for codex (nothing is
+        // planted) only as `construction_only`: the same lists claiming
+        // `Ignored` are refused, since there was nothing to observe, and
+        // the Claude-shaped evidence is refused for it as well.
+        codex
+            .verify_isolation_claims(&codex_launch, &options, &codex_only)
+            .unwrap();
+        let mut claimed_ignored = codex_only.clone();
+        claimed_ignored.surface_evidence = Some(codex_evidence.with(
+            Source::Mcp,
+            SourceIsolation {
+                planted: strings(codex_profile.planted(Source::Mcp)),
+                by_construction: strings(codex_profile.by_construction(Source::Mcp)),
+                observation: IsolationObservation::Ignored,
+            },
+        ));
+        assert_eq!(
+            codex.verify_isolation_claims(&codex_launch, &options, &claimed_ignored),
+            failed
+        );
+        let mut claude_shaped = codex_only.clone();
+        claude_shaped.surface_evidence = Some(codex_evidence.with(
+            Source::Mcp,
+            SourceIsolation {
+                planted: strings(profile.planted(Source::Mcp)),
+                by_construction: strings(codex_profile.by_construction(Source::Mcp)),
+                observation: IsolationObservation::Ignored,
+            },
+        ));
+        assert_eq!(
+            codex.verify_isolation_claims(&codex_launch, &options, &claude_shaped),
+            failed
         );
     }
 

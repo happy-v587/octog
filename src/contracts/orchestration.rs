@@ -101,6 +101,25 @@ pub struct CreateChildRequest {
     pub timestamp_millis: u64,
 }
 
+/// Inputs to a dispatch. Only the repository can issue its identity and fence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchRequest {
+    /// Parent Task and owner of the operation.
+    pub parent_task_id: TaskId,
+    /// Parent Attempt that owns the dispatch.
+    pub parent_attempt_id: AttemptId,
+    /// Child Task to reserve.
+    pub child_task_id: TaskId,
+    /// Session the child runs in.
+    pub session_id: String,
+    /// Engine the child runs on.
+    pub engine_id: String,
+    /// Dispatch limit of the parent Attempt.
+    pub quota_limit: u32,
+    /// Observation time only. It does not order dispatches.
+    pub timestamp_millis: u64,
+}
+
 /// Dispatch record committed before the worker starts (RFC §2.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchRecord {
@@ -116,7 +135,7 @@ pub struct DispatchRecord {
     pub session_id: String,
     /// Engine the child runs on.
     pub engine_id: String,
-    /// Strictly increasing per child; data-plane writes must present a token `>=` this one.
+    /// Strictly increasing per child. Data-plane writes must match the current token.
     pub fencing_token: u64,
     /// Per-parent causal sequence of this dispatch.
     pub seq: u64,
@@ -208,13 +227,11 @@ pub trait SubTaskRepository: Send + Sync {
 
     /// Reserves a dispatch: `operations(Executing)` + the dispatch mapping + the per-parent
     /// sequence commit in one `BEGIN IMMEDIATE` transaction, before the worker starts.
+    /// Allocate the next per-child fence and operation ID in that transaction.
+    /// A live Attempt or an exhausted fence must prevent a new launch.
     async fn reserve_dispatch(
         &self,
-        dispatch: DispatchRecord,
-        session_id: String,
-        engine_id: String,
-        quota_limit: u32,
-        timestamp_millis: u64,
+        request: DispatchRequest,
     ) -> Result<DispatchReservation, DispatchRefusal>;
 
     /// The newest dispatch of one child Task, or `None` when it was never dispatched.
@@ -254,6 +271,8 @@ pub trait SubTaskRepository: Send + Sync {
     /// Fenced like [SubTaskRepository::complete_dispatch]: the token must be the current
     /// one and the operation must still be Executing; after restart reconciliation moved the
     /// operation to Unknown, a late worker cannot overwrite the recorded evidence.
+    /// Within a dispatch, reject older observations and incompatible writes for
+    /// the same millisecond. Repeating an identical observation is idempotent.
     async fn record_worker_evidence(
         &self,
         operation_id: &OperationId,
@@ -980,6 +999,12 @@ pub trait ProcessStopEvidence: Send + Sync {
         &self,
         child_task_id: &TaskId,
     ) -> Result<Option<ProcessEvidence>, StorageError>;
+
+    /// Probes exactly the identities in this snapshot, without reloading the child.
+    /// An adapter unable to probe a fixed snapshot cannot authorize cancellation.
+    async fn probe_snapshot(&self, _snapshot: &ProcessEvidence) -> StopVerdictReason {
+        StopVerdictReason::ProbeFault
+    }
 
     /// Probes the live process table: confirmed only when every `(pid, start identity)` pair
     /// of the recorded tree is gone. A reused PID does not count as stopped.

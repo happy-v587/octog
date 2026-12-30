@@ -14,9 +14,9 @@ use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use octog::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
 use octog::contracts::orchestration::{
     AgentInbox, CreateChildOutcome, CreateChildRefusal, CreateChildRequest, DeliveryOutcome,
-    DispatchRecord, DispatchRefusal, InboxDelivery, InboxKind, ParentWait, ParentWaitRepository,
-    ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose, StopVerdict, StopVerdictReason,
-    SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome,
+    DispatchRefusal, DispatchRequest, FencedWrite, InboxDelivery, InboxKind, ParentWait,
+    ParentWaitRepository, ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose, StopVerdict,
+    StopVerdictReason, SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome,
 };
 use octog::contracts::ports::{CreateTaskRequest, TaskRepository};
 use sqlx::SqlitePool;
@@ -89,13 +89,13 @@ fn lineage(child: &str, parent: &str, attempt: &str, title: &str, agent: &str) -
     }
 }
 
-fn evidence(operation: &str, pid: u32, start: &str, tree: &str) -> ProcessEvidence {
+fn evidence(operation: &str, pid: u32, start: &str, tree: &str, at: u64) -> ProcessEvidence {
     ProcessEvidence {
         operation_id: OperationId::new(operation),
         pid,
         process_start: start.to_string(),
         tree_snapshot: tree.to_string(),
-        recorded_at_millis: 1,
+        recorded_at_millis: at,
     }
 }
 
@@ -144,7 +144,14 @@ async fn c18_stop_evidence_verdict_mapping() {
     let repo = SqliteSubTaskRepository::new(pool.clone());
     let child = TaskId::new("child-c18");
 
-    // No recorded spawn: nothing was started, so nothing can be alive.
+    let record = async |snapshot: ProcessEvidence| {
+        assert_eq!(
+            repo.record_worker_evidence(&op, 1, snapshot).await.unwrap(),
+            FencedWrite::Committed
+        );
+    };
+
+    // The standalone probe has no spawn record to check.
     assert_eq!(
         evidence_store.verdict_reason(&child).await.unwrap(),
         StopVerdictReason::TreeGone
@@ -155,9 +162,7 @@ async fn c18_stop_evidence_verdict_mapping() {
     );
 
     // Root gone, descendant gone: whole tree confirmed.
-    repo.record_worker_evidence(&op, 1, evidence("op", 10, "root-start", "[]"))
-        .await
-        .expect("record root");
+    record(evidence("op", 10, "root-start", "[]", 1)).await;
     assert_eq!(
         evidence_store.verdict_reason(&child).await.unwrap(),
         StopVerdictReason::TreeGone
@@ -166,13 +171,14 @@ async fn c18_stop_evidence_verdict_mapping() {
     // A descendant alive with its recorded identity: first alive PID is reported.
     let alive =
         SqliteProcessStopEvidence::new(pool.clone(), probe(&[("op", 11, "descendant-start")]));
-    repo.record_worker_evidence(
-        &op,
-        1,
-        evidence("op", 10, "root-start", "[[11,\"descendant-start\"]]"),
-    )
-    .await
-    .expect("record tree");
+    record(evidence(
+        "op",
+        10,
+        "root-start",
+        "[[11,\"descendant-start\"]]",
+        2,
+    ))
+    .await;
     assert_eq!(
         alive.verdict_reason(&child).await.unwrap(),
         StopVerdictReason::TrackedProcessAlive { pid: 11 }
@@ -180,9 +186,7 @@ async fn c18_stop_evidence_verdict_mapping() {
     assert_eq!(alive.is_stopped(&child).await.unwrap(), StopVerdict::Alive);
 
     // Empty recorded identity: the worker died before its handle was recorded.
-    repo.record_worker_evidence(&op, 1, evidence("op", 10, "", "[]"))
-        .await
-        .expect("record empty identity");
+    record(evidence("op", 10, "", "[]", 3)).await;
     assert_eq!(
         evidence_store.verdict_reason(&child).await.unwrap(),
         StopVerdictReason::NoIdentity
@@ -194,9 +198,7 @@ async fn c18_stop_evidence_verdict_mapping() {
 
     // Probe fault: the tree state is unknown and never confirmed.
     let fault = SqliteProcessStopEvidence::new(pool.clone(), faulting_probe());
-    repo.record_worker_evidence(&op, 1, evidence("op", 10, "root-start", "[]"))
-        .await
-        .expect("record fault");
+    record(evidence("op", 10, "root-start", "[]", 4)).await;
     assert_eq!(
         fault.verdict_reason(&child).await.unwrap(),
         StopVerdictReason::ProbeFault
@@ -204,6 +206,18 @@ async fn c18_stop_evidence_verdict_mapping() {
     assert_eq!(
         fault.is_stopped(&child).await.unwrap(),
         StopVerdict::Unconfirmed
+    );
+
+    // Unreadable descendants must never be treated as an empty tree.
+    record(evidence("op", 10, "root-start", "invalid", 5)).await;
+    assert_eq!(
+        evidence_store.verdict_reason(&child).await.unwrap(),
+        StopVerdictReason::ProbeFault
+    );
+    record(evidence("op", 10, "root-start", r#"[[11,""]]"#, 6)).await;
+    assert_eq!(
+        evidence_store.verdict_reason(&child).await.unwrap(),
+        StopVerdictReason::NoIdentity
     );
 }
 
@@ -762,33 +776,28 @@ async fn c02_dispatch_commits_executing_and_mapping_before_start() {
     seed_task(&pool, "child", "queued").await;
     seed_attempt(&pool, "child", "child-att", true).await;
     let reservation = repo
-        .reserve_dispatch(
-            DispatchRecord {
-                operation_id: OperationId::new("op-1"),
-                parent_task_id: TaskId::new("parent"),
-                parent_attempt_id: AttemptId::new("att"),
-                child_task_id: TaskId::new("child"),
-                session_id: "session-child-att".to_string(),
-                engine_id: "acp:pi".to_string(),
-                fencing_token: 1,
-                seq: 0,
-            },
-            "session-child-att".to_string(),
-            "acp:pi".to_string(),
-            6,
-            1,
-        )
+        .reserve_dispatch(DispatchRequest {
+            parent_task_id: TaskId::new("parent"),
+            parent_attempt_id: AttemptId::new("att"),
+            child_task_id: TaskId::new("child"),
+            session_id: "session-child-att".to_string(),
+            engine_id: "acp:pi".to_string(),
+            quota_limit: 6,
+            timestamp_millis: 1,
+        })
         .await
         .expect("reserve dispatch");
     assert_eq!(reservation.dispatch.seq, 1);
-    let operation_status: String =
-        sqlx::query_scalar("SELECT status FROM operations WHERE id = 'op-1'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    assert_eq!(reservation.dispatch.fencing_token, 1);
+    let operation = &reservation.dispatch.operation_id;
+    let operation_status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id = ?")
+        .bind(operation.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(operation_status, "Executing");
     let mapped = repo
-        .dispatch_by_operation(&OperationId::new("op-1"))
+        .dispatch_by_operation(operation)
         .await
         .unwrap()
         .expect("mapping row");
@@ -806,22 +815,15 @@ async fn c08_live_previous_attempt_is_busy() {
     seed_task(&pool, "child", "running").await;
     seed_attempt(&pool, "child", "child-att", false).await;
     let refused = repo
-        .reserve_dispatch(
-            DispatchRecord {
-                operation_id: OperationId::new("op-busy"),
-                parent_task_id: TaskId::new("parent"),
-                parent_attempt_id: AttemptId::new("att"),
-                child_task_id: TaskId::new("child"),
-                session_id: "s".to_string(),
-                engine_id: "acp:pi".to_string(),
-                fencing_token: 1,
-                seq: 0,
-            },
-            "s".to_string(),
-            "acp:pi".to_string(),
-            6,
-            1,
-        )
+        .reserve_dispatch(DispatchRequest {
+            parent_task_id: TaskId::new("parent"),
+            parent_attempt_id: AttemptId::new("att"),
+            child_task_id: TaskId::new("child"),
+            session_id: "s".to_string(),
+            engine_id: "acp:pi".to_string(),
+            quota_limit: 6,
+            timestamp_millis: 1,
+        })
         .await;
     assert!(
         matches!(refused, Err(DispatchRefusal::Busy { .. })),
