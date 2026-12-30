@@ -743,14 +743,14 @@ async fn f06_nonzero_worker_exit_fails_the_child_and_wakes_the_parent() {
 async fn f07_exited_worker_completes_while_another_worker_hangs() {
     let fx = fixture(vec![
         Reply::RawSse(
-            concat!(
+            [
                 r#"data: {"choices":[{"delta":{"tool_calls":["#,
                 r#"{"index":0,"id":"c1","function":{"name":"sys_session_send","arguments":"{\"agent\":\"worker\",\"title\":\"hanging-worker\",\"message\":\"look\",\"purpose\":\"explore\"}"},"#,
                 r#"{"index":1,"id":"c2","function":{"name":"sys_session_send","arguments":"{\"agent\":\"worker\",\"title\":\"exiting-worker\",\"message\":\"look\",\"purpose\":\"explore\"}"},"#,
                 r#"]}],"finish_reason":"tool_calls"}}"#,
-                "\n\ndata: [DONE]\n\n"
-            )
-            .to_string(),
+                "\n\ndata: [DONE]\n\n",
+            ]
+            .concat(),
         ),
         Reply::Sse(vec![text("dispatched")]),
         Reply::Sse(vec![text("exiting worker summarized")]),
