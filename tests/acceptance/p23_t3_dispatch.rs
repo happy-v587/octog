@@ -83,9 +83,38 @@ fn local_exiting_launcher(
     )
 }
 
-/// Launches the dictionary-first hanging child and an exiting worker second. The launcher itself
-/// reports their exits, so the test isolates the observer fan-out from real-process timing.
-struct MixedExitLauncher(std::sync::Mutex<usize>);
+/// What one scripted worker does when asked to wait.
+#[derive(Clone, Copy)]
+enum ScriptedExit {
+    /// Exits at once with a non-zero status.
+    Fail,
+    /// Stays alive until the launcher's release signal or cancellation.
+    Hang,
+}
+
+/// Launches one scripted worker per entry, in launch order, and reports their exits itself,
+/// so tests isolate the observer fan-out from real-process timing. Every `Hang` worker is
+/// released together by [`Self::release_hanging`].
+struct MixedExitLauncher {
+    scripts: std::sync::Mutex<std::collections::VecDeque<ScriptedExit>>,
+    /// The exit status every `Hang` worker reports once released.
+    release: tokio::sync::watch::Sender<Option<bool>>,
+}
+
+impl MixedExitLauncher {
+    fn new(scripts: &[ScriptedExit]) -> Arc<Self> {
+        let (release, _) = tokio::sync::watch::channel(None);
+        Arc::new(Self {
+            scripts: std::sync::Mutex::new(scripts.iter().copied().collect()),
+            release,
+        })
+    }
+
+    /// Releases every hanging worker with the given exit status.
+    fn release_hanging(&self, success: bool) {
+        self.release.send_replace(Some(success));
+    }
+}
 
 #[async_trait::async_trait]
 impl WorkerLauncher for MixedExitLauncher {
@@ -111,16 +140,19 @@ impl WorkerLauncher for MixedExitLauncher {
         _command: &LaunchCommand,
         workdir: &str,
     ) -> Result<LaunchedWorker, octog::contracts::errors::StorageError> {
-        let index = {
-            let mut next = self.0.lock().expect("launcher index");
-            let index = *next;
-            *next += 1;
-            index
-        };
+        let script = self
+            .scripts
+            .lock()
+            .expect("scripts")
+            .pop_front()
+            .expect("one script per launched worker");
         let _ = workdir;
         Ok(LaunchedWorker {
-            pid: index as u32 + 1,
-            process_start: if index == 0 { "hang" } else { "exit" }.to_string(),
+            pid: 1,
+            process_start: match script {
+                ScriptedExit::Fail => "fail".to_string(),
+                ScriptedExit::Hang => "hang".to_string(),
+            },
         })
     }
 
@@ -139,13 +171,21 @@ impl WorkerLauncher for MixedExitLauncher {
         Option<octog::contracts::orchestration::WorkerExit>,
         octog::contracts::errors::StorageError,
     > {
-        if worker.process_start == "exit" {
-            return Ok(Some(octog::contracts::orchestration::WorkerExit {
+        match worker.process_start.as_str() {
+            "fail" => Ok(Some(octog::contracts::orchestration::WorkerExit {
                 success: false,
-            }));
+            })),
+            _ => {
+                let mut released = self.release.subscribe();
+                tokio::select! {
+                    changed = released.changed() => {
+                        let success = changed.is_ok() && *released.borrow() == Some(true);
+                        Ok(Some(octog::contracts::orchestration::WorkerExit { success }))
+                    }
+                    () = cancellation.cancelled() => Ok(None),
+                }
+            }
         }
-        cancellation.cancelled().await;
-        Ok(None)
     }
 }
 
@@ -327,12 +367,14 @@ async fn root_id(fx: &Fixture) -> Option<String> {
     .expect("root task")
 }
 
-async fn exited_child(fx: &Fixture, root: &str) -> Option<String> {
+/// The children of the most recent root, in launch order.
+async fn children_of(fx: &Fixture) -> Vec<String> {
     sqlx::query_scalar(
-        "SELECT task_id FROM subtasks WHERE parent_task_id = ? AND title = 'exiting-worker'",
+        "SELECT task_id FROM subtasks WHERE parent_task_id = ?
+         ORDER BY created_at_millis, title",
     )
-    .bind(root)
-    .fetch_optional(&fx.pool)
+    .bind(root_id(fx).await.expect("root task"))
+    .fetch_all(&fx.pool)
     .await
     .expect("exiting child")
 }
@@ -570,6 +612,67 @@ async fn r06_root_wait_deadline_times_out_without_a_watchdog() {
         .await,
         1,
         "the timeout records one terminal wake for the parked attempt"
+    );
+}
+
+/// Deadline boundary (#128): when the root's own wait deadline expires, the parked root
+/// goes to `NeedsHumanCheck`, and a worker that is still live must still be reconciled
+/// when it later exits instead of being orphaned by the cancelled observer.
+#[tokio::test]
+async fn r06b_timed_out_root_does_not_orphan_a_live_worker() {
+    let fx = fixture_with_root(
+        vec![
+            Reply::Sse(vec![tool_call(
+                "c1",
+                tool_names::SESSION_SEND,
+                r#"{"agent":"worker","title":"explore-ci-flake","message":"look","purpose":"explore"}"#,
+            )]),
+            Reply::Sse(vec![text("dispatched")]),
+        ],
+        ROOT_SHORT_TIMEOUT_YAML,
+    )
+    .await;
+    let launcher = MixedExitLauncher::new(&[ScriptedExit::Hang]);
+    let composition = compose_two_children(&fx, Arc::clone(&launcher)).await;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_root(
+            &composition,
+            brain_options(),
+            "locate sample_total",
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("the deadline ends the run")
+    .expect("run");
+    let RunOutcome::Blocked { task_id, reason } = outcome else {
+        panic!("an uncompleted child is reported as blocked: {outcome:?}");
+    };
+    assert_eq!(reason, "root wait timed out");
+    assert_eq!(
+        status(&fx, task_id.as_str()).await,
+        TaskStatus::NeedsHumanCheck
+    );
+    let child = children_of(&fx).await.remove(0);
+    launcher.release_hanging(false);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while status(&fx, &child).await != TaskStatus::Failed {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the live worker is still reconciled after the root timed out");
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM operations o JOIN dispatches d ON d.operation_id = o.id
+             WHERE d.child_task_id = ? AND o.status = 'Failed'",
+            &child
+        )
+        .await,
+        1,
+        "the dispatch is fenced instead of being left Executing"
     );
 }
 
@@ -823,28 +926,71 @@ async fn f06_nonzero_worker_exit_fails_the_child_and_wakes_the_parent() {
     );
 }
 
-/// F-07: one hanging worker must not stop another exited worker from being fenced.
-#[tokio::test]
-async fn f07_exited_worker_completes_while_another_worker_hangs() {
-    let fx = fixture(vec![
-        Reply::RawSse(
-            format!(
-                "data: {}\n\ndata: [DONE]\n\n",
-                serde_json::json!({
-                    "choices": [{
-                        "delta": { "tool_calls": [
-                            {"index":0,"id":"c1","function":{"name":tool_names::SESSION_SEND,"arguments":r#"{"agent":"worker","title":"a-hanging-worker","message":"look","purpose":"explore"}"#}},
-                            {"index":1,"id":"c2","function":{"name":tool_names::SESSION_SEND,"arguments":r#"{"agent":"worker","title":"exiting-worker","message":"look","purpose":"explore"}"#}},
-                        ]},
-                        "finish_reason": "tool_calls"
-                    }]
-                })
-            ),
-        ),
+/// What one two-child test asserts while `run_root` is concurrently polled.
+struct TwoChildState {
+    root: String,
+    children: Vec<String>,
+    failed_inbox: i64,
+    completed_inbox: i64,
+    executing_dispatches: i64,
+    root_status: TaskStatus,
+}
+
+async fn two_child_state(fx: &Fixture) -> Option<TwoChildState> {
+    let root = root_id(fx).await?;
+    let children = children_of(fx).await;
+    if children.len() != 2 {
+        return None;
+    }
+    Some(TwoChildState {
+        root_status: status(fx, &root).await,
+        failed_inbox: scalar_of(
+            fx,
+            "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id = ? AND kind = 'failed'",
+            &root,
+        )
+        .await,
+        completed_inbox: scalar_of(
+            fx,
+            "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id = ? AND kind = 'completed'",
+            &root,
+        )
+        .await,
+        executing_dispatches: scalar(
+            fx,
+            "SELECT COUNT(*) FROM operations o JOIN dispatches d ON d.operation_id = o.id
+             WHERE o.status = 'Executing'",
+        )
+        .await,
+        root,
+        children,
+    })
+}
+
+/// Fixture replies for a run that dispatches two children and then summarizes.
+fn two_child_replies() -> Vec<Reply> {
+    vec![
+        Reply::RawSse(format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            serde_json::json!({
+                "choices": [{
+                    "delta": { "tool_calls": [
+                        {"index":0,"id":"c1","function":{"name":tool_names::SESSION_SEND,"arguments":r#"{"agent":"worker","title":"a-first-worker","message":"look","purpose":"explore"}"#}},
+                        {"index":1,"id":"c2","function":{"name":tool_names::SESSION_SEND,"arguments":r#"{"agent":"worker","title":"b-second-worker","message":"look","purpose":"explore"}"#}},
+                    ]},
+                    "finish_reason": "tool_calls"
+                }]
+            })
+        )),
         Reply::Sse(vec![text("dispatched")]),
-        Reply::Sse(vec![text("exiting worker summarized")]),
-    ])
-    .await;
+        Reply::Sse(vec![text("two children summarized")]),
+    ]
+}
+
+async fn compose_two_children(
+    fx: &Fixture,
+    launcher: Arc<MixedExitLauncher>,
+) -> octog::bootstrap::Composition {
     let harnesses =
         octog::runtime::orchestration::Harnesses::Run(std::collections::BTreeMap::from([
             (
@@ -856,13 +1002,19 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
                 octog::contracts::harness::ReadinessStatus::Ready,
             ),
         ]));
-    let (composition, _publisher) = build_persistent_for_run(
-        &fx.config,
-        harnesses,
-        Some(Arc::new(MixedExitLauncher(0.into()))),
-    )
-    .await
-    .expect("composition");
+    let (composition, _publisher) = build_persistent_for_run(&fx.config, harnesses, Some(launcher))
+        .await
+        .expect("composition");
+    composition
+}
+
+/// F-07: one hanging worker must not stop another exited worker from being fenced.
+/// F-08: the failed child must not wake the root while its sibling is still executing.
+#[tokio::test]
+async fn f07_f08_failed_worker_is_fenced_but_does_not_wake_a_root_with_a_running_sibling() {
+    let fx = fixture(two_child_replies()).await;
+    let launcher = MixedExitLauncher::new(&[ScriptedExit::Hang, ScriptedExit::Fail]);
+    let composition = compose_two_children(&fx, launcher).await;
     let cancellation = CancellationToken::new();
     let mut run = std::pin::pin!(run_root(
         &composition,
@@ -870,64 +1022,154 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
         "locate sample_total",
         cancellation.clone(),
     ));
-    let observed = async {
+    let parked = async {
         loop {
-            let Some(root) = root_id(&fx).await else {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                continue;
-            };
-            let Some(exited) = exited_child(&fx, &root).await else {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                continue;
-            };
-            if status(&fx, &exited).await == TaskStatus::Failed
-                && scalar_of(
-                    &fx,
-                    "SELECT COUNT(*) FROM operations o JOIN dispatches d ON d.operation_id = o.id
-                     WHERE d.child_task_id != ? AND o.status = 'Executing'",
-                    &exited,
-                )
-                .await
-                    == 1
+            if let Some(state) = two_child_state(&fx).await
+                && state.failed_inbox == 1
+                && state.root_status == TaskStatus::WaitingChildren
             {
-                break (root, exited);
+                break state;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
     let deadline = tokio::time::sleep(Duration::from_secs(3));
-    let (root, exited) = tokio::select! {
-        outcome = &mut run => panic!("the hanging worker must keep the run parked: {outcome:?}"),
-        observed = observed => observed,
-        () = deadline => {
-            panic!("the exited worker was not fenced while the root waited on the hanging worker")
-        }
+    let state = tokio::select! {
+        outcome = &mut run => panic!("the run must stay parked while a worker hangs: {outcome:?}"),
+        state = parked => state,
+        () = deadline => panic!("the failed worker was not recorded while the root stayed parked"),
     };
+    let failed = &state.children[1];
+    assert_eq!(status(&fx, failed).await, TaskStatus::Failed);
     assert_eq!(
         scalar_of(
             &fx,
             "SELECT COUNT(*) FROM operations o JOIN dispatches d ON d.operation_id = o.id
              WHERE d.child_task_id = ? AND o.status = 'Failed'",
-            &exited
+            failed
         )
         .await,
         1,
-        "the exited worker is fenced before the hanging worker completes"
+        "the failed worker is fenced while its sibling hangs"
+    );
+    assert_eq!(
+        state.executing_dispatches, 1,
+        "the hanging sibling keeps its executing dispatch"
+    );
+    assert_eq!(state.completed_inbox, 0);
+    cancellation.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(3), run).await;
+    assert!(
+        outcome.is_ok(),
+        "run_root returns after cancellation: {outcome:?}"
+    );
+}
+
+/// F-08: once the last sibling settles, the root wakes, reads both results and completes.
+#[tokio::test]
+async fn f08_root_wakes_when_the_last_sibling_completes_after_a_failure() {
+    let fx = fixture(two_child_replies()).await;
+    let launcher = MixedExitLauncher::new(&[ScriptedExit::Hang, ScriptedExit::Fail]);
+    let composition = compose_two_children(&fx, Arc::clone(&launcher)).await;
+    let mut run = std::pin::pin!(run_root(
+        &composition,
+        brain_options(),
+        "locate sample_total",
+        CancellationToken::new(),
+    ));
+    let both_terminal = async {
+        loop {
+            if let Some(state) = two_child_state(&fx).await
+                && status(&fx, &state.children[1]).await == TaskStatus::Failed
+                && state.root_status == TaskStatus::WaitingChildren
+            {
+                launcher.release_hanging(true);
+                break state;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let state = tokio::select! {
+        outcome = &mut run => panic!("the root woke before the hanging sibling settled: {outcome:?}"),
+        state = both_terminal => state,
+        () = tokio::time::sleep(Duration::from_secs(3)) => panic!("the failed child was not recorded"),
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(3), run)
+        .await
+        .expect("the released sibling completes and wakes the root");
+    let RunOutcome::Completed { summary, task_id } = outcome.expect("run") else {
+        panic!("the root completes after every child is terminal");
+    };
+    assert_eq!(task_id.as_str(), state.root);
+    assert_eq!(summary, "two children summarized");
+    assert_eq!(status(&fx, &state.children[0]).await, TaskStatus::Completed);
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id = ? AND kind = 'completed'",
+            &state.root
+        )
+        .await,
+        1
     );
     assert_eq!(
         scalar_of(
             &fx,
             "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id = ? AND kind = 'failed'",
-            &root
+            &state.root
         )
         .await,
-        1,
-        "only the exited worker notified the parent"
+        1
     );
-    cancellation.cancel();
-    let outcome = tokio::time::timeout(Duration::from_secs(3), run).await;
-    assert!(
-        outcome.is_ok(),
-        "run_root returns after the exited worker is fenced: {outcome:?}"
+}
+/// F-08: two failures are both recorded before the root wakes.
+#[tokio::test]
+async fn f08_root_wakes_when_every_sibling_failed() {
+    let fx = fixture(two_child_replies()).await;
+    let launcher = MixedExitLauncher::new(&[ScriptedExit::Hang, ScriptedExit::Fail]);
+    let composition = compose_two_children(&fx, Arc::clone(&launcher)).await;
+    let mut run = std::pin::pin!(run_root(
+        &composition,
+        brain_options(),
+        "locate sample_total",
+        CancellationToken::new(),
+    ));
+    let first_failure = async {
+        loop {
+            if let Some(state) = two_child_state(&fx).await
+                && state.failed_inbox == 1
+                && state.root_status == TaskStatus::WaitingChildren
+            {
+                break state;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let state = tokio::select! {
+        outcome = &mut run => panic!("the root woke before the second failure: {outcome:?}"),
+        state = first_failure => state,
+        () = tokio::time::sleep(Duration::from_secs(3)) => panic!("the first failure was not recorded"),
+    };
+    assert_eq!(state.root_status, TaskStatus::WaitingChildren);
+    assert_eq!(status(&fx, &state.children[1]).await, TaskStatus::Failed);
+    launcher.release_hanging(false);
+    let outcome = tokio::time::timeout(Duration::from_secs(3), run)
+        .await
+        .expect("the second failure wakes the root");
+    let RunOutcome::Completed { summary, task_id } = outcome.expect("run") else {
+        panic!("the root completes after every child is terminal");
+    };
+    assert_eq!(task_id.as_str(), state.root);
+    assert_eq!(summary, "two children summarized");
+    assert_eq!(status(&fx, &state.children[0]).await, TaskStatus::Failed);
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id = ? AND kind = 'failed'",
+            &state.root
+        )
+        .await,
+        2,
+        "both failures are recorded before the summary turn"
     );
 }

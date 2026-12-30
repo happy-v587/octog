@@ -1344,17 +1344,19 @@ pub async fn run_root(
         )
         .await;
     }
-    // Observe real worker exits and turn them into fenced child completions. Cancellation
-    // is checked only while waiting, so an already-started fenced completion always settles.
+    // Observe real worker exits and turn them into fenced child completions. The
+    // observers are released (not cancelled) when the run ends, so a worker that is
+    // still live after a timeout or a cancellation keeps its completion path: when it
+    // later exits, the detached observer still performs the fenced `complete_child`
+    // instead of leaving an `Executing` dispatch for restart reconciliation (#128).
     let workers = Arc::new(workers);
-    let observer_cancellation = cancellation.child_token();
-    let _observers: Vec<_> = workers
+    let observers: Vec<_> = workers
         .iter()
         .map(|(child_task_id, worker)| {
             let orchestration = Arc::clone(&orchestration);
             let child_task_id = child_task_id.clone();
             let worker = worker.clone();
-            let observer_cancellation = observer_cancellation.clone();
+            let observer_cancellation = cancellation.child_token();
             tokio::spawn(async move {
                 if let Ok(Some(exit)) = orchestration
                     .wait_for_worker(&worker, observer_cancellation)
@@ -1370,10 +1372,14 @@ pub async fn run_root(
     let status = orchestration
         .await_wake(&root, cancellation.clone())
         .await?;
-    observer_cancellation.cancel();
     if status != TaskStatus::Queued {
+        // A timeout leaves live workers behind: their detached observers keep running
+        // and reconcile each exit. A run cancellation stops them through the child token.
+        drop(observers);
         return finish_unparked(&orchestration, &root, status).await;
     }
+    // Every descendant is terminal: every observer has already settled.
+    drop(observers);
     let resumed = orchestration
         .rewake_root(&root.task_id, &snapshot_hash)
         .await?;

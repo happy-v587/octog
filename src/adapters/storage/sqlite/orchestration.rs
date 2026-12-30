@@ -940,12 +940,14 @@ impl SqliteAgentInbox {
 
         // A retry must neither lose a wake after a failed Outbox write nor wake a later
         // attempt with an old failure. Only a newly inserted entry can trigger a wake.
+        // A failed child does not wake the parent early: the entry is persisted at once,
+        // but the parent resumes only once every descendant is terminal, so sibling
+        // workers keep their exit observers until they have reported (#128).
         let parent = &delivery.parent_task_id;
         let mut woken = false;
         if allow_wake
             && delivery.kind.wakes_parent()
-            && (delivery.kind == InboxKind::Failed
-                || !has_pending_descendants(&mut tx, parent).await?)
+            && !has_pending_descendants(&mut tx, parent).await?
         {
             let attempt = sqlx::query_scalar::<_, String>(
                 "SELECT w.parent_attempt_id FROM parent_waits w JOIN tasks t ON t.id = w.parent_task_id

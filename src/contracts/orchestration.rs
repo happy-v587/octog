@@ -348,6 +348,8 @@ impl InboxKind {
     }
 
     /// Whether this entry wakes a parked parent. `NeedsHumanCheck` and `Notice` do not.
+    /// A waking kind still wakes only once every descendant is terminal: a failure is
+    /// recorded at once but never resumes the parent while a sibling worker is live.
     pub const fn wakes_parent(self) -> bool {
         matches!(self, Self::Completed | Self::Failed)
     }
@@ -385,7 +387,8 @@ pub trait AgentInbox: Send + Sync {
 
     /// Record a child outcome and wake the current parked attempt if eligible (RFC 0006 §2.1).
     /// Deduplication, the wake and its Outbox event must commit together. Returns true
-    /// only for a newly committed wake.
+    /// only for a newly committed wake. A failed outcome is persisted immediately but is
+    /// not wake-eligible while any descendant of the parent is still non-terminal (#128).
     async fn deliver_and_wake(&self, delivery: InboxDelivery) -> Result<bool, StorageError>;
 
     /// Unconsumed entries of one parent in causal order.

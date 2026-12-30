@@ -671,15 +671,34 @@ async fn regression_remaining_child_wakes_the_current_parent_attempt() {
         .execute(&h.pool)
         .await
         .unwrap();
+    // #128: a failed child is recorded at once but must not wake the parent while its
+    // sibling is still outstanding.
+    assert!(
+        !h.orchestrator
+            .on_child_terminal(&a, TaskStatus::Failed)
+            .await
+            .unwrap(),
+        "a failure with an outstanding sibling does not wake the parent"
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
+    sqlx::query("UPDATE tasks SET status='failed' WHERE id='parent-b'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
     assert!(
         h.orchestrator
-            .on_child_terminal(&a, TaskStatus::Failed)
+            .on_child_terminal(&b, TaskStatus::Failed)
             .await
             .unwrap()
     );
     assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
 
-    // The scheduler starts another turn while B is still outstanding from the first.
+    // The scheduler starts another turn while B is outstanding again from the first:
+    // a retry of A's delivery must not wake the new attempt.
+    sqlx::query("UPDATE tasks SET status='queued' WHERE id='parent-b'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE attempts SET ended_at=1000 WHERE id='first'")
         .execute(&h.pool)
         .await
@@ -763,8 +782,11 @@ async fn regression_remaining_child_wakes_the_current_parent_attempt() {
     assert_eq!(wakes, ["first", "second"]);
 }
 
+/// #128: while the cancelled child is still being stopped, a sibling's terminal
+/// notification is recorded but does not wake the parked parent, and the cancellation
+/// still finishes cleanly.
 #[tokio::test]
-async fn review_parent_cancel_finishes_after_a_sibling_wakes_it_during_stop() {
+async fn review_parent_cancel_finishes_while_a_sibling_reports_during_stop() {
     use octog::contracts::models::OperationId;
     use octog::contracts::orchestration::{
         DispatchRecord, FencedWrite, ProcessEvidence, SubTaskRepository,
@@ -840,12 +862,13 @@ async fn review_parent_cancel_finishes_after_a_sibling_wakes_it_during_stop() {
             .await
             .unwrap();
         assert!(
-            h.orchestrator
+            !h.orchestrator
                 .on_child_terminal(&TaskId::new("parent-b"), TaskStatus::Failed)
                 .await
-                .unwrap()
+                .unwrap(),
+            "the parked parent is not woken while the cancelled child is still being stopped"
         );
-        assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
+        assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
         stopped.notify_one();
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
@@ -853,7 +876,8 @@ async fn review_parent_cancel_finishes_after_a_sibling_wakes_it_during_stop() {
     })
     .await
     .expect("cancellation must reach and finish the stop check");
-    let task = result.expect("a concurrent wake must not strand a partially cancelled tree");
+    let task =
+        result.expect("a concurrent notification must not strand a partially cancelled tree");
     assert_eq!(task.status, TaskStatus::Cancelled);
     assert_eq!(h.tasks.get(&parent).await.unwrap(), task);
     assert_eq!(status(&h, "parent-a").await, TaskStatus::Cancelled);
