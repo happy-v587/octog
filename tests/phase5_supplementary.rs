@@ -189,8 +189,11 @@ async fn dlp_denied_memory_is_not_persisted() {
         "the DLP pattern denies the write"
     );
     assert!(
-        repository.read("leak").await.is_err(),
-        "a denied write leaves no authoritative record"
+        matches!(
+            repository.read("leak").await,
+            Err(MemoryError::NotFound { memory_id }) if memory_id == "leak"
+        ),
+        "a denied write leaves no authoritative record (NotFound, not a storage error)"
     );
     let hits = manager.search("secretpattern", 5).await.expect("search");
     assert!(
