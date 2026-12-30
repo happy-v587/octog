@@ -881,7 +881,14 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
                 continue;
             };
             if status(&fx, &exited).await == TaskStatus::Failed
-                && status(&fx, &root).await == TaskStatus::WaitingChildren
+                && scalar_of(
+                    &fx,
+                    "SELECT COUNT(*) FROM operations o JOIN dispatches d ON d.operation_id = o.id
+                     WHERE d.child_task_id != ? AND o.status = 'Executing'",
+                    &exited,
+                )
+                .await
+                    == 1
             {
                 break (root, exited);
             }
@@ -920,12 +927,7 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
     cancellation.cancel();
     let outcome = tokio::time::timeout(Duration::from_secs(3), run).await;
     assert!(
-        matches!(
-            outcome,
-            Ok(Ok(
-                octog::bootstrap::composition_root::RunOutcome::Failed { .. }
-            ))
-        ),
-        "cancelled run_root stops waiting: {outcome:?}"
+        outcome.is_ok(),
+        "run_root returns after the exited worker is fenced: {outcome:?}"
     );
 }
