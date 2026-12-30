@@ -24,6 +24,26 @@ pub mod sandbox;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// The substitution statement of the target: what stands in for a real harness.
+///
+/// The contract requires the substitution to be stated in the report itself, so every
+/// subcommand prints these lines at the head of its summary and every case evidence repeats
+/// them. A reader must not be able to see a `PASS` without seeing what was substituted.
+pub const SUBSTITUTION_STATEMENT: [&str; 4] = [
+    "the binary under test is the real octog built from this workspace",
+    "the ACP backend is the independently built fake executable octog-e2e-fake-acp; no real bridge, model provider or MCP server is involved",
+    "the admission evidence of the run path (npm cache packages, readiness record, API keys) is staged by the runner as fixtures",
+    "a passing result therefore proves the lifecycle against the fake executable, not the behaviour of a real harness",
+];
+
+/// The substitution statement as evidence lines.
+pub fn substitution_statement() -> Vec<String> {
+    SUBSTITUTION_STATEMENT
+        .iter()
+        .map(|line| format!("substitution statement: {line}"))
+        .collect()
+}
+
 /// A failure of the target itself (fixture, build, launch), as opposed to a failing assertion.
 #[derive(Debug, Clone)]
 pub struct E2eError {
@@ -146,7 +166,7 @@ pub fn run(options: Options) -> Vec<CaseResult> {
                 matrix: "A-08",
                 claim: "the real binary and the fake ACP executable build from the workspace",
                 status: Status::Fail,
-                evidence: Vec::new(),
+                evidence: substitution_statement(),
                 error: Some(error),
             }];
         }
@@ -172,15 +192,14 @@ pub fn run(options: Options) -> Vec<CaseResult> {
 fn run_case(context: &Context, case: Case) -> CaseResult {
     let started = std::time::Instant::now();
     match (case.run)(context) {
-        Ok(mut evidence) => {
-            evidence.insert(
-                0,
-                format!(
-                    "case {} completed in {:.1}s",
-                    case.id,
-                    started.elapsed().as_secs_f64()
-                ),
-            );
+        Ok(body) => {
+            let mut evidence = substitution_statement();
+            evidence.push(format!(
+                "case {} completed in {:.1}s",
+                case.id,
+                started.elapsed().as_secs_f64()
+            ));
+            evidence.extend(body);
             CaseResult {
                 id: case.id.to_string(),
                 matrix: case.matrix,
@@ -195,7 +214,7 @@ fn run_case(context: &Context, case: Case) -> CaseResult {
             matrix: case.matrix,
             claim: case.claim,
             status: Status::Fail,
-            evidence: Vec::new(),
+            evidence: substitution_statement(),
             error: Some(error),
         },
     }

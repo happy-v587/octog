@@ -108,7 +108,7 @@ pub fn register(cases: &mut Vec<Case>) {
         Case {
             id: "service-storage-open-failure",
             matrix: "A-04",
-            claim: "a storage that cannot be opened exits 1 with a reconciliation error and releases the lease",
+            claim: "a storage that cannot be opened ends in a non-zero exit with a distinguishable reconciliation error and releases the lease",
             run: storage_open_failure,
         },
         Case {
@@ -328,20 +328,28 @@ fn rejected(
 }
 
 /// A-04: the storage cannot be opened. `octog.db` is a directory, so SQLite refuses it; the
-/// failure is unclassified (exit 1) and names the startup reconciliation.
+/// failure is unclassified and names the startup reconciliation.
+///
+/// The exit code is evidence, not an assertion: the binary fixes codes `2`, `3` and `4` for
+/// the classified startup failures, and an unclassified failure takes whatever code the
+/// platform returns. The case asserts that the failure is told apart from the other A-04
+/// outcomes (exit 4 on a held port, exit 3 on a lease conflict, a child exiting before the
+/// handshake, the binary being killed) by its exit status being non-zero and reached without a
+/// signal, and by the error on stderr; it records the observed code.
 fn storage_open_failure(context: &Context) -> Result<Vec<String>, E2eError> {
     let root = CaseRoot::new("service-storage-open-failure")?;
     let settings = root.path().join("settings.yaml");
     fixtures::write(&settings, fixtures::EMPTY_LIST)?;
-    std::fs::create_dir_all(root.data.join("octog.db"))
+    let blocked = root.data.join("octog.db");
+    std::fs::create_dir_all(&blocked)
         .map_err(|error| E2eError::new("fixture", "blocked storage", &error.to_string()))?;
     let port = free_port()?;
     let process = start_service(context, &root, Some(&settings), &[], port)?;
     let captured = process.finish()?;
     assert_no_panic(&captured.stderr)?;
     check(
-        captured.status.code() == Some(1),
-        "the storage failure did not exit with code 1",
+        !captured.status.success() && captured.signal().is_none(),
+        "the storage failure did not end in a non-zero exit",
         &format!(
             "{}; stderr: {}",
             captured.outcome(),
@@ -354,10 +362,30 @@ fn storage_open_failure(context: &Context) -> Result<Vec<String>, E2eError> {
         "stderr did not name the storage failure",
         &truncate(&captured.stderr),
     )?;
+    check(
+        http_get(port, "/healthz").is_none(),
+        "the failed start still answers /healthz",
+        &format!("port {port}"),
+    )?;
     assert_lease_released(&root)?;
+    check(
+        blocked.is_dir() && settings.is_file(),
+        "the failed start changed the temporary root",
+        &format!(
+            "octog.db is a directory: {}; settings file is a file: {}",
+            blocked.is_dir(),
+            settings.is_file()
+        ),
+    )?;
     let mut evidence = vec![
-        format!("exit 1; stderr: {}", truncate(&captured.stderr)),
+        format!(
+            "observed {}; the exit code is evidence, not an assertion; stderr: {}",
+            captured.outcome(),
+            truncate(&captured.stderr)
+        ),
         "octog.lock removed although startup failed".to_string(),
+        "no service answered on the bind address".to_string(),
+        "the staged storage blocker and the settings file are unchanged".to_string(),
     ];
     evidence.extend(assert_clean(&root, &[])?);
     Ok(evidence)

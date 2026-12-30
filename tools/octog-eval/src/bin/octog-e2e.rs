@@ -17,7 +17,9 @@
 //!
 //! The ACP backend is an independently built fake executable. The run path stages the
 //! admission inputs of that fake bridge inside each temporary root (see
-//! `src/e2e/admission.rs`); no real bridge, model provider or MCP server is involved.
+//! `src/e2e/admission.rs`); no real bridge, model provider or MCP server is involved. Every
+//! subcommand prints this substitution statement at the head of its summary, and `run`
+//! repeats it in the evidence of every case.
 
 #![forbid(unsafe_code)]
 
@@ -53,6 +55,14 @@ fn main() -> ExitCode {
             eprintln!("unknown command `{other}`\n{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// Prints the substitution statement at the head of a summary: the report must state by
+/// itself what stands in for a real harness.
+fn print_substitution_statement() {
+    for line in e2e::substitution_statement() {
+        println!("{line}");
     }
 }
 
@@ -141,6 +151,8 @@ fn run(args: &[String]) -> ExitCode {
         .filter(|result| result.status == Status::Fail)
         .count();
     println!();
+    print_substitution_statement();
+    println!();
     for (index, result) in results.iter().enumerate() {
         println!(
             "[{}/{total}] {} ({}) {}",
@@ -203,6 +215,7 @@ fn isolation(args: &[String]) -> ExitCode {
         &isolation_check::crate_dir(&shared.workspace),
     ) {
         Ok(report) => {
+            print_substitution_statement();
             for line in &report.evidence {
                 println!("    {line}");
             }
@@ -243,6 +256,7 @@ fn red_baseline(args: &[String]) -> ExitCode {
     println!("octog-e2e red: mutant {id}");
     match red::run(&options, mutant) {
         Ok(report) => {
+            print_substitution_statement();
             for line in &report.evidence {
                 println!("    {line}");
             }
