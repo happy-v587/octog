@@ -23,7 +23,7 @@ use crate::adapters::engines::acp::config::{
     AcpEngineConfig, IsolationProfile, RunDirectory, resolve_executable,
 };
 use crate::adapters::engines::acp::descriptor::{self, Resolution, UnresolvedReason};
-use crate::adapters::engines::acp::readiness::{self, BridgeArtifact, Source};
+use crate::adapters::engines::acp::readiness::{self, BridgeArtifact, Source, cached_bridge};
 use crate::adapters::engines::acp::worker::LocalWorkerLauncher;
 use crate::adapters::engines::acp::{AcpEngine, plugin, preset};
 use crate::adapters::engines::engine_selector::EngineSelector;
@@ -76,7 +76,7 @@ use crate::contracts::ports::{
     AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions, SessionRole,
     StartupReconciliation, ToolExecutor, ToolOperationLedger,
 };
-use crate::contracts::readiness::{ReadinessEvidence, release};
+use crate::contracts::readiness::ReadinessEvidence;
 use crate::contracts::reconciliation::{CandidateSource, ExternalBinding, SideEffectVerifier};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::policy::{NamedPolicy, NamedPolicyPermissionHandler};
@@ -150,57 +150,6 @@ fn installed_bridge(preset: &preset::AcpPreset) -> Result<Vec<PathBuf>, Readines
         .filter(|p| p.is_absolute())
         .ok_or(missing)?;
     cached_bridge(&cache, preset)
-}
-
-fn cached_bridge(
-    cache: &Path,
-    preset: &preset::AcpPreset,
-) -> Result<Vec<PathBuf>, ReadinessReason> {
-    let missing = ReadinessReason::BinaryMissing;
-    let (package, version) = readiness::pin(preset).map_err(|_| missing)?;
-    let entries = std::fs::read_dir(cache.join("_npx")).map_err(|_| missing)?;
-    let binary = package.rsplit('/').next().ok_or(missing)?;
-    let mut failure = missing;
-    let mut matches = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|_| ReadinessReason::AttestationFailed)?;
-        if !entry
-            .file_type()
-            .map_err(|_| ReadinessReason::AttestationFailed)?
-            .is_dir()
-        {
-            continue;
-        }
-        let modules = entry.path().join("node_modules");
-        let shim = modules.join(".bin").join(binary);
-        if resolve_executable(&shim.to_string_lossy()).is_none() {
-            continue;
-        }
-        let manifest = readiness::package_manifest(&modules, package)?;
-        let Ok(pkg) = serde_json::from_slice::<serde_json::Value>(&manifest) else {
-            continue;
-        };
-        if pkg["name"] != package {
-            continue;
-        }
-        let Some(found) = pkg["version"].as_str() else {
-            continue;
-        };
-        if found == version {
-            matches.push(modules);
-            continue;
-        }
-        if let (Some(actual), Some(required)) = (release(found), release(version))
-            && actual < required
-        {
-            failure = ReadinessReason::VersionTooLow;
-        }
-    }
-    if matches.is_empty() {
-        Err(failure)
-    } else {
-        Ok(matches)
-    }
 }
 
 /// The declaration-only service never receives test credentials or starts workers.
@@ -2991,6 +2940,7 @@ mod tests {
 #[cfg(test)]
 mod preflight_tests {
     use super::*;
+    use crate::contracts::readiness::release;
 
     #[test]
     fn cache_discovery_rejects_an_unsafe_manifest_even_beside_a_valid_pin() {
@@ -3118,6 +3068,15 @@ mod preflight_tests {
             surface_evidence: None,
             probe_suite_version: PROBE_SUITE_VERSION.into(),
             result: "pass".into(),
+            network: crate::contracts::readiness::NetworkEvidence {
+                rules_digest: "c".repeat(64),
+                config_digest: "d".repeat(64),
+                interval_ms: 100,
+                limitations: crate::contracts::readiness::NETWORK_LIMITATIONS.into(),
+                max_gap_ms: 150,
+                requests: 1,
+                samples: 2,
+            },
             events_path: String::new(),
             events_digest: "b".repeat(64),
             evidence_digest: "c".repeat(64),
@@ -3280,6 +3239,15 @@ mod preflight_tests {
             surface_evidence,
             probe_suite_version: PROBE_SUITE_VERSION.into(),
             result: "blocked".into(),
+            network: crate::contracts::readiness::NetworkEvidence {
+                rules_digest: "c".repeat(64),
+                config_digest: "d".repeat(64),
+                interval_ms: 100,
+                limitations: crate::contracts::readiness::NETWORK_LIMITATIONS.into(),
+                max_gap_ms: 150,
+                requests: 1,
+                samples: 2,
+            },
             events_path: String::new(),
             events_digest: "b".repeat(64),
             evidence_digest: "c".repeat(64),

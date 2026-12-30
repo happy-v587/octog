@@ -58,7 +58,7 @@ fn regular_metadata(path: &Path) -> Result<fs::Metadata, ReadinessReason> {
 
 /// Discovery inspects candidates before the recursive artifact walk. Apply
 /// the same link checks here, including the scope directory of scoped packages.
-pub(crate) fn package_manifest(modules: &Path, package: &str) -> Result<Vec<u8>, ReadinessReason> {
+fn package_manifest(modules: &Path, package: &str) -> Result<Vec<u8>, ReadinessReason> {
     const MAX_BYTES: u64 = 1024 * 1024;
     if !relative(package) || !regular_metadata(modules)?.is_dir() {
         return Err(AttestationFailed);
@@ -89,6 +89,56 @@ pub(crate) fn package_manifest(modules: &Path, package: &str) -> Result<Vec<u8>,
         return Err(AttestationFailed);
     }
     Ok(bytes)
+}
+
+/// Discover all copies of the exact pin. Both preflight and the confinement
+/// runner require a unique result before launching a brain.
+pub fn cached_bridge(cache: &Path, preset: &AcpPreset) -> Result<Vec<PathBuf>, ReadinessReason> {
+    let missing = ReadinessReason::BinaryMissing;
+    let (package, version) = pin(preset).map_err(|_| missing)?;
+    let entries = std::fs::read_dir(cache.join("_npx")).map_err(|_| missing)?;
+    let binary = package.rsplit('/').next().ok_or(missing)?;
+    let mut failure = missing;
+    let mut matches = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| ReadinessReason::AttestationFailed)?;
+        if !entry
+            .file_type()
+            .map_err(|_| ReadinessReason::AttestationFailed)?
+            .is_dir()
+        {
+            continue;
+        }
+        let modules = entry.path().join("node_modules");
+        let shim = modules.join(".bin").join(binary);
+        if super::config::resolve_executable(&shim.to_string_lossy()).is_none() {
+            continue;
+        }
+        let manifest = package_manifest(&modules, package)?;
+        let Ok(pkg) = serde_json::from_slice::<serde_json::Value>(&manifest) else {
+            continue;
+        };
+        if pkg["name"] != package {
+            continue;
+        }
+        let Some(found) = pkg["version"].as_str() else {
+            continue;
+        };
+        if found == version {
+            matches.push(modules);
+            continue;
+        }
+        if let (Some(actual), Some(required)) = (release(found), release(version))
+            && actual < required
+        {
+            failure = ReadinessReason::VersionTooLow;
+        }
+    }
+    if matches.is_empty() {
+        Err(failure)
+    } else {
+        Ok(matches)
+    }
 }
 
 fn file_digest(path: &Path) -> Result<String, ReadinessReason> {
@@ -233,7 +283,8 @@ impl BridgeArtifact {
         Ok(())
     }
 
-    pub(crate) fn config(&self, workdir: &Path) -> Result<AcpEngineConfig, ReadinessReason> {
+    /// Launch exactly this runtime and entry point, without another package lookup.
+    pub fn config(&self, workdir: &Path) -> Result<AcpEngineConfig, ReadinessReason> {
         Ok(
             AcpEngineConfig::new(self.node.to_str().ok_or(AttestationFailed)?, workdir)
                 .arg(self.entry.to_str().ok_or(AttestationFailed)?),
@@ -259,16 +310,19 @@ pub fn answered_manifest(
 pub fn governed_group(registry: &InternalToolRegistry) -> Result<Vec<Value>, ReadinessReason> {
     let mut governed = Vec::new();
     for spec in registry.list() {
-        if spec.side_effect == SideEffect::Unknown {
-            return Err(AttestationFailed);
-        }
+        let side_effect = match spec.side_effect {
+            SideEffect::None => "none",
+            SideEffect::Potential => "potential",
+            SideEffect::Unknown => return Err(AttestationFailed),
+        };
         let track = match spec.track_scope {
             TrackScope::Both => "both",
             TrackScope::ChatOnly => "chat",
             TrackScope::TaskOnly => "task",
         };
         governed.push(json!({"name":spec.name, "description":spec.description,
-            "track":track, "permission":spec.permission_level, "scopes":spec.required_scopes}));
+            "track":track, "permission":spec.permission_level, "scopes":spec.required_scopes,
+            "side_effect":side_effect}));
     }
     Ok(governed)
 }
@@ -291,7 +345,10 @@ pub fn tool_surface_digest(
     for (source, state) in surface.iter() {
         if let SurfaceState::Probed(tools) = state {
             for tool in tools {
-                if tool.name.trim().is_empty() || !names.insert(tool.name.clone()) {
+                if tool.name.trim().is_empty()
+                    || registry.get(&tool.name).is_some()
+                    || !names.insert(&tool.name)
+                {
                     return Err(AttestationFailed);
                 }
             }

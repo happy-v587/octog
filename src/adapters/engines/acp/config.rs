@@ -908,6 +908,10 @@ impl AcpEngineConfig {
             }
             if engine_id == super::preset::CODEX.engine_id {
                 command.env("CODEX_HOME", profile.join("bridge"));
+            } else if engine_id == super::preset::CLAUDE_CODE.engine_id {
+                // A redirected model endpoint does not suppress background
+                // requests. Pin this setting in the isolated launch itself.
+                command.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
             }
             #[cfg(windows)]
             if let Some(root) = std::env::var_os("SystemRoot") {
@@ -1192,12 +1196,17 @@ mod tests {
 
     #[test]
     fn isolated_codex_writes_the_declared_gateway_provider() {
-        // Environment mutation is process-wide, so the three cases run in a
+        // Environment mutation is process-wide, so the four cases run in a
         // child test process that sees exactly one value of the host variable.
         const HOST: &str = "OCTOG_TEST_CODEX_BASE_URL";
         const CHILD: &str = "OCTOG_TEST_CODEX_BASE_URL_CHILD";
         const EXPECT: &str = "OCTOG_TEST_CODEX_BASE_URL_EXPECT";
+        const STARTED: &str = "checking isolated gateway configuration";
         if std::env::var_os(CHILD).is_none() {
+            let test = format!(
+                "{}::isolated_codex_writes_the_declared_gateway_provider",
+                module_path!().split_once("::").unwrap().1
+            );
             for (value, expected) in [
                 (None, "refused"),
                 (Some("api.openai.com/v1"), "refused"),
@@ -1207,16 +1216,32 @@ mod tests {
                 let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
                 cmd.env_clear().env(CHILD, "1").env(EXPECT, expected).args([
                     "--exact",
-                    "acp::config::tests::isolated_codex_writes_the_declared_gateway_provider",
+                    "--nocapture",
+                    &test,
                 ]);
+                for name in ["PATH", "PATHEXT", "SystemRoot", "TEMP", "TMP", "TMPDIR"] {
+                    if let Some(value) = std::env::var_os(name) {
+                        cmd.env(name, value);
+                    }
+                }
                 if let Some(value) = value {
                     cmd.env(HOST, value);
                 }
-                let status = cmd.status().unwrap();
-                assert!(status.success(), "base_url {value:?} must be {expected}");
+                // A misspelled --exact selector succeeds with zero tests.
+                let output = cmd.output().unwrap();
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .lines()
+                        .any(|line| line == STARTED)
+                );
+                assert!(
+                    output.status.success(),
+                    "base_url {value:?} must be {expected}"
+                );
             }
             return;
         }
+        eprintln!("{STARTED}");
         let id = super::super::preset::CODEX.engine_id;
         let dir = tempfile::tempdir().unwrap();
         let mut config = AcpEngineConfig::new(SHELL, dir.path()).env_as("OPENAI_BASE_URL", HOST);
@@ -1286,6 +1311,10 @@ mod tests {
             let cache = env_of(&command, "npm_config_cache").unwrap();
             assert!(!cache.starts_with(profile));
             assert_eq!(env_of(&command, "npm_config_offline"), Some("true".into()));
+            assert_eq!(
+                env_of(&command, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"),
+                (preset.engine_id == preset::CLAUDE_CODE.engine_id).then(|| "1".into())
+            );
         }
     }
 
