@@ -18,7 +18,8 @@
 //!
 //! The record is written into the case's own data directory and removed with it. It describes
 //! the fake bridge and nothing else, and the report states that the admission evidence is a
-//! fixture.
+//! fixture. Dropping the staged admission ends every fake process it recorded, so a case that
+//! returns early, on its deadline or on a failed assertion, leaves no fake bridge behind.
 //!
 //! Scope: the admission inputs of the fake bridge. It is not a product change and never
 //! touches a real bridge, a real credential or a directory outside the case root.
@@ -151,6 +152,35 @@ impl Admission {
     /// The request log of the fake bridge, for evidence.
     pub fn wire_log(&self) -> String {
         std::fs::read_to_string(self.control.join("wire.log")).unwrap_or_default()
+    }
+
+    /// Kills every recorded fake-bridge process that is still alive and waits (up to
+    /// `REAP_GRACE`) for them to be gone.
+    ///
+    /// Both the bridge and its pipe-holding grandchild record their pid, so the recorded pids
+    /// are the whole fake tree. The kill is best effort and never fails the caller.
+    fn reclaim(&self) {
+        let pids: Vec<u32> = self
+            .pids()
+            .into_iter()
+            .filter(|pid| crate::e2e::sandbox::pid_alive(*pid))
+            .collect();
+        for pid in &pids {
+            crate::e2e::sandbox::kill_pid(*pid);
+        }
+        let _ = crate::e2e::sandbox::residual_pids(&pids);
+    }
+}
+
+impl Drop for Admission {
+    /// Reclaims the fake bridge tree on every exit path of a case.
+    ///
+    /// Enforcement point: a case that returns early, on its deadline or on a failed assertion
+    /// before `assert_clean`, never runs the recorded-pid reclaim there, and the binary's own
+    /// reclaim is exactly what a failing case cannot rely on. Dropping the admission ends every
+    /// recorded fake process with SIGKILL, so a failed case leaves none behind.
+    fn drop(&mut self) {
+        self.reclaim();
     }
 }
 

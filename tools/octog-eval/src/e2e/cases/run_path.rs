@@ -95,12 +95,19 @@ pub fn register(cases: &mut Vec<Case>) {
     ]);
 }
 
-/// One staged run: the root, the agent directory, the settings file and the admission.
+/// One staged run: the admission, the root, the agent directory, the settings file and the
+/// environment variables the case adds for the binary.
+///
+/// The field order matters: `admission` is dropped before `root`, because its reclaim reads
+/// the pid ledger below the root, and the root is a temporary directory that is removed on
+/// drop. A later field must never be one the reclaim needs.
 struct Staged {
+    admission: Admission,
     root: CaseRoot,
     agents: std::path::PathBuf,
     settings: std::path::PathBuf,
-    admission: Admission,
+    /// Variables applied after the admission variables, so a case can override any of them.
+    extra: Vec<(String, String)>,
 }
 
 fn stage(context: &Context, scenarios: &Scenarios) -> Result<Staged, E2eError> {
@@ -114,6 +121,7 @@ fn stage(context: &Context, scenarios: &Scenarios) -> Result<Staged, E2eError> {
         agents,
         settings,
         admission,
+        extra: Vec::new(),
     })
 }
 
@@ -128,6 +136,9 @@ fn start_run(context: &Context, staged: &Staged) -> Result<Launched, E2eError> {
         "OCTOG_SERVICE_BIND".to_string(),
         format!("127.0.0.1:{port}"),
     );
+    for (name, value) in &staged.extra {
+        env.insert(name.clone(), value.clone());
+    }
     Launched::start(
         &context.executables.octog,
         &["run", &staged.agents.display().to_string(), GOAL],
@@ -436,13 +447,19 @@ fn timeout(context: &Context) -> Result<Vec<String>, E2eError> {
 
 /// A-04: the binary enforces its brain admission when one input is missing.
 fn admission_enforced(context: &Context, missing: Missing) -> Result<Vec<String>, E2eError> {
-    let staged = stage(context, &Scenarios::both(Scenarios::COMPLETE))?;
+    let mut staged = stage(context, &Scenarios::both(Scenarios::COMPLETE))?;
     let expected = match missing {
         Missing::Launcher => {
-            // The launcher shim is removed from the isolated PATH: the preset resolves to
-            // `npx`, which is no longer an executable file on PATH.
+            // `PATH` holds the case's `bin` directory and nothing else, so the launcher is
+            // missing wherever the host installed npm: a host `npx` below `/usr/bin` or `/bin`
+            // would otherwise resolve and turn the refusal into a different one. The remaining
+            // shim needs no `PATH`: its interpreter is the absolute `/bin/sh`.
             std::fs::remove_file(staged.root.path().join("bin/npx"))
                 .map_err(|error| E2eError::new("fixture", "launcher", &error.to_string()))?;
+            staged.extra = vec![(
+                "PATH".to_string(),
+                staged.root.path().join("bin").display().to_string(),
+            )];
             "binary-missing"
         }
         Missing::Record => {
@@ -481,6 +498,12 @@ fn admission_enforced(context: &Context, missing: Missing) -> Result<Vec<String>
             wire.lines().count()
         ),
     ];
+    if matches!(missing, Missing::Launcher) {
+        evidence.push(format!(
+            "PATH held the case's bin directory only, with the launcher shim removed: {}",
+            truncate(&staged.root.path().join("bin").display().to_string())
+        ));
+    }
     evidence.extend(assert_clean(&staged.root, &staged.admission.pids())?);
     Ok(evidence)
 }

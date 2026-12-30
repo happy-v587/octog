@@ -15,6 +15,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
@@ -23,6 +25,9 @@ use crate::e2e::E2eError;
 
 /// How long a residual-process check waits for the kernel to reap a dead pid.
 const REAP_GRACE: Duration = Duration::from_secs(5);
+/// How long [`Launched::finish`] waits for the output pipes to reach EOF after the process
+/// ended. A descendant that still holds a pipe open cannot block the runner longer than this.
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 /// Interval between two polls of a running process.
 const POLL: Duration = Duration::from_millis(50);
 /// Directories below the home directory that would mean the binary fell back to the
@@ -147,6 +152,23 @@ impl CaseRoot {
     }
 }
 
+/// The output of one process, shared with its drain threads.
+///
+/// A drain thread writes its text once, when it reached EOF, and marks the pipe as done. Until
+/// then the captured text is empty, as before.
+#[derive(Debug, Default)]
+struct Output {
+    /// Drained text of standard output and standard error.
+    text: [String; 2],
+    /// Whether the drain thread of each pipe reached EOF.
+    done: [bool; 2],
+}
+
+/// Index of the standard output pipe in [`Output`].
+const STDOUT: usize = 0;
+/// Index of the standard error pipe in [`Output`].
+const STDERR: usize = 1;
+
 /// A running process of the real binary (or of the fake ACP executable) started by a case.
 ///
 /// Standard output and error are drained from the moment the process starts, so a process that
@@ -156,8 +178,9 @@ pub struct Launched {
     child: Child,
     /// Process id.
     pub pid: u32,
-    stdout: std::sync::Arc<std::sync::Mutex<String>>,
-    stderr: std::sync::Arc<std::sync::Mutex<String>>,
+    output: Arc<(Mutex<Output>, Condvar)>,
+    /// The drain threads, standard output first.
+    threads: [Option<JoinHandle<()>>; 2],
 }
 
 impl Launched {
@@ -190,28 +213,24 @@ impl Launched {
                 &format!("{}: {error}", executable.display()),
             )
         })?;
-        let stdout = drain(child.stdout.take());
-        let stderr = drain(child.stderr.take());
+        let output = Arc::new((Mutex::new(Output::default()), Condvar::new()));
+        let threads = [
+            drain(child.stdout.take(), &output, STDOUT),
+            drain(child.stderr.take(), &output, STDERR),
+        ];
         Ok(Self {
             pid: child.id(),
             child,
-            stdout,
-            stderr,
+            output,
+            threads,
         })
     }
 
-    /// The output captured so far.
+    /// The output captured so far: the drained text of a pipe, empty until it reached EOF.
     pub fn captured(&self) -> (String, String) {
-        (
-            self.stdout
-                .lock()
-                .map(|text| text.clone())
-                .unwrap_or_default(),
-            self.stderr
-                .lock()
-                .map(|text| text.clone())
-                .unwrap_or_default(),
-        )
+        let (lock, _) = &*self.output;
+        let output = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (output.text[STDOUT].clone(), output.text[STDERR].clone())
     }
 
     /// The exit status if the process already ended, otherwise `None`.
@@ -262,6 +281,11 @@ impl Launched {
 
     /// Waits for the process to end (up to `REAP_GRACE`), reaps it and returns its status and
     /// captured output. A process that is still running then is killed first.
+    ///
+    /// The output is read only after both drain threads reached EOF, so a pipe that is still
+    /// being read when the process exits cannot truncate the captured text. That wait is
+    /// bounded by `DRAIN_LIMIT`: a descendant that keeps a pipe open holds no claim on the
+    /// runner, and the output read then is what was drained up to that moment.
     pub fn finish(mut self) -> Result<Captured, E2eError> {
         let status = self
             .wait_timeout(REAP_GRACE)
@@ -276,8 +300,7 @@ impl Launched {
                     &format!("pid {} stayed alive after SIGKILL", self.pid),
                 )
             })?;
-        // Give the drain threads a moment to observe EOF after the exit.
-        let _ = self.wait_timeout(Duration::from_millis(500));
+        self.wait_drained(DRAIN_LIMIT);
         let (stdout, stderr) = self.captured();
         Ok(Captured {
             status,
@@ -285,22 +308,52 @@ impl Launched {
             stderr,
         })
     }
+
+    /// Waits up to `limit` for both drain threads to reach EOF and joins them when they did.
+    ///
+    /// A thread is joined only after it marked its pipe done, which is its last step before it
+    /// ends, so the join itself cannot block. Threads still reading when the limit passes are
+    /// left detached: they end as soon as the pipe closes, and nothing waits on them.
+    fn wait_drained(&mut self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        let (lock, drained) = &*self.output;
+        let mut output = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !(output.done[STDOUT] && output.done[STDERR]) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            output = drained
+                .wait_timeout(output, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+        for thread in std::mem::take(&mut self.threads).into_iter().flatten() {
+            let _ = thread.join();
+        }
+    }
 }
 
-/// Drains one pipe into a shared string until EOF.
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::sync::Arc<std::sync::Mutex<String>> {
-    let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    if let Some(mut pipe) = pipe {
-        let sink = text.clone();
-        std::thread::spawn(move || {
-            let mut buffer = String::new();
-            let _ = pipe.read_to_string(&mut buffer);
-            if let Ok(mut sink) = sink.lock() {
-                *sink = buffer;
-            }
-        });
-    }
-    text
+/// Drains one pipe into the shared output until EOF, then marks the pipe done and wakes
+/// [`Launched::wait_drained`]. Returns the thread, or `None` when there was no pipe.
+fn drain<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    output: &Arc<(Mutex<Output>, Condvar)>,
+    pipe_index: usize,
+) -> Option<JoinHandle<()>> {
+    let output = Arc::clone(output);
+    let mut pipe = pipe?;
+    Some(std::thread::spawn(move || {
+        let mut buffer = String::new();
+        let _ = pipe.read_to_string(&mut buffer);
+        let (lock, drained) = &*output;
+        {
+            let mut output = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            output.text[pipe_index] = buffer;
+            output.done[pipe_index] = true;
+        }
+        drained.notify_all();
+    }))
 }
 
 impl Drop for Launched {
