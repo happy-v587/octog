@@ -878,7 +878,9 @@ pub(super) async fn cancellation_matches_in(
         // took the never-dispatched path on that basis. A dispatch that is
         // `Executing` or `Unknown` — created concurrently, or left open by a
         // crash between reservation and the evidence write — must still
-        // refuse the commit. A missing Operation row is unknown and refuses.
+        // refuse the commit. `current` is `None` only when the child has no
+        // dispatch row at all (the join cannot lose an Operation: the
+        // dispatch references it), which is the never-dispatched case.
         let active = current
             .is_some_and(|(_, _, status)| matches!(status.as_str(), "Executing" | "Unknown"));
         return Ok(!active);
