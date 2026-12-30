@@ -10,11 +10,20 @@ use super::harness::ReadinessReason;
 /// v6: the record binds `network` observations of model routing and
 /// process-tree endpoints (D-T2).
 /// v7: both of the above; a v5 or v6 record is refused.
-pub const PROBE_SUITE_VERSION: &str = "p23-d-t2-v7";
+/// v8: the record binds the largest observed gap between endpoint samples,
+/// bounded by [`MAX_SAMPLE_GAP_MULTIPLIER`]; a v7 record is refused.
+pub const PROBE_SUITE_VERSION: &str = "p23-d-t2-v8";
 
 /// Required disclosure for a sampled process-tree network observation.
 pub const NETWORK_LIMITATIONS: &str =
     "Observation only. Connections shorter than the sampling interval may be missed.";
+
+/// Largest tolerated ratio between the observed maximum gap and the
+/// configured `interval_ms`. The acceptance sampler waits at most 30 s for
+/// its final snapshot at a 100 ms cadence, so a completed observation can
+/// never report a gap above 300 intervals; one that does comes from a
+/// stalled or restarted sampler and cannot pass admission.
+pub const MAX_SAMPLE_GAP_MULTIPLIER: u64 = 300;
 
 /// Where a capability comes from. Every source must appear in a record, even
 /// when the probe observed none, so "empty" and "not probed" never collapse.
@@ -167,6 +176,10 @@ pub struct NetworkEvidence {
     pub config_digest: String,
     /// Configured interval between endpoint samples in milliseconds.
     pub interval_ms: u64,
+    /// Largest observed interval between two endpoint samples in
+    /// milliseconds. Bounded by [`MAX_SAMPLE_GAP_MULTIPLIER`] times
+    /// `interval_ms` so two samples an unbounded time apart cannot pass.
+    pub max_gap_ms: u64,
     /// The sampling limitation stated in [`NETWORK_LIMITATIONS`].
     pub limitations: String,
     /// Model requests forwarded through the approved shim.

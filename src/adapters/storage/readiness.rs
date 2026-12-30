@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::contracts::harness::ReadinessReason::{self, AttestationFailed};
 use crate::contracts::readiness::{
-    Effect, NETWORK_LIMITATIONS, NetworkEvidence, PROBE_SUITE_VERSION, ProbeRecord,
-    ReadinessEvidence, SurfaceState, release,
+    Effect, MAX_SAMPLE_GAP_MULTIPLIER, NETWORK_LIMITATIONS, NetworkEvidence, PROBE_SUITE_VERSION,
+    ProbeRecord, ReadinessEvidence, SurfaceState, release,
 };
 use crate::kernel::json_digest::{canonical_json, canonical_sha256};
 
@@ -97,12 +97,18 @@ fn digest(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-// A zero count leaves either the model route or the process tree unobserved.
+// A zero count leaves either the model route or the process tree unobserved,
+// and a gap beyond the bounded cadence means a stalled or restarted sampler.
 // These checks validate a record's contents, never the source of a sample.
 fn observed_network(network: &NetworkEvidence) -> bool {
     digest(&network.rules_digest)
         && digest(&network.config_digest)
         && network.interval_ms > 0
+        && network.max_gap_ms > 0
+        && network.max_gap_ms
+            <= network
+                .interval_ms
+                .saturating_mul(MAX_SAMPLE_GAP_MULTIPLIER)
         && network.limitations == NETWORK_LIMITATIONS
         && network.requests > 0
         && network.samples >= 2

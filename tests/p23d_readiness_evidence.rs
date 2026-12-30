@@ -260,6 +260,7 @@ fn network() -> Value {
         "config_digest": "d".repeat(64),
         "interval_ms": 100,
         "limitations": NETWORK_LIMITATIONS,
+        "max_gap_ms": 150,
         "requests": 1,
         "samples": 2
     })
@@ -434,6 +435,7 @@ fn canonical_records_bind_every_field_and_immutable_events_without_fallback() {
         ("rules_digest", json!("A".repeat(64))),
         ("config_digest", json!("a".repeat(63))),
         ("interval_ms", json!(0)),
+        ("max_gap_ms", json!(0)),
         ("requests", json!(0)),
         ("samples", json!(0)),
         ("samples", json!(1)),
@@ -450,10 +452,23 @@ fn canonical_records_bind_every_field_and_immutable_events_without_fallback() {
         "d".repeat(64),
         100,
         NETWORK_LIMITATIONS,
+        150,
         1,
         2
     ]);
     reject(positional);
+    // The largest gap is bounded by the sampler tolerance (300 configured
+    // intervals): a record at the bound passes, one beyond is refused.
+    let at_bound = |gap: u64| {
+        let mut record = unsigned.clone();
+        record["network"]["max_gap_ms"] = json!(gap);
+        with_digest(record)
+    };
+    fs::write(&path, canonical_json(&at_bound(30_000))).unwrap();
+    load().unwrap();
+    fs::write(&path, canonical_json(&at_bound(30_001))).unwrap();
+    assert_eq!(load(), Err(AttestationFailed));
+    fs::write(&path, canonical_json(&valid)).unwrap();
     let mut tampered = valid.clone();
     tampered["network"]["samples"] = json!(3);
     fs::write(&path, canonical_json(&tampered)).unwrap();
