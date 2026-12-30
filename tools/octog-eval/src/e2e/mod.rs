@@ -67,6 +67,9 @@ pub struct Options {
     /// The deadline given explicitly through `--timeout`, or `None` for the default. The
     /// timeout case uses it, so the option reaches the behaviour it controls.
     pub explicit_timeout: Option<Duration>,
+    /// A build directory of its own for a disposable copy, or `None` to inherit the
+    /// invoking session's `CARGO_TARGET_DIR`.
+    pub target_dir: Option<std::path::PathBuf>,
 }
 
 /// The result of one case.

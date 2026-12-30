@@ -144,6 +144,10 @@ fn mutate_and_run(
     let mut mutated = options.clone();
     mutated.workspace = copy.to_path_buf();
     mutated.case = Some(case.to_string());
+    // The copy builds into a target directory of its own, removed with the temporary root:
+    // the mutated binary never lands in the invoking session's cache.
+    let target = copy.parent().unwrap_or(copy).join("target");
+    mutated.target_dir = Some(target);
 
     std::fs::write(&path, original.replace(from, to)).map_err(|error| error.to_string())?;
     let before = run_case(&mutated);
@@ -205,6 +209,9 @@ fn run_case(options: &Options) -> Run {
     }
     if let Some(timeout) = options.explicit_timeout {
         command.args(["--timeout", &timeout.as_secs().to_string()]);
+    }
+    if let Some(target) = &options.target_dir {
+        command.env("CARGO_TARGET_DIR", target);
     }
     let output = command.output().expect("the end-to-end runner runs itself");
     Run {

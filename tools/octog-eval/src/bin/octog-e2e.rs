@@ -118,6 +118,7 @@ fn run(args: &[String]) -> ExitCode {
         case: shared.case.clone(),
         timeout: shared.timeout,
         explicit_timeout: shared.explicit_timeout,
+        target_dir: None,
     };
     if let Some(case) = &options.case
         && !e2e::cases().iter().any(|known| known.id == case)
@@ -237,6 +238,7 @@ fn red_baseline(args: &[String]) -> ExitCode {
         case: None,
         timeout: shared.timeout,
         explicit_timeout: shared.explicit_timeout,
+        target_dir: None,
     };
     println!("octog-e2e red: mutant {id}");
     match red::run(&options, mutant) {
