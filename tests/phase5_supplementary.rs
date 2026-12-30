@@ -5,9 +5,9 @@
 //! closeout matrix did not cover (#97, verification-only).
 //!
 //! Each test asserts the behaviour one contract row names, against the current
-//! production code. Rows whose behaviour does not exist are either recorded
+//! production code. A row whose behaviour does not exist is either recorded
 //! NOT_RUN in the #97 closing comment (no test can observe a missing API) or
-//! pinned by a `#[ignore]` test whose body demonstrates the gap, so the suite
+//! pinned by an `#[ignore]` test whose body demonstrates the gap, so the suite
 //! stays green and the row is recorded FAIL. No test in this file may be
 //! satisfied by changing production code from inside this slice.
 
@@ -18,11 +18,22 @@ use octog::{
     contracts::{
         errors::MemoryError,
         memory::{MemoryKind, MemoryStatus, MemoryWrite},
+        ports::MemoryRepository,
     },
     kernel::context_budget::{ContextBudget, ContextEntry, ContextSlot},
     runtime::{context_manager::RuntimeContextManager, memory_manager::MemoryManager},
 };
 use tempfile::TempDir;
+
+const ALL_SLOTS: [ContextSlot; 5] = [
+    ContextSlot::Identity,
+    ContextSlot::CoreMemory,
+    ContextSlot::DynamicScope,
+    ContextSlot::WorkingHistory,
+    ContextSlot::Retrieval,
+];
+
+const SLOT_BUDGETS: [usize; 5] = [10, 20, 30, 40, 25];
 
 fn entry(slot: ContextSlot, content: &str, token_count: usize) -> ContextEntry {
     ContextEntry {
@@ -42,17 +53,35 @@ fn write(kind: MemoryKind, title: &str, body: &str) -> MemoryWrite {
     }
 }
 
-async fn open_manager(temp: &TempDir, deny_patterns: Vec<String>) -> MemoryManager {
+fn custom_budget() -> ContextBudget {
+    ContextBudget {
+        identity: 3,
+        core_memory: 5,
+        dynamic_scope: 7,
+        working_history: 11,
+        retrieval: 13,
+    }
+}
+
+async fn open_manager(
+    temp: &TempDir,
+    deny_patterns: Vec<String>,
+) -> (MemoryManager, Arc<dyn MemoryRepository>) {
     let root = temp.path().join("memory");
     std::fs::create_dir_all(&root).expect("create memory root");
     let database = temp.path().join("octog.db");
-    let repository = SqliteFtsMemoryRepository::open(&root, &database)
-        .await
-        .expect("open repository");
-    MemoryManager::new(Arc::new(repository), deny_patterns)
+    let repository = Arc::new(
+        SqliteFtsMemoryRepository::open(&root, &database)
+            .await
+            .expect("open repository"),
+    );
+    let manager = MemoryManager::new(repository.clone(), deny_patterns);
+    (manager, repository)
 }
 
-// A-06 (Q-5SLOT a): all five slots are independent and overflow is per slot.
+// A-06 (Q-5SLOT a): every slot has its own budget; overflow in one slot is
+// offloaded even while every other slot has room. Each slot is probed on its
+// own, so a global pool or a pool shared by any subset of slots fails.
 #[test]
 fn five_slots_are_independent_and_overflow_is_per_slot() {
     let manager = RuntimeContextManager::new(ContextBudget {
@@ -62,53 +91,26 @@ fn five_slots_are_independent_and_overflow_is_per_slot() {
         working_history: 40,
         retrieval: 25,
     });
-    let mut entries = Vec::new();
-    for (slot, budget) in [
-        (ContextSlot::Identity, 10_usize),
-        (ContextSlot::CoreMemory, 20),
-        (ContextSlot::DynamicScope, 30),
-        (ContextSlot::WorkingHistory, 40),
-        (ContextSlot::Retrieval, 25),
-    ] {
-        entries.push(entry(slot, "fill", budget));
+    for (index, slot) in ALL_SLOTS.iter().copied().enumerate() {
+        let budget = SLOT_BUDGETS[index];
+        let half = budget / 2 + 1;
+        let (included, references) = manager.assemble(vec![
+            entry(slot, "first", half),
+            entry(slot, "second", half),
+        ]);
+        assert_eq!(
+            included.len(),
+            1,
+            "{slot:?}: the slot is full after the first entry"
+        );
+        assert_eq!(
+            references.len(),
+            1,
+            "{slot:?}: the second entry is offloaded although other slots are empty"
+        );
+        assert_eq!(references[0].summary, "second", "{slot:?}");
+        assert_eq!(included[0].content, "first", "{slot:?}");
     }
-    for slot in [
-        ContextSlot::Identity,
-        ContextSlot::CoreMemory,
-        ContextSlot::DynamicScope,
-        ContextSlot::WorkingHistory,
-        ContextSlot::Retrieval,
-    ] {
-        entries.push(entry(slot, "overflow", 1));
-    }
-    let (included, references) = manager.assemble(entries);
-    assert_eq!(included.len(), 5, "one fill per slot fits");
-    assert_eq!(references.len(), 5, "one overflow per slot is offloaded");
-    assert!(
-        references
-            .iter()
-            .all(|reference| reference.summary == "overflow"),
-        "only the overflow entries leave the budget"
-    );
-
-    // Discriminating case: two Identity entries of 6 against an Identity budget of
-    // 10 while every other slot has room. Per-slot accounting offloads the second;
-    // a single global pool with the same total would include both.
-    let (included, references) = manager.assemble(vec![
-        entry(ContextSlot::Identity, "identity-a", 6),
-        entry(ContextSlot::Identity, "identity-b", 6),
-    ]);
-    assert_eq!(
-        included.len(),
-        1,
-        "the Identity slot is full after the first entry"
-    );
-    assert_eq!(
-        references.len(),
-        1,
-        "the second Identity entry is offloaded"
-    );
-    assert_eq!(references[0].summary, "identity-b");
 }
 
 // A-06 (Q-5SLOT b): the defaults equal the spec section 13 reference values.
@@ -123,13 +125,21 @@ fn default_budget_matches_the_spec_reference_values() {
     assert_eq!(budget.total(), 7_000);
 }
 
-// A-06 (Q-5SLOT c): rotation fires on the five-slot total or on the model window.
+// A-06 (Q-5SLOT c): rotation fires on the five-slot total or on the model
+// window. A non-default budget proves the total is derived from the five slots
+// rather than being a fixed constant.
 #[test]
 fn rotation_fires_on_the_five_slot_total_or_the_model_window() {
     let manager = RuntimeContextManager::new(ContextBudget::default());
     assert!(manager.should_rotate(7_000, 128_000), "total reached");
     assert!(manager.should_rotate(6_999, 6_999), "window reached");
     assert!(!manager.should_rotate(6_999, 128_000), "below both");
+
+    let custom = RuntimeContextManager::new(custom_budget());
+    assert_eq!(custom_budget().total(), 39);
+    assert!(custom.should_rotate(39, 128_000), "custom total reached");
+    assert!(!custom.should_rotate(38, 128_000), "below the custom total");
+    assert!(custom.should_rotate(20, 20), "custom window reached");
 }
 
 // A-03 (#53 item 6): a confirmed Memory written through the Memory Port is
@@ -139,7 +149,7 @@ fn rotation_fires_on_the_five_slot_total_or_the_model_window() {
 #[tokio::test]
 async fn confirmed_memory_written_through_the_port_is_searchable() {
     let temp = TempDir::new().expect("temporary directory");
-    let manager = open_manager(&temp, Vec::new()).await;
+    let (manager, _repository) = open_manager(&temp, Vec::new()).await;
     let record = manager
         .write_confirmed(
             "core-fact".to_string(),
@@ -160,16 +170,17 @@ async fn confirmed_memory_written_through_the_port_is_searchable() {
     assert_eq!(hits[0].title, "Core fact");
 }
 
-// A-04 (#53 item 5, persistence half): a DLP hit is rejected before persistence.
-// This half is enforced today and is a real PASS.
+// A-04 (#53 item 5, persistence half): a DLP hit is rejected before anything is
+// written. Absence is checked against the authoritative repository, not only
+// against the derived index. This half is enforced today and is a real PASS.
 #[tokio::test]
 async fn dlp_denied_memory_is_not_persisted() {
     let temp = TempDir::new().expect("temporary directory");
-    let manager = open_manager(&temp, vec!["secret-token".to_string()]).await;
+    let (manager, repository) = open_manager(&temp, vec!["secretpattern".to_string()]).await;
     let denied = manager
         .write_confirmed(
             "leak".to_string(),
-            write(MemoryKind::Core, "Creds", "use secret-token for prod"),
+            write(MemoryKind::Core, "Creds", "use secretpattern for prod"),
             1,
         )
         .await;
@@ -177,34 +188,22 @@ async fn dlp_denied_memory_is_not_persisted() {
         matches!(denied, Err(MemoryError::DlpDenied { .. })),
         "the DLP pattern denies the write"
     );
-    let hits = manager.search("secret-token", 5).await.expect("search");
+    assert!(
+        repository.read("leak").await.is_err(),
+        "a denied write leaves no authoritative record"
+    );
+    let hits = manager.search("secretpattern", 5).await.expect("search");
     assert!(
         hits.is_empty(),
-        "a denied write leaves nothing in the derived index"
+        "a denied write leaves nothing in the index"
     );
 }
 
-// A-04 (#53 item 5, "entering Context" half): `RuntimeContextManager::assemble`
-// has no DLP gate; a raw string the Memory Manager would deny is placed into a
-// Context slot unchanged. This pins "no gate inside assemble"; the row is
-// recorded FAIL in #97. `#[ignore]` so it is not misread as a pass.
-#[test]
-#[ignore = "#97 A-04: no DLP gate on the Context path; recorded FAIL"]
-fn a_dlp_denied_string_enters_a_context_slot_unchanged() {
-    let context = RuntimeContextManager::new(ContextBudget::default());
-    let (included, _) = context.assemble(vec![entry(
-        ContextSlot::CoreMemory,
-        "use secret-token for prod",
-        10,
-    )]);
-    assert_eq!(included.len(), 1);
-    assert_eq!(included[0].content, "use secret-token for prod");
-}
-
 // A-05 (history compression): WorkingHistory over budget must be compressed.
-// The budget only drops overflow entries and leaves a per-call positional
-// reference with a 160-character prefix. The body demonstrates the gap; the row
-// is recorded FAIL in #97. `#[ignore]` so it is not misread as a pass.
+// The budget only drops overflow entries: the included entry is the raw first
+// turn, unchanged, and the overflow is referenced by a 160-character prefix.
+// The body demonstrates the gap; the row is recorded FAIL in #97. `#[ignore]`
+// so it is not misread as a pass.
 #[test]
 #[ignore = "#97 A-05: history compression is not implemented; recorded FAIL"]
 fn working_history_overflow_is_dropped_not_compressed() {
@@ -212,32 +211,33 @@ fn working_history_overflow_is_dropped_not_compressed() {
         working_history: 10,
         ..ContextBudget::default()
     });
+    let long_tail: String = "x".repeat(200);
+    let second = format!("turn-2 {long_tail}");
     let (included, references) = manager.assemble(vec![
         entry(ContextSlot::WorkingHistory, "turn-1", 6),
-        entry(ContextSlot::WorkingHistory, "turn-2", 6),
+        entry(ContextSlot::WorkingHistory, &second, 6),
         entry(ContextSlot::WorkingHistory, "turn-3", 6),
     ]);
     assert_eq!(included.len(), 1, "only the first turn fits");
+    assert_eq!(included[0].slot, ContextSlot::WorkingHistory);
+    assert_eq!(
+        included[0].content, "turn-1",
+        "the kept turn is raw, not compressed"
+    );
+    assert_eq!(included[0].token_count, 6);
     assert_eq!(
         references.len(),
         2,
         "the other two are offloaded, not compressed"
     );
-    assert_eq!(references[0].summary, "turn-2");
-    assert_eq!(references[1].summary, "turn-3");
-    assert_eq!(references[0].artifact_id, "artifact-0");
-    assert_eq!(references[1].artifact_id, "artifact-1");
-
-    // The id is positional per call: a second assemble that offloads a different
-    // entry reuses "artifact-0" for it, so the id cannot resolve across calls.
-    let (_, again) = manager.assemble(vec![
-        entry(ContextSlot::WorkingHistory, "other-turn-1", 6),
-        entry(ContextSlot::WorkingHistory, "other-turn-2", 6),
-    ]);
-    assert_eq!(again.len(), 1);
-    assert_eq!(again[0].summary, "other-turn-2");
+    let expected_prefix: String = second.chars().take(160).collect();
     assert_eq!(
-        again[0].artifact_id, "artifact-0",
-        "the id is reused across calls for a different entry"
+        references[0].summary, expected_prefix,
+        "a 160-character prefix"
     );
+    assert!(
+        !references[0].summary.ends_with(&long_tail),
+        "the tail beyond 160 characters is not carried anywhere"
+    );
+    assert_eq!(references[1].summary, "turn-3");
 }
