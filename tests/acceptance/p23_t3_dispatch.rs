@@ -746,7 +746,7 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
             concat!(
                 r#"data: {"choices":[{"delta":{"tool_calls":["#,
                 r#"{"index":0,"id":"c1","function":{"name":"sys_session_send","arguments":"{\"agent\":\"worker\",\"title\":\"hanging-worker\",\"message\":\"look\",\"purpose\":\"explore\"}"},"#,
-                r#"{"index":1,"id":"c2","function":{"name":"sys_session_send","arguments":"{\"agent\":\"worker\",\"title\":\"exiting-worker\",\"message\":\"look\",\"purpose\":\"explore\"}"}}"#,
+                r#"{"index":1,"id":"c2","function":{"name":"sys_session_send","arguments":"{\"agent\":\"worker\",\"title\":\"exiting-worker\",\"message\":\"look\",\"purpose\":\"explore\"}"},"#,
                 r#"]}],"finish_reason":"tool_calls"}}"#,
                 "\n\ndata: [DONE]\n\n"
             )
