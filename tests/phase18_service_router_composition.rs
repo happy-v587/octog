@@ -1000,8 +1000,14 @@ async fn regression_http_parent_cancel_preserves_an_unconfirmed_dispatch() {
     assert_eq!(op, "Executing");
 }
 
+/// #128: cancelling one child records its outcome but does not wake the parent while a
+/// sibling is still outstanding; the parent wakes once the last descendant settles.
 #[tokio::test]
 async fn regression_http_child_cancel_wakes_its_waiting_parent_only_once() {
+    use octog::adapters::storage::sqlite::orchestration::SqliteAgentInbox;
+    use octog::contracts::models::TaskId;
+    use octog::contracts::orchestration::{AgentInbox, InboxDelivery, InboxKind};
+
     let (dir, mut service) = composition().await;
     let pool = open(&dir.path().join("octog.db")).await.unwrap();
     seed_cancel_tree(&pool).await;
@@ -1016,11 +1022,51 @@ async fn regression_http_child_cancel_wakes_its_waiting_parent_only_once() {
     .await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(body["status"], "cancelled");
+    // a is cancelled, b is still queued, done is completed: the parent must stay parked.
     let states: Vec<String> = sqlx::query_scalar("SELECT status FROM tasks ORDER BY id")
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(states, ["cancelled", "queued", "completed", "queued"]);
+    assert_eq!(
+        states,
+        ["cancelled", "queued", "completed", "waiting_children"]
+    );
+    let inbox: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id='parent' AND kind='failed'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(inbox, 1, "the cancellation is recorded at once");
+    let wakes: Vec<String> = sqlx::query_scalar(
+        "SELECT parent_attempt_id FROM parent_wakes WHERE parent_task_id='parent'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(wakes.is_empty(), "no wake while b is outstanding");
+
+    // The last outstanding child settles: the parent wakes exactly once.
+    sqlx::query("UPDATE tasks SET status='failed' WHERE id='b'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let woken = SqliteAgentInbox::new(pool.clone())
+        .deliver_and_wake(InboxDelivery {
+            parent_task_id: TaskId::new("parent"),
+            child_task_id: TaskId::new("b"),
+            key: "child-b-failed".into(),
+            kind: InboxKind::Failed,
+            timestamp_millis: 101,
+        })
+        .await
+        .unwrap();
+    assert!(woken);
+    let parent: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id='parent'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(parent, "queued");
     let wakes: Vec<String> = sqlx::query_scalar(
         "SELECT parent_attempt_id FROM parent_wakes WHERE parent_task_id='parent'",
     )
@@ -1054,7 +1100,9 @@ async fn review_queued_parent_requires_review_when_a_descendant_stop_is_unconfir
         })
         .await
         .unwrap();
-    assert!(woken);
+    // #128: the failed child is recorded, but the parent is not woken while its
+    // sibling `a` still has an executing dispatch.
+    assert!(!woken);
 
     // A retry must preserve the same suspension and evidence.
     let app = router(&mut service);

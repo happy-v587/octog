@@ -17,6 +17,7 @@ New capabilities follow Discussion (optional) → RFC PR → implementation PR. 
 - Phase 19 delivered the contract, SQLite cursor, Feed Adapter, and Unix/Windows directory adapters; #234 delivered SignalMonitor, strict `[[signal_sources]]` configuration, and service wiring. The Windows directory adapter was closed out by #239; per RFC 0229 A11, verify Linux CI, Windows local, and macOS manual workflow evidence separately.
 - Phase 23 (Declarative Agents and Sub-session Orchestration; contract RFC 0006, parent #8) is **in progress, not accepted**: P23-A (#9) is accepted (#13); P23-B (#10) is implemented and accepted (#18, #19, #22, #24), with acceptance based on the closing comment of #10; P23-C (#11) is implemented and accepted (#25, #27, #29, #30, #39, #40, #41, #42; final `main@8b1b3d2`), with acceptance based on the closing comment of #11, which holds the per-row PASS / PARTIAL / NOT_RUN record and the boundaries carried forward. `phase` is 23 and `yaml_serde` is introduced by P23-B. Do not raise `phase` past 23, and do not implement a slice before it is approved on its own Issue.
 - P23-C (accepted) delivered: `WaitingChildren`, lineage / dispatch / inbox / quota / standing-authorization storage (migrations `0016`–`0020`), `SubTaskOrchestrator` with the seven `sys_*` tools behind the governed executor, fencing-checked dispatch and evidence writes, real child worktree + worker spawn, C-18 stop-evidence cancel cascade, immutable review snapshots with the cross-vendor rule (D7; `HarnessDescriptor.vendor` and an optional plugin manifest `vendor:`), and the worktree Drift Check. **Not wired into a brain turn yet** (library-level and assembled, but no caller): `SubTaskOrchestrator::spawn_worker`, `enforce_drift`, and `ReviewCoordinator` (no review tool exists). Also open: shell cancel mid-command with C-18 confirmation (C-22), `ask_timeout` into `ApprovalControl` (the gate is not assembled in the main composition root), and a Windows confirmed stop of a live worker (no process start-time source). Real ACP harness behaviour: NOT_RUN.
+- Brain admission (#115, RFC 0057 "Effective capability manifest") additionally requires the bridge to answer the `_meta.octog` manifest contract for the live session. octog sends `launchDigest` (over `session/new` plus the mode it is about to set) on both the `session/new` and the `session/set_mode` request, and consumes the manifest only from the **`session/set_mode` response** — an answer on `session/new` alone describes the pre-mode surface and is ignored. The manifest carries identity, the echoed `launchDigest`, and five sources with no `incomplete`; its surface must equal the acceptance record; any difference, or no answer, is `attestation-failed` before any prompt. Neither pinned bridge answers the contract today, so `Native`/`Lazy`/`Delegation` stay `NotEnumerated` and brain readiness remains BLOCKED; the consumer side is implemented and tested, the bridge side is upstream work.
 - “Contract exists”, “library-level implementation”, “production wiring”, and “real external verification” must be described separately. The current main service does not wire every existing module; Phase 18 specifically closed out Outbox, approval recovery, ticket binding, SSE/monitoring, and the trusted-host Router.
 - Do not claim that unwired modules are reachable from the main service, and do not present mocks, targeted tests, or historical reports as current production verification.
 - `docs/PROJECT_SPEC.md` §18 is the historical execution record for Phase 0, not a current phase instruction.
@@ -168,6 +169,18 @@ Test-isolation check (spec §3.3 TI-1 / TI-2 rules, run by the CI `test-isolatio
 ```
 cargo run --locked --quiet -p octog-archcheck --bin octog-test-isolation
 ```
+
+Isolation plugin controls (RFC 0057, #116; run by the CI `test` matrix entry after `cargo test`). They need `node` and the pinned Claude SDK, the exact version `claude-agent-acp@0.117.1` depends on, installed into a throwaway `node_modules`; no provider credentials:
+
+```
+sdk_dir="$(mktemp -d)" && printf '{"name":"octog-isolation-controls","private":true}\n' >"$sdk_dir/package.json"
+npm install --prefix "$sdk_dir" --ignore-scripts --no-audit --no-fund @anthropic-ai/claude-agent-sdk@0.3.341
+OCTOG_TEST_NPM_MODULES="$sdk_dir/node_modules" cargo test --locked -p octog --test acceptance \
+  the_planted_plugin_is_loaded_when_registered -- --ignored
+cargo test --locked -p octog --test acceptance the_sentinel_marker_detects_a_started_server -- --ignored
+```
+
+`the_planted_plugin_is_loaded_when_registered` is the positive and negative control for the plugin isolation proof: it must load the fixture under a registered profile and must load nothing under the isolated launch inputs. When the pinned bridge or SDK version changes, re-verify the plugin registration behaviour and update the version above together with the preset.
 
 Confirm new commands are reproducible locally before adding them to this file and CI.
 

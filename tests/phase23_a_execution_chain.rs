@@ -601,7 +601,7 @@ async fn a02_denied_tool_makes_zero_upstream_calls_and_no_consumable_ticket() {
         refusals,
         [(
             "DENIED_BY_PEP".into(),
-            octog::kernel::json_digest::canonical_sha256(&json!({"value":"must-not-run"})),
+            octog::kernel::json_digest::canonical_sha256(&json!(r#"{"value":"must-not-run"}"#)),
         )]
     );
     let tickets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sandbox_tickets")

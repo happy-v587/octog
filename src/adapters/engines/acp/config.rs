@@ -69,10 +69,349 @@ pub(super) fn session_metadata(
             serde_json::json!({"options": {
                 "settingSources": [],
                 "settings": {"disableAllHooks": true},
+                "strictMcpConfig": true,
                 "allowDangerouslySkipPermissions": false
             }}),
         )])
     })
+}
+
+/// The locations a pinned bridge reads `mcp` and `plugin` capabilities from
+/// under the octog isolated profile, and the launch setting that keeps each
+/// one from reaching the session. An acceptance run plants a sentinel in every
+/// listed location; the record it writes is valid only while the live launch
+/// still applies every setting here (RFC 0057 step 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsolationProfile {
+    /// Stable harness id the profile belongs to.
+    pub engine_id: &'static str,
+    /// Launch settings the proof depends on, in the vocabulary of
+    /// [`IsolationPrecondition`]. Admission requires all of them.
+    pub preconditions: &'static [IsolationPrecondition],
+    /// Every MCP discovery location of the bridge, in the record's
+    /// `surface_evidence.mcp` spelling, each with how octog covers it.
+    pub mcp_locations: &'static [ProfileLocation],
+    /// Every plugin discovery location of the bridge, in the record's
+    /// `surface_evidence.plugin` spelling. Empty when the bridge has no
+    /// plugin mechanism at all.
+    pub plugin_locations: &'static [ProfileLocation],
+}
+
+/// One bridge discovery location and how an octog launch keeps it from
+/// carrying a capability into the session (RFC 0057 #116).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileLocation {
+    /// The location spelled as the record names it (`<root>:<path>[#<key>]`).
+    pub name: &'static str,
+    /// What makes the location empty.
+    pub kind: LocationKind,
+}
+
+/// The coverage of a profile location. `Planted` locations are observed by
+/// the acceptance run; `ByConstruction` locations cannot carry anything in
+/// an octog launch because of the named precondition, and the record may
+/// only claim them under that precondition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationKind {
+    /// A sentinel was planted here and observed ignored in the run.
+    Planted,
+    /// Empty whenever `precondition` holds; `verify_isolation_preconditions`
+    /// is the enforcement point at admission.
+    ByConstruction {
+        /// The launch condition admission re-verifies before accepting the
+        /// location.
+        precondition: IsolationPrecondition,
+    },
+}
+
+/// A launch condition an isolation proof depends on. [`IsolationPrecondition::checked`]
+/// marks the ones the runtime re-verifies against the launch input at
+/// admission; the others hold by construction of `prepare_session`, which
+/// reaches a preset launch only through `isolate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationPrecondition {
+    /// `session/new` carries `_meta.claudeCode.options.settingSources: []`.
+    ClaudeSettingSourcesEmpty,
+    /// `session/new` carries `settings.disableAllHooks: true`.
+    ClaudeHooksDisabled,
+    /// `session/new` carries `strictMcpConfig: true`, the only SDK control
+    /// that ignores project `.mcp.json`, plugin-provided servers and
+    /// on-disk agent frontmatter (`settingSources: []` covers only the
+    /// `settings.json` layers).
+    ClaudeStrictMcpConfig,
+    /// The session mounts no MCP server (`mcpServers` is absent or empty).
+    NoDirectMcpMounts,
+    /// The profile is a fresh `RunDirectory` that no earlier session used.
+    /// Guaranteed by `isolate`; no launch input can name another profile.
+    FreshProfileDirectory,
+    /// `CLAUDE_CONFIG_DIR` is unset so the bridge resolves its profile under
+    /// the isolated `USERPROFILE` / `HOME`.
+    ClaudeConfigDirUnset,
+    /// `CODEX_HOME` points inside the isolated profile. Guaranteed by
+    /// `build_command`, which sets it from the isolated profile only.
+    CodexHomeIsolated,
+    /// The isolated `CODEX_HOME/config.toml` holds only what octog wrote.
+    /// Guaranteed by `isolate` and the `is_http_url`-checked gateway block.
+    CodexConfigMinimal,
+    /// The working directory holds no project-level bridge configuration.
+    /// For codex the project layer is the working directory's `.codex/` plus
+    /// the `.codex/` of the git root above it (verified against
+    /// `@openai/codex@0.177.3`, the app-server `codex-acp@2.14.1` embeds:
+    /// `config/read` lists both for a subdirectory of a repository, and no
+    /// project layer at all without a git root), so both are inspected.
+    NoProjectBridgeConfig,
+    /// The host provisions no OS-level managed policy for the bridge. octog
+    /// cannot remove such a policy, so an `Empty` MCP claim is refused on
+    /// a host that has one; the admin removes the policy or accepts the
+    /// claim is not available there.
+    NoManagedPolicy,
+}
+
+impl IsolationPrecondition {
+    /// Whether admission inspects this condition in the launch input.
+    /// The construction guarantees need no check; listing them keeps the
+    /// record's assumptions in one place and lets a future launch path that
+    /// bypasses `isolate` fail the profile honestly.
+    pub fn checked(self) -> bool {
+        matches!(
+            self,
+            Self::ClaudeSettingSourcesEmpty
+                | Self::ClaudeHooksDisabled
+                | Self::ClaudeStrictMcpConfig
+                | Self::NoDirectMcpMounts
+                | Self::ClaudeConfigDirUnset
+                | Self::NoProjectBridgeConfig
+                | Self::NoManagedPolicy
+        )
+    }
+
+    /// The OS-level managed policy files each pinned bridge documents:
+    /// `/etc/claude-code/managed-settings.json`,
+    /// `/Library/Application Support/ClaudeCode/managed-settings.json`,
+    /// `%PROGRAMDATA%\ClaudeCode\managed-settings.json`; `/etc/codex/managed_config.toml`,
+    /// `/Library/Application Support/Codex/managed_config.toml`,
+    /// `%PROGRAMDATA%\Codex\managed_config.toml`. Checked by `NoManagedPolicy`.
+    pub(crate) fn managed_policy_files() -> Vec<(&'static str, PathBuf)> {
+        [
+            (
+                preset::CLAUDE_CODE.engine_id,
+                "ClaudeCode",
+                "managed-settings.json",
+                "/etc/claude-code",
+            ),
+            (
+                preset::CODEX.engine_id,
+                "Codex",
+                "managed_config.toml",
+                "/etc/codex",
+            ),
+        ]
+        .into_iter()
+        .flat_map(|(bridge, dir, file, etc)| {
+            let program_data = std::env::var_os("ProgramData")
+                .map(|value| PathBuf::from(value).join(dir).join(file));
+            [
+                Some(Path::new(etc).join(file)),
+                Some(
+                    Path::new("/Library/Application Support")
+                        .join(dir)
+                        .join(file),
+                ),
+                program_data,
+            ]
+            .into_iter()
+            .flatten()
+            .map(move |path| (bridge, path))
+        })
+        .collect()
+    }
+}
+
+impl IsolationProfile {
+    /// The profile of a pinned bridge, or `None` for a generic transport
+    /// (which never receives the metadata and can prove nothing).
+    pub fn for_engine(engine_id: &str) -> Option<&'static IsolationProfile> {
+        [&CLAUDE_ISOLATION, &CODEX_ISOLATION]
+            .into_iter()
+            .find(|profile| profile.engine_id == engine_id)
+    }
+
+    /// Whether `precondition` is part of this profile.
+    pub fn requires(&self, precondition: IsolationPrecondition) -> bool {
+        self.preconditions.contains(&precondition)
+    }
+
+    /// Every location of `source`, or `None` for a source isolation cannot
+    /// prove.
+    pub fn locations(
+        &self,
+        source: crate::contracts::readiness::Source,
+    ) -> Option<&'static [ProfileLocation]> {
+        match source {
+            crate::contracts::readiness::Source::Mcp => Some(self.mcp_locations),
+            crate::contracts::readiness::Source::Plugin => Some(self.plugin_locations),
+            _ => None,
+        }
+    }
+
+    /// The `planted` entries a record must carry for `source`: every
+    /// `Planted` location of the profile.
+    pub fn planted(&self, source: crate::contracts::readiness::Source) -> Vec<&'static str> {
+        self.locations(source)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|entry| entry.kind == LocationKind::Planted)
+            .map(|entry| entry.name)
+            .collect()
+    }
+
+    /// The `by_construction` entries a record must carry for `source`: every
+    /// location the launch makes empty, each under a precondition that
+    /// `verify_isolation_preconditions` re-checks at admission.
+    pub fn by_construction(
+        &self,
+        source: crate::contracts::readiness::Source,
+    ) -> Vec<&'static str> {
+        self.locations(source)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|entry| matches!(entry.kind, LocationKind::ByConstruction { .. }))
+            .map(|entry| entry.name)
+            .collect()
+    }
+
+    /// Whether the bridge has the capability source at all. A bridge with
+    /// no plugin mechanism (codex) lists no plugin locations, and its
+    /// `plugin = empty` is the bridge's contract, not an observation; it
+    /// needs no evidence and refuses one.
+    pub fn has_source(&self, source: crate::contracts::readiness::Source) -> bool {
+        !self.locations(source).unwrap_or(&[]).is_empty()
+    }
+}
+
+/// Claude Code reads MCP servers from the user profile (`~/.claude.json`),
+/// the project (`.mcp.json`, `.claude/settings*.json`), managed settings and
+/// the `CLAUDE_CONFIG_DIR` profile; plugins from the profile `plugins/`, the
+/// project `.claude/plugins/` and the marketplace cache. `settingSources: []`
+/// removes every `settings.json` layer from the SDK query and
+/// `strictMcpConfig: true` removes `.mcp.json`, plugin servers and agent
+/// frontmatter; `mcpServers` then comes only from the request.
+/// Plugins: a project root alone loads nothing. Verified against the pinned
+/// SDK (`@anthropic-ai/claude-agent-sdk@0.3.341`): a project
+/// `.claude/plugins/` marketplace and a project `enabledPlugins` entry are
+/// skipped as "marketplace not registered" unless the profile's
+/// `plugins/known_marketplaces.json` and `plugins/installed_plugins.json`
+/// register and install it. Those files live under `CLAUDE_CONFIG_DIR`,
+/// which `isolate` creates fresh per session, so the two project plugin
+/// locations are covered by `FreshProfileDirectory` like the user-level
+/// ones; none of the plugin locations is `Planted`, and the plugin proof is
+/// `construction_only`.
+pub static CLAUDE_ISOLATION: IsolationProfile = IsolationProfile {
+    engine_id: preset::CLAUDE_CODE.engine_id,
+    preconditions: &[
+        IsolationPrecondition::ClaudeSettingSourcesEmpty,
+        IsolationPrecondition::ClaudeHooksDisabled,
+        IsolationPrecondition::ClaudeStrictMcpConfig,
+        IsolationPrecondition::NoDirectMcpMounts,
+        IsolationPrecondition::FreshProfileDirectory,
+        IsolationPrecondition::ClaudeConfigDirUnset,
+        IsolationPrecondition::NoProjectBridgeConfig,
+        IsolationPrecondition::NoManagedPolicy,
+    ],
+    mcp_locations: &[
+        user("user:.claude.json#mcpServers"),
+        user("user:.claude/settings.json#mcpServers"),
+        planted("project:.mcp.json#mcpServers"),
+        planted("project:.claude/settings.json#mcpServers"),
+        planted("project:.claude/settings.local.json#mcpServers"),
+        managed("managed:managed-settings.json#mcpServers"),
+        request("request:session/new.mcpServers"),
+    ],
+    plugin_locations: &[
+        user("user:.claude.json#enabledPlugins"),
+        user("user:.claude/settings.json#enabledPlugins"),
+        user("user:.claude/plugins"),
+        by_construction(
+            "project:.claude/settings.json#enabledPlugins",
+            IsolationPrecondition::FreshProfileDirectory,
+        ),
+        by_construction(
+            "project:.claude/plugins",
+            IsolationPrecondition::FreshProfileDirectory,
+        ),
+        user("user:.claude/plugins/marketplaces"),
+    ],
+};
+
+/// Codex has no plugin mechanism: the pinned `codex-acp@2.14.1` and its
+/// embedded app-server expose no plugin surface, and skills are a separate
+/// capability source that this profile does not classify as `plugin`. So
+/// `plugin` is empty by the bridge's own contract (`plugin_locations` is
+/// empty), never inferred from an empty `skills/list`. It reads `mcp_servers`
+/// from every `config/read` layer: `CODEX_HOME/config.toml` (octog-owned),
+/// the project `.codex/config.toml`, and the OS-level managed policy that
+/// no environment variable removes. `codex-acp@2.14.1` forwards the local
+/// config's `mcp_servers` unchanged when the request mounts none, and codex
+/// has no control that ignores a populated project layer (claude's
+/// `strictMcpConfig` has no equivalent here), so every location is covered
+/// by construction: the owned home and the request are octog's, and the
+/// project layer must be absent. None of them is `Planted`; a sentinel in
+/// the project layer would be loaded, which is exactly why the launch
+/// refuses a cwd that has one.
+pub static CODEX_ISOLATION: IsolationProfile = IsolationProfile {
+    engine_id: preset::CODEX.engine_id,
+    preconditions: &[
+        IsolationPrecondition::NoDirectMcpMounts,
+        IsolationPrecondition::FreshProfileDirectory,
+        IsolationPrecondition::CodexHomeIsolated,
+        IsolationPrecondition::CodexConfigMinimal,
+        IsolationPrecondition::NoProjectBridgeConfig,
+        IsolationPrecondition::NoManagedPolicy,
+    ],
+    mcp_locations: &[
+        home("home:config.toml#mcp_servers"),
+        by_construction(
+            "project:.codex/config.toml#mcp_servers",
+            IsolationPrecondition::NoProjectBridgeConfig,
+        ),
+        managed("managed:managed_config.toml#mcp_servers"),
+        request("request:session/new.mcpServers"),
+    ],
+    plugin_locations: &[],
+};
+
+const fn location(name: &'static str, kind: LocationKind) -> ProfileLocation {
+    ProfileLocation { name, kind }
+}
+
+const fn planted(name: &'static str) -> ProfileLocation {
+    location(name, LocationKind::Planted)
+}
+
+const fn by_construction(
+    name: &'static str,
+    precondition: IsolationPrecondition,
+) -> ProfileLocation {
+    location(name, LocationKind::ByConstruction { precondition })
+}
+
+const fn user(name: &'static str) -> ProfileLocation {
+    by_construction(name, IsolationPrecondition::FreshProfileDirectory)
+}
+
+const fn home(name: &'static str) -> ProfileLocation {
+    by_construction(name, IsolationPrecondition::CodexConfigMinimal)
+}
+
+const fn request(name: &'static str) -> ProfileLocation {
+    by_construction(name, IsolationPrecondition::NoDirectMcpMounts)
+}
+
+/// OS-level; octog cannot make it absent, so the claim is available only on
+/// a host that provisions none.
+const fn managed(name: &'static str) -> ProfileLocation {
+    by_construction(name, IsolationPrecondition::NoManagedPolicy)
 }
 
 fn isolation_error() -> AgentError {
@@ -145,6 +484,20 @@ pub struct AcpEngineConfig {
     shutdown_grace: Duration,
     prompt_timeout: Duration,
     vendor: Option<String>,
+}
+
+/// The root of the git repository containing `dir`, found by walking up
+/// for a `.git` entry (a directory, or the file a worktree carries). No
+/// git process is spawned: admission inspects paths only. `None` when
+/// `dir` is not inside a repository.
+fn git_root(dir: &Path) -> Option<&Path> {
+    let mut current = dir;
+    loop {
+        if current.join(".git").exists() {
+            return Some(current);
+        }
+        current = current.parent()?;
+    }
 }
 
 impl AcpEngineConfig {
@@ -399,6 +752,87 @@ impl AcpEngineConfig {
         self.profile_dir = Some(dir.0.clone());
         self.isolated = true;
         Ok(dir)
+    }
+
+    /// Re-verify, at admission, every inspectable precondition an isolation
+    /// record assumes about this launch input (the configuration and options
+    /// the engine is about to launch with, before `prepare_session` isolates
+    /// it). Conditions that hold by construction are skipped; see
+    /// [`IsolationPrecondition::checked`]. A failed condition refuses the
+    /// `Empty` claim instead of trusting the record.
+    pub fn verify_isolation_preconditions(
+        &self,
+        engine_id: &str,
+        options: &SessionOptions,
+        profile: &IsolationProfile,
+    ) -> Result<(), ReadinessReason> {
+        let failed = Err(ReadinessReason::AttestationFailed);
+        let workdir = Path::new(&options.workdir);
+        if options.validate().is_err() {
+            return failed;
+        }
+        for precondition in profile.preconditions {
+            if !precondition.checked() {
+                continue;
+            }
+            let holds = match precondition {
+                IsolationPrecondition::ClaudeSettingSourcesEmpty => {
+                    engine_id == preset::CLAUDE_CODE.engine_id
+                        && session_metadata(options.permission_mode).is_some_and(|meta| {
+                            meta["claudeCode"]["options"]["settingSources"] == serde_json::json!([])
+                        })
+                }
+                IsolationPrecondition::ClaudeHooksDisabled => {
+                    engine_id == preset::CLAUDE_CODE.engine_id
+                        && session_metadata(options.permission_mode).is_some_and(|meta| {
+                            meta["claudeCode"]["options"]["settings"]["disableAllHooks"]
+                                == serde_json::json!(true)
+                        })
+                }
+                IsolationPrecondition::ClaudeStrictMcpConfig => {
+                    engine_id == preset::CLAUDE_CODE.engine_id
+                        && session_metadata(options.permission_mode).is_some_and(|meta| {
+                            meta["claudeCode"]["options"]["strictMcpConfig"]
+                                == serde_json::json!(true)
+                        })
+                }
+                IsolationPrecondition::NoDirectMcpMounts => options.mcp_servers.is_empty(),
+                IsolationPrecondition::FreshProfileDirectory => true,
+                IsolationPrecondition::ClaudeConfigDirUnset => {
+                    // The child environment is cleared; only the explicit
+                    // allowlist may set a variable, and `isolate` refuses
+                    // every unlisted name. A listed `CLAUDE_CONFIG_DIR`
+                    // would move the bridge's profile out of the isolation.
+                    !self.env.contains_key("CLAUDE_CONFIG_DIR")
+                }
+                IsolationPrecondition::CodexHomeIsolated => true,
+                IsolationPrecondition::CodexConfigMinimal => true,
+                IsolationPrecondition::NoManagedPolicy => {
+                    IsolationPrecondition::managed_policy_files()
+                        .iter()
+                        .filter(|(bridge, _)| *bridge == engine_id)
+                        .all(|(_, path)| !path.exists())
+                }
+                IsolationPrecondition::NoProjectBridgeConfig => {
+                    let codex = engine_id == preset::CODEX.engine_id;
+                    let project_roots: Vec<&Path> = match git_root(workdir) {
+                        Some(root) if codex => vec![workdir, root],
+                        _ => vec![workdir],
+                    };
+                    workdir.is_absolute()
+                        && project_roots.iter().all(|root| {
+                            !root.join(".codex").exists()
+                                && !root.join(".mcp.json").exists()
+                                && !root.join(".claude").exists()
+                                && !root.join(".agents").exists()
+                        })
+                }
+            };
+            if !holds {
+                return failed;
+            }
+        }
+        Ok(())
     }
 
     /// Builds the child command with a cleared environment and the explicit allowlist.

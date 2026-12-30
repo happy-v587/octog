@@ -101,6 +101,25 @@ pub struct CreateChildRequest {
     pub timestamp_millis: u64,
 }
 
+/// Inputs to a dispatch. Only the repository can issue its identity and fence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchRequest {
+    /// Parent Task and owner of the operation.
+    pub parent_task_id: TaskId,
+    /// Parent Attempt that owns the dispatch.
+    pub parent_attempt_id: AttemptId,
+    /// Child Task to reserve.
+    pub child_task_id: TaskId,
+    /// Session the child runs in.
+    pub session_id: String,
+    /// Engine the child runs on.
+    pub engine_id: String,
+    /// Dispatch limit of the parent Attempt.
+    pub quota_limit: u32,
+    /// Observation time only. It does not order dispatches.
+    pub timestamp_millis: u64,
+}
+
 /// Dispatch record committed before the worker starts (RFC §2.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchRecord {
@@ -116,7 +135,7 @@ pub struct DispatchRecord {
     pub session_id: String,
     /// Engine the child runs on.
     pub engine_id: String,
-    /// Strictly increasing per child; data-plane writes must present a token `>=` this one.
+    /// Strictly increasing per child. Data-plane writes must match the current token.
     pub fencing_token: u64,
     /// Per-parent causal sequence of this dispatch.
     pub seq: u64,
@@ -208,13 +227,11 @@ pub trait SubTaskRepository: Send + Sync {
 
     /// Reserves a dispatch: `operations(Executing)` + the dispatch mapping + the per-parent
     /// sequence commit in one `BEGIN IMMEDIATE` transaction, before the worker starts.
+    /// Allocate the next per-child fence and operation ID in that transaction.
+    /// A live Attempt or an exhausted fence must prevent a new launch.
     async fn reserve_dispatch(
         &self,
-        dispatch: DispatchRecord,
-        session_id: String,
-        engine_id: String,
-        quota_limit: u32,
-        timestamp_millis: u64,
+        request: DispatchRequest,
     ) -> Result<DispatchReservation, DispatchRefusal>;
 
     /// The newest dispatch of one child Task, or `None` when it was never dispatched.
@@ -254,12 +271,36 @@ pub trait SubTaskRepository: Send + Sync {
     /// Fenced like [SubTaskRepository::complete_dispatch]: the token must be the current
     /// one and the operation must still be Executing; after restart reconciliation moved the
     /// operation to Unknown, a late worker cannot overwrite the recorded evidence.
+    /// Within a dispatch, reject older observations and incompatible writes for
+    /// the same millisecond. Repeating an identical observation is idempotent.
     async fn record_worker_evidence(
         &self,
         operation_id: &OperationId,
         fencing_token: u64,
         evidence: ProcessEvidence,
     ) -> Result<FencedWrite, StorageError>;
+
+    /// Opens one Attempt of a Task outside the dispatch reservation path (the root of an
+    /// `octog run` and its wake re-entries).
+    ///
+    /// One `BEGIN IMMEDIATE` transaction: the session row is inserted idempotently and the
+    /// Attempt row is created, so the two-plane rule (an open Attempt makes a new dispatch
+    /// `Busy`) also holds for the run root.
+    async fn open_attempt(
+        &self,
+        task_id: &TaskId,
+        attempt_id: &AttemptId,
+        session_id: &str,
+        reason: &str,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError>;
+
+    /// Ends every still-open Attempt of one Task (terminal root of a run).
+    async fn end_attempt(
+        &self,
+        task_id: &TaskId,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError>;
 }
 
 /// Outcome of a fencing-checked write.
@@ -326,6 +367,8 @@ impl InboxKind {
     }
 
     /// Whether this entry wakes a parked parent. `NeedsHumanCheck` and `Notice` do not.
+    /// A waking kind still wakes only once every descendant is terminal: a failure is
+    /// recorded at once but never resumes the parent while a sibling worker is live.
     pub const fn wakes_parent(self) -> bool {
         matches!(self, Self::Completed | Self::Failed)
     }
@@ -363,7 +406,8 @@ pub trait AgentInbox: Send + Sync {
 
     /// Record a child outcome and wake the current parked attempt if eligible (RFC 0006 §2.1).
     /// Deduplication, the wake and its Outbox event must commit together. Returns true
-    /// only for a newly committed wake.
+    /// only for a newly committed wake. A failed outcome is persisted immediately but is
+    /// not wake-eligible while any descendant of the parent is still non-terminal (#128).
     async fn deliver_and_wake(&self, delivery: InboxDelivery) -> Result<bool, StorageError>;
 
     /// Unconsumed entries of one parent in causal order.
@@ -445,6 +489,20 @@ pub trait ParentWaitRepository: Send + Sync {
         &self,
         parent_task_id: &TaskId,
         parent_attempt_id: &AttemptId,
+        timestamp_millis: u64,
+    ) -> Result<WakeOutcome, StorageError>;
+
+    /// Wakes a parked parent when every child that would wake it has already reported
+    /// before the parent parked (RFC §2.1).
+    ///
+    /// A child that completes between the parent's last `pending` check and its `park`
+    /// delivers its inbox entry while the parent is still `Running`, so no wake happens
+    /// for it. This closes that race in one `BEGIN IMMEDIATE` transaction: it re-reads the
+    /// live wait, and wakes only when no descendant is pending and an unconsumed
+    /// wake-class inbox entry exists. `NotParked` when there is no live wait.
+    async fn wake_settled(
+        &self,
+        parent_task_id: &TaskId,
         timestamp_millis: u64,
     ) -> Result<WakeOutcome, StorageError>;
 
@@ -624,6 +682,18 @@ pub trait WorkerLauncher: Send + Sync {
 
     /// Requests the stop of the worker's whole process tree.
     async fn terminate(&self, worker: &LaunchedWorker) -> Result<(), StorageError>;
+
+    /// Waits until the direct worker process exits and reports its identity, or returns
+    /// `None` when this launcher cannot observe process completion or `cancellation` fires
+    /// first. The default supports launchers that only provide stop requests.
+    async fn wait(
+        &self,
+        worker: &LaunchedWorker,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<Option<WorkerExit>, StorageError> {
+        let _ = (worker, cancellation);
+        Ok(None)
+    }
 }
 
 /// The resolved launcher of a harness.
@@ -646,6 +716,13 @@ pub struct LaunchedWorker {
     pub pid: u32,
     /// Platform-tagged start identity used for PID-reuse detection (C-18).
     pub process_start: String,
+}
+
+/// The observed exit of one direct worker process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerExit {
+    /// Whether the direct process reported success.
+    pub success: bool,
 }
 
 /// Durable record of which worktree a child Task was allocated (migration `0018`).
@@ -922,6 +999,12 @@ pub trait ProcessStopEvidence: Send + Sync {
         &self,
         child_task_id: &TaskId,
     ) -> Result<Option<ProcessEvidence>, StorageError>;
+
+    /// Probes exactly the identities in this snapshot, without reloading the child.
+    /// An adapter unable to probe a fixed snapshot cannot authorize cancellation.
+    async fn probe_snapshot(&self, _snapshot: &ProcessEvidence) -> StopVerdictReason {
+        StopVerdictReason::ProbeFault
+    }
 
     /// Probes the live process table: confirmed only when every `(pid, start identity)` pair
     /// of the recorded tree is gone. A reused PID does not count as stopped.

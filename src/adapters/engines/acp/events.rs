@@ -61,11 +61,19 @@ pub(super) fn map_update(update: &SessionUpdate) -> Mapped {
             }),
             _ => Mapped::Ignored("tool call update without a terminal status"),
         },
+        SessionUpdate::AvailableCommandsUpdate(update) => {
+            Mapped::Event(AgentEvent::CommandsChanged {
+                names: update
+                    .available_commands
+                    .iter()
+                    .map(|command| command.name.clone())
+                    .collect(),
+            })
+        }
         SessionUpdate::UserMessageChunk(_) => Mapped::Ignored("user message chunk"),
         SessionUpdate::Plan(_) | SessionUpdate::PlanUpdate(_) | SessionUpdate::PlanRemoved(_) => {
             Mapped::Ignored("plan update")
         }
-        SessionUpdate::AvailableCommandsUpdate(_) => Mapped::Ignored("available commands update"),
         SessionUpdate::CurrentModeUpdate(_) => Mapped::Ignored("mode update"),
         SessionUpdate::ConfigOptionUpdate(_) => Mapped::Ignored("config option update"),
         SessionUpdate::SessionInfoUpdate(_) => Mapped::Ignored("session info update"),

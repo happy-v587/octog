@@ -3,3 +3,6 @@
 
 #[path = "acceptance/p23_run_readiness.rs"]
 mod p23_run_readiness;
+
+#[path = "acceptance/p23_t3_dispatch.rs"]
+mod p23_t3_dispatch;

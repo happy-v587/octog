@@ -44,6 +44,14 @@ pub enum AgentEvent {
         /// Whether the call succeeded.
         ok: bool,
     },
+    /// The Engine reported the slash commands (skills, plugin commands,
+    /// MCP prompts) it currently offers. Names only; descriptions are
+    /// never carried, so no prompt content reaches logs or records. A
+    /// name that appears here is loaded, whether or not it is ever invoked.
+    CommandsChanged {
+        /// Every offered command name, as reported by the Engine.
+        names: Vec<String>,
+    },
     /// One turn completed normally.
     Completed,
     /// One turn failed.
@@ -66,6 +74,7 @@ impl AgentEvent {
             Self::ThoughtDelta { .. } => "thought_delta",
             Self::ToolStarted { .. } => "tool_started",
             Self::ToolCompleted { .. } => "tool_completed",
+            Self::CommandsChanged { .. } => "commands_changed",
             Self::Completed => "completed",
             Self::Failed { .. } => "failed",
         }

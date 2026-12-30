@@ -18,7 +18,8 @@ pub use boot_identity::{
     BUILD_COMMIT, BUILD_COMMIT_UNKNOWN, BootIdentityError, ENV_BOOT_ID, boot_id,
 };
 pub use composition_root::{
-    Composition, build, build_persistent, build_persistent_with_core_source,
+    Composition, build, build_persistent, build_persistent_for_run,
+    build_persistent_with_core_source,
 };
 pub use config::{
     Config, ConfigError, ENV_DATA_DIR, ENV_ENGINE_CHAT, ENV_ENGINE_FALLBACK_CHAT,

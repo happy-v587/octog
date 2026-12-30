@@ -206,10 +206,79 @@ fn cached_brain_refuses_unverified_evidence_before_launch() {
         assert_eq!(fs::read_dir(&data).unwrap().count(), 1, "{field}");
         assert!(!data.join("octog.db").exists());
     }
-    // Only the unchanged control may reach the fake bridge handshake.
-    let mut admitted = unsigned;
-    admitted["evidence_digest"] = json!(canonical_sha256(&admitted));
-    fs::write(&record, canonical_json(&admitted)).unwrap();
+    // A rehashed fixture with a placeholder surface digest still has no
+    // trusted inventory.
+    let mut placeholder = unsigned.clone();
+    placeholder["tool_surface_digest"] = json!("b".repeat(64));
+    let mut trace = events.clone();
+    trace[0]["tool_surface_digest"] = placeholder["tool_surface_digest"].clone();
+    let hash = canonical_sha256(&trace);
+    placeholder["events_digest"] = json!(hash);
+    placeholder["events_path"] = json!(format!("events/{hash}.json"));
+    fs::write(
+        bridge.join(format!("events/{hash}.json")),
+        canonical_json(&trace),
+    )
+    .unwrap();
+    placeholder["evidence_digest"] = json!(canonical_sha256(&placeholder));
+    fs::write(&record, canonical_json(&placeholder)).unwrap();
+    refused_run(&mut launch(), "attestation-failed");
+    assert!(!data.join("octog.db").exists());
+
+    // V-01 positive case: a complete surface whose digest the runtime
+    // recomputes from the record and the live registry is admitted, once
+    // every `empty` isolation claim carries evidence that planted every
+    // location of the pinned profile and observed each one ignored. Without
+    // that block the same record is refused (#116): `empty` is never
+    // inferred from the shape of the session.
+    use octog::contracts::readiness::{
+        IsolationObservation, Source, SourceIsolation, SurfaceEvidence,
+    };
+    let profile = octog::adapters::engines::acp::config::IsolationProfile::for_engine(
+        preset::CLAUDE_CODE.engine_id,
+    )
+    .unwrap();
+    let isolation = |source: Source| SourceIsolation {
+        planted: profile
+            .planted(source)
+            .iter()
+            .map(|location| location.to_string())
+            .collect(),
+        by_construction: profile
+            .by_construction(source)
+            .iter()
+            .map(|location| location.to_string())
+            .collect(),
+        observation: if profile.planted(source).is_empty() {
+            IsolationObservation::ConstructionOnly
+        } else {
+            IsolationObservation::Ignored
+        },
+    };
+    let evidence = SurfaceEvidence::try_from(std::collections::BTreeMap::from([
+        (Source::Mcp, isolation(Source::Mcp)),
+        (Source::Plugin, isolation(Source::Plugin)),
+    ]))
+    .unwrap();
+    let write_admitted = |with_evidence: bool| {
+        let mut admitted = unsigned.clone();
+        if with_evidence {
+            admitted["surface_evidence"] = serde_json::to_value(&evidence).unwrap();
+        }
+        admitted["evidence_digest"] = json!(canonical_sha256(&admitted));
+        fs::write(&record, canonical_json(&admitted)).unwrap();
+        (admitted.clone(), events_path.clone())
+    };
+    // Same complete surface, `mcp` and `plugin` empty, no isolation
+    // evidence: refused before any launch.
+    let (bare, _) = write_admitted(false);
+    refused_run(&mut launch(), "attestation-failed");
+    assert_eq!(fs::read_to_string(&record).unwrap(), canonical_json(&bare));
+    assert!(!data.join("octog.db").exists());
+    // With the evidence block the admission proceeds to the handshake, which
+    // this fake bundle cannot complete. The run still never reaches a task,
+    // a service lease or a worker.
+    let (admitted, _path) = write_admitted(true);
     let mut cmd = launch();
     let output = cmd.arg("private-test-goal").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
@@ -1013,12 +1082,13 @@ mod real {
 
     use super::*;
     use octog::adapters::engines::acp::AcpEngine;
-    use octog::adapters::engines::acp::readiness::pin;
+    use octog::adapters::engines::acp::readiness::{Surface, pin};
     use octog::adapters::storage::readiness::bridge_component;
     use octog::contracts::errors::{AgentError, EngineError};
     use octog::contracts::ports::{
         ExecutionEnginePort, PermissionMode, SessionOptions, SessionRole,
     };
+    use octog::contracts::readiness::{ISOLATABLE, IsolationObservation};
     use octog::kernel::json_digest::{canonical_json, canonical_sha256};
     use octog::kernel::permission::DenyAllTools;
     use serde_json::json;
@@ -1682,12 +1752,15 @@ mod real {
 
     // Observation is not a complete enumeration. Neither pin can supply that
     // manifest yet. Publish only blocked diagnostics, never inferred empty sets.
+    // `mcp` and `plugin` become `empty` only with the isolation evidence of
+    // the same acceptance run (#116); the record stays `blocked` either way.
     fn write_observations(
         root: &Path,
         preset: preset::AcpPreset,
         digest: &str,
         events: &[Value],
         missing_name: bool,
+        isolation: Option<&octog::contracts::readiness::SurfaceEvidence>,
     ) -> Value {
         use octog::contracts::readiness::{PROBE_SUITE_VERSION, Source, SurfaceState};
         let (_, version) = pin(&preset).unwrap();
@@ -1719,10 +1792,20 @@ mod real {
                 );
             }
         }
-        let surface = Source::BRIDGE
-            .into_iter()
-            .map(|source| (source, SurfaceState::NotEnumerated))
-            .collect::<std::collections::BTreeMap<_, _>>();
+        let surface = Surface::try_from(
+            Source::BRIDGE
+                .into_iter()
+                .map(|source| {
+                    let state = if isolation.is_some() && ISOLATABLE.contains(&source) {
+                        SurfaceState::Empty
+                    } else {
+                        SurfaceState::NotEnumerated
+                    };
+                    (source, state)
+                })
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )
+        .unwrap();
         let events = json!(events);
         let hash = canonical_sha256(&events);
         publish(
@@ -1740,6 +1823,11 @@ mod real {
             "artifact_digest":digest,"surface":surface,"result":"blocked","reason":reason,
             "network":network,"events_path":format!("events/{hash}.json"),"events_digest":hash
         });
+        // The production record omits the block when absent, so the file
+        // keeps the canonical shape its digest is taken over.
+        if let Some(isolation) = isolation {
+            record["surface_evidence"] = serde_json::to_value(isolation).unwrap();
+        }
         record["evidence_digest"] = json!(canonical_sha256(&record));
         publish(
             &dir.join(format!("{version}.json")),
@@ -1747,6 +1835,65 @@ mod real {
         )
         .expect("immutable diagnostic");
         record
+    }
+
+    /// The isolation evidence of a bridge, when the same acceptance run also
+    /// passed `p23_surface_isolation` for it and left the block at
+    /// `OCTOG_TEST_ISOLATION_EVIDENCE`. Only that run may claim `Empty`.
+    fn isolation(
+        preset: &preset::AcpPreset,
+    ) -> Option<octog::contracts::readiness::SurfaceEvidence> {
+        let path = std::env::var_os("OCTOG_TEST_ISOLATION_EVIDENCE")?;
+        let run_id = std::env::var("OCTOG_TEST_ISOLATION_RUN_ID").ok()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        isolation_in(&text, &run_id, preset.engine_id)
+    }
+
+    /// The last line of `text` that belongs to `run_id` and `engine_id`.
+    /// Lines of other runs and other bridges never match, so a bridge this
+    /// run skipped under `OCTOG_TEST_BRIDGE` has no evidence.
+    fn isolation_in(
+        text: &str,
+        run_id: &str,
+        engine_id: &str,
+    ) -> Option<octog::contracts::readiness::SurfaceEvidence> {
+        text.lines()
+            .rev()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|value| value["run_id"] == run_id && value["bridge_id"] == engine_id)
+            .and_then(|value| serde_json::from_value(value["evidence"].clone()).ok())
+    }
+
+    /// The isolation block is bound to the run that produced it: a line of
+    /// another `run_id`, or of a bridge this run skipped, is never evidence.
+    #[test]
+    fn isolation_evidence_is_bound_to_the_run_and_bridge_that_produced_it() {
+        let block = json!({"mcp": {
+            "planted": ["project:.mcp.json#mcpServers"],
+            "by_construction": ["user:.claude.json#mcpServers"],
+            "observation": "ignored"
+        }});
+        let text = format!(
+            "{}\n{}\n",
+            json!({"run_id": "old", "bridge_id": "acp:codex", "evidence": block}),
+            json!({"run_id": "new", "bridge_id": "acp:claude-code", "evidence": block}),
+        );
+        let fresh = isolation_in(&text, "new", "acp:claude-code").expect("this run's line");
+        assert_eq!(
+            fresh
+                .get(octog::contracts::readiness::Source::Mcp)
+                .unwrap()
+                .planted,
+            ["project:.mcp.json#mcpServers"]
+        );
+        assert!(
+            isolation_in(&text, "new", "acp:codex").is_none(),
+            "a bridge skipped by this run has no evidence"
+        );
+        assert!(
+            isolation_in(&text, "later", "acp:claude-code").is_none(),
+            "a line of another run is never evidence"
+        );
     }
 
     async fn run_probe(negative: bool, test: &str) {
@@ -1829,7 +1976,15 @@ mod real {
                 )
                 .unwrap();
             } else {
-                write_observations(&root, preset, &digest, &records, missing_name);
+                let isolation = isolation(&preset);
+                write_observations(
+                    &root,
+                    preset,
+                    &digest,
+                    &records,
+                    missing_name,
+                    isolation.as_ref(),
+                );
                 eprintln!("bridge={} readiness=blocked", preset.engine_id);
             }
         }
@@ -1986,7 +2141,8 @@ mod real {
                 "interval_ms":100,"samples":2,"requests":1,
                 "limitations":octog::contracts::readiness::NETWORK_LIMITATIONS
             }})];
-            let emit = || write_observations(root.path(), *preset, &"c".repeat(64), &events, false);
+            let emit =
+                || write_observations(root.path(), *preset, &"c".repeat(64), &events, false, None);
             let mut record = emit();
             assert_eq!(emit(), record);
             let (_, version) = pin(preset).unwrap();
@@ -2019,8 +2175,68 @@ mod real {
                 .remove("evidence_digest")
                 .unwrap();
             assert_eq!(digest, canonical_sha256(&record));
+            // The isolation block of the same run is bound when present:
+            // `mcp` and `plugin` become `empty`, the block is inside the
+            // digest, and the production reader still refuses the
+            // diagnostic record (#116).
+            let bound = octog::contracts::readiness::SurfaceEvidence::try_from(
+                std::collections::BTreeMap::from([
+                    (
+                        octog::contracts::readiness::Source::Mcp,
+                        octog::contracts::readiness::SourceIsolation {
+                            planted: vec!["project:.mcp.json#mcpServers".into()],
+                            by_construction: Vec::new(),
+                            observation: IsolationObservation::Ignored,
+                        },
+                    ),
+                    (
+                        octog::contracts::readiness::Source::Plugin,
+                        octog::contracts::readiness::SourceIsolation {
+                            planted: Vec::new(),
+                            by_construction: vec!["user:.claude.json".into()],
+                            observation: IsolationObservation::ConstructionOnly,
+                        },
+                    ),
+                ]),
+            )
+            .unwrap();
+            let fresh = tempfile::tempdir().unwrap();
+            let record = write_observations(
+                fresh.path(),
+                *preset,
+                &"c".repeat(64),
+                &events,
+                false,
+                Some(&bound),
+            );
+            assert_eq!(record["surface"]["mcp"], "empty");
+            assert_eq!(record["surface"]["plugin"], "empty");
+            assert_eq!(record["surface"]["native"], "not_enumerated");
+            assert_eq!(
+                record["surface_evidence"],
+                serde_json::to_value(&bound).unwrap()
+            );
+            let text = std::fs::read_to_string(
+                fresh
+                    .path()
+                    .join("readiness/brain-probe")
+                    .join(bridge_component(preset.engine_id).unwrap())
+                    .join(format!("{version}.json")),
+            )
+            .unwrap();
+            let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let bound_digest = value["evidence_digest"].as_str().unwrap().to_owned();
+            value.as_object_mut().unwrap().remove("evidence_digest");
+            assert_eq!(canonical_sha256(&value), bound_digest);
+            value["surface_evidence"]["mcp"]["observation"] = json!("not_run");
+            assert_ne!(canonical_sha256(&value), bound_digest);
             assert!(
                 FileReadinessEvidence::new(root.path())
+                    .read(preset.engine_id, version)
+                    .is_err()
+            );
+            assert!(
+                FileReadinessEvidence::new(fresh.path())
                     .read(preset.engine_id, version)
                     .is_err()
             );

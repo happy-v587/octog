@@ -139,8 +139,11 @@ ACP 中模式 id 是字符串。`PermissionMode::Default -> "default"`（claude�
 验收运行是把探针 PASS 变成 `probe_ok` 的唯一来源。证据记录由 octog 持有，存放在 octog 数据目录的
 `readiness/brain-probe/<bridge-id>/<exact-bridge-version>.json`。记录必须绑定 `bridge_id`、
 `bridge_version`、`artifact_digest`、`tool_surface_digest`、`probe_suite_version`、`result` 以及探针事件记录
-的不可变路径。`artifact_digest` 覆盖将要执行的完整已解析桥产物（可执行文件或包 bundle，使用仓库既有的
-规范内容摘要规则）；`tool_surface_digest` 覆盖第 2 步的有序能力清单。记录使用仓库既有的 Canonical JSON
+的不可变路径。`artifact_digest` 覆盖将要执行的**完整执行产物链**，而不只是 ACP 桥包本身：桥 package、
+它委托的 SDK / app-server、实际执行的 native agent binary，以及影响工具注入的运行时组件（Node 运行时、
+平台专属可选依赖包）。任一关键产物无法稳定解析或摘要，就不得记录 PASS。octog 对已解析 `node_modules`
+树中除 npm `.bin` 启动器 shim 之外的每个文件逐个摘要，平台 binary 作为可选依赖位于同一棵树内，因此已被
+覆盖（使用仓库既有的规范内容摘要规则）；`tool_surface_digest` 覆盖第 2 步的有序能力清单。记录使用仓库既有的 Canonical JSON
 与摘要约定。`bridge_id` 是稳定的 preset 或插件 harness id；exact version 是 launcher 提供的同一身份，
 不得使用前缀。
 
@@ -153,12 +156,141 @@ ACP 中模式 id 是字符串。`PermissionMode::Default -> "default"`（claude�
 记录或验收测试的存在推断 PASS。桥版本、产物、能力面或探针套件变化会让旧记录在精确匹配检查中失效；重跑
 验收测试是产生新证据的唯一方式。
 
+### 有效能力清单（bridge → octog，octog/octog#115）
+
+ACP v1 没有 agent → client 的"当前会话有效工具清单"接口，octog 因此定义一个 `_meta` 扩展契约。octog 在
+`session/new` 请求及其后的 `session/set_mode` 请求上都携带 `_meta.octog.launchDigest`：对**整个启动序列**
+计算的 canonical digest——`session/new` 请求（覆盖 cwd、`settingSources`、MCP 挂载等启动配置）加上即将设置的
+mode id，计算时剔除 `launchDigest` 回显字段本身。bridge 在 **`session/set_mode` 响应**的 `_meta.octog` 中
+应答：mode 是启动的一部分，需要证明的是 mode 生效之后的能力面；仅在 `session/new` 上的应答描述的是
+mode 之前的能力面，octog 不消费它：
+
+- `version`：当前为 `"1"`；其他版本视为未应答；
+- `bridge_id`、`bridge_version`、`artifact_digest`：必须与 octog 独立解析出的 pin 与产物摘要一致；
+- `launch_digest`：对请求中 `launchDigest` 的原样回显，不一致即拒绝；
+- `sources`：`native`、`lazy`、`mcp`、`plugin`、`delegation` 五个来源各恰好一项，值为
+  `{"complete": [{"name", "effect"}, ...]}` 或 `"incomplete"`。清单必须是当前会话的实际有效集合，而非静态
+  超集或配置意图；bridge **必须**从交给底层运行时的同一份不可变清单派生，使注入与清单无法漂移。
+  `incomplete` 表示无法枚举，**禁止**用空列表代替未知。
+
+octog 的验证边界：它能证明清单绑定到它独立解析的身份与它实际发出的启动配置，并与验收记录一致；但无法从
+外部证明 bridge 的注入路径用的是同一份清单——该保证是 bridge 内部的结构性约束，也是 bridge 应答只有与
+已记录的探针合在一起才算证据的原因。任何由 bridge 出具的"注入证明"只是把同一份信任上移一层，octog 不
+消费它；bridge 若无法从注入路径派生清单，对应来源只能是 `incomplete`，而不是猜测。
+
+octog 在 admission 时的处理：没有 `_meta.octog`、版本不符、来源缺失/多余、任一来源 `incomplete`、身份或
+`launch_digest` 不匹配、清单转换后的 surface 与验收记录不一致（多出或遗漏任一能力），均映射为
+`attestation-failed`，且发生在任何 prompt 发出之前。当前两个 pinned bridge 均未应答该契约，因此 `native`、
+`lazy`、`delegation` 仍为 `not_enumerated`，brain readiness 维持 BLOCKED；bridge 侧实现属于上游工作。
+
+**清单的时间边界。** 清单是 admission 时（`session/set_mode` 应答）的**静态快照**，octog 只在该时刻校验一次，不感知
+turn 内的能力面变化。若 bridge 会在会话中动态发现或增减能力（例如 `ToolSearch` 之后的 lazy 工具、子 agent
+或动态工作流带来的 delegation 能力），它**必须**把受影响来源标为 `incomplete`，否则 octog 会在不知情的
+情况下沿用一份已经过期的 surface。按能力面 generation 更新清单、并在每次工具调用前比对，属于 bridge 侧
+的后续契约；在它落地之前，任何声明支持动态发现的来源都只能是 `incomplete`。octog 自己的 fail-closed
+规则不因此放宽：没有 bridge 应答，就没有 PASS。
+### `mcp` 与 `plugin` 的隔离证据（#116）
+
+`Native`、`Lazy` 与 `Delegation` 是桥自身的能力，在桥侧枚举落地（#115）之前保持 `not_enumerated`。
+`Mcp` 与 `Plugin` 不同：octog 拥有隔离启动环境，因此可以证明它们不存在。该证明是记录字段
+`surface_evidence`，并绑定进 `evidence_digest`：
+
+```
+"surface_evidence": {
+  "mcp": {
+    "planted":         ["<该桥 profile 的每一个 Planted 位置>"],
+    "by_construction": ["<每一个 ByConstruction 位置，绑定到一个具名前提>"],
+    "observation":     "ignored" | "construction_only"
+  }
+}
+```
+
+- pinned 桥隔离 profile（`src/adapters/engines/acp/config.rs` 中的 `IsolationProfile::{mcp,plugin}_locations`，
+  拼写为 `<root>:<path>[#<key>]`，`root` 取 `user`、`project`、`managed`、`home`、`request` 之一）的每一个位置
+  恰好属于一种覆盖方式：
+  - `Planted`：验收运行在该位置植入了哨兵并观察到被忽略。
+  - `ByConstruction(precondition)`：只要前提成立，任何 octog 启动都无法在该位置携带内容。记录把它列在
+    `by_construction` 下而非 `planted` 下，因此记录无法声称一次并未发生的观察。
+  一个来源的覆盖集是 `planted ∪ by_construction`：必须非空，且同一位置不得同时出现在两个列表中。
+  `planted` 单独可以为空（codex 的 `mcp`、claude 的 `plugin`），因为准入仍要求两个列表与 profile 完全相等。
+  准入要求记录的两个列表与 profile 的列表完全相等。此后新增位置、来自另一个桥的记录、或用 `ByConstruction`
+  条目冒充已观察条目，都会使记录失效。
+- `ignored` 要求至少有一个 `Planted` 位置，表示验收运行在每个 `Planted` 位置都植入了哨兵，通过 pinned 桥
+  启动了真实会话，并观察到：哨兵进程未启动、未暴露哨兵工具、未提供哨兵命令（桥会上报它已加载的 slash
+  command，插件命令与 skill 正是在这里现身，无论模型是否调用过）、没有提及哨兵的流错误、且该轮次完成
+  （因此"不存在"是一次观察，而不是一次缺失的尝试）。模型回复中的自由文本不是信号：prompt 询问的是一个
+  与所有哨兵名都不同的探针词，因此正确隔离的回复提到探针词不算泄漏，而工具调用或错误提到哨兵才算。
+  桥通过 ACP `available_commands_update` 上报已加载的命令列表，adapter 现在把它映射为
+  `AgentEvent::CommandsChanged { names }`（spec §4.1）而不再丢弃；只携带名称，描述文本不进入事件或记录。
+- `construction_only` 要求 `planted` 为空且 `by_construction` 非空，表示运行启动了会话并完成了轮次，但
+  没有任何可植入的东西：每个位置都由构造覆盖，记录如实说明，而不是把 `ignored` 用在一次空观察上。
+  `planted` 为空的 `ignored` 与 `planted` 非空的 `construction_only` 都被 `proves()` 拒绝。
+- 可证伪性。每个来源在每个位置有独立哨兵。正向控制：
+  `the_sentinel_marker_detects_a_started_server` 直接运行哨兵并要求出现 marker，因此 marker 不存在意味着
+  "未启动"而非"marker 机制坏了"；`the_planted_plugin_is_loaded_when_registered`（仅需 SDK，不调用
+  provider）用 pinned SDK 跑验收测试写出的同一份插件 fixture，由 profile 注册 marketplace，要求插件自身的
+  `SessionStart` hook marker 出现、且 `supportedCommands()` 中出现 `octog-sentinel:*` 命令；同一份 fixture
+  在隔离启动的输入下（`settingSources: []`、全新 profile）必须什么都不加载、hook 不运行。负向控制：octog 不存在"丢弃某个 `Planted` 位置却保留元数据"的启动路径
+  （Claude 的 `ReadOnly` 模式被 `mode_id` 拒绝，`isolate` 是 `profile_dir` 的唯一写入点），因此
+  "关闭隔离后应能看到泄漏"无法通过 `AcpEngine` 驱动；改为测试准入侧的拒绝，泄漏方向为 NOT_RUN。
+- 绑定到实际启动而非配置意图。准入（`RunSession::verify_isolation_claims`，在启动任何进程之前、在把上一节的
+  实时 manifest 与记录比对之前）用
+  即将使用的启动输入重新核验每一个 `checked()` 前提，任一不再成立即拒绝记录。claude：`settingSources: []`、
+  `settings.disableAllHooks: true`、`strictMcpConfig: true`、无直接 MCP 挂载、子进程未设置
+  `CLAUDE_CONFIG_DIR`、工作目录中没有 `.codex/`、`.mcp.json`、`.claude/`、`.agents/`。codex：无直接 MCP
+  挂载，以及同一项目目录检查——作用于工作目录及其上方的 git 根目录（向上查找 `.git` 条目，
+  不启动 git 进程）。按 `codex-acp@2.14.1` 内嵌的 `@openai/codex@0.177.3` 实测：仓库子目录的
+  `config/read` 会把仓库根的 `.codex/` 列为项目层，子目录自身也有 `.codex/` 时两层都列，
+  没有 git 根时不列任何项目层。两者共同：不存在操作系统层 managed policy 文件（`NoManagedPolicy`：
+  `/etc/claude-code/managed-settings.json`、`/Library/Application Support/ClaudeCode/managed-settings.json`、
+  `%PROGRAMDATA%\ClaudeCode\managed-settings.json`、`/etc/codex/managed_config.toml`、
+  `/Library/Application Support/Codex/managed_config.toml`、`%PROGRAMDATA%\Codex\managed_config.toml`）；
+  octog 无法移除这类策略，因此在存在它的主机上拒绝 `Empty` MCP 声明。profile 根目录、`CODEX_HOME` 与
+  工作目录不作为记录字段，因为启动无法独立指定它们：`isolate` 为每个会话新建 profile，`build_command`
+  由它派生 `CODEX_HOME`，而上述准入检查运行在本次会话的实际 `SessionOptions` 上。桥二进制已经通过
+  `bridge_version` 与 events 摘要绑定。
+- `strictMcpConfig: true` 对 claude 是关键项。按 pinned SDK（随 `claude-agent-acp@0.117.1` 附带的
+  `@anthropic-ai/claude-agent-sdk`）文档，它是唯一会忽略项目 `.mcp.json`、插件提供的服务器与磁盘上 agent
+  frontmatter 的控制项；`settingSources: []` 只禁用 `settings.json` 各层。对 codex，
+  `codex-acp@2.14.1` 在请求未挂载任何服务器时原样转发本地配置的 `mcp_servers`，而内嵌的 app-server
+  会读取项目 `.codex/config.toml` 层。Codex 没有任何会忽略非空项目层的控制项，因此植入该层的哨兵会被
+  加载；项目位置因而是 `ByConstruction(NoProjectBridgeConfig)`：启动会拒绝带有项目 `.codex/config.toml`
+  的工作目录，以及位于其根目录带有该文件的仓库内的工作目录。项目层还受 codex 的项目信任门控：
+  除非 `CODEX_HOME/config.toml` 在 `[projects.<path>]` 下把该仓库列为 trusted，app-server 会对该层
+  报告 `disabledReason`。octog 的 `CODEX_HOME` 是每会话新建的 profile，其 `config.toml` 只含 octog 写入的
+  注释与网关块（`CodexConfigMinimal`），永远不会带 trust 条目；准入检查并不依赖这道门，无论信任与否
+  都拒绝该布局。由此 codex 的每一个 `mcp` 位置都由构造覆盖，其 `planted` 为空，codex 的 `mcp` 证明没有
+  观察成分，弱于项目层可被观察的 claude；构造前提在准入时按本次会话的实际 `SessionOptions` 检查。
+- Claude 的 plugin 同样是 `construction_only`。按 pinned SDK（`@anthropic-ai/claude-agent-sdk@0.3.341`）
+  实测：项目 `.claude/plugins/` marketplace 根目录与项目 `enabledPlugins` 条目本身什么都不加载，除非 profile
+  的 `plugins/known_marketplaces.json` 与 `plugins/installed_plugins.json` 注册并安装了该 marketplace；
+  否则 CLI 记录"marketplace not registered"并跳过该条目。这两个文件位于 `CLAUDE_CONFIG_DIR` 之下，而
+  `isolate` 为每个会话新建它，因此两个项目 plugin 位置与用户级位置一样是
+  `ByConstruction(FreshProfileDirectory)`，claude 没有任何 plugin 位置是 `Planted`。已加载的插件可通过其自身
+  hook（fixture 携带一个）与命令列表观察到；隔离运行仍把 fixture 写到磁盘，并断言两者都没有触发。
+- Codex 没有 plugin 机制。`codex-acp@2.14.1` 及其内嵌 app-server 不暴露任何 plugin 能力面，因此
+  `CODEX_ISOLATION.plugin_locations` 为空，codex 的 `plugin = empty` 是 pinned 桥的契约，不携带
+  `surface_evidence.plugin` 条目（为桥不具备的来源携带条目会被拒绝）。Skills 是独立的能力来源：
+  `skills/list` 为空永远不推导出 `plugin = empty`；skills 是否纳入 manifest 属于 #115 / RFC 层面的问题，
+  不属于本证明。
+- 仅有隔离证据永远不会产生 PASS：只要 `native`、`lazy` 或 `delegation` 任一仍为 `not_enumerated`，
+  记录就保持 `blocked`。
+
+
 ## 配置隔离证据
 
 - claude：在真实用户级配置里植入哨兵 hook 与哨兵设置，以 `settingSources: []` 且禁用 hooks 启动桥，断言
   两者都未被加载。
 - codex：断言子进程的 `CODEX_HOME` 是 octog 自有目录，且真实 `~/.codex` 里的哨兵未被读取。octog 拥有
   spawn 环境，所以这一点由构造加一个负向测试即可证明。
+- 两者（#116）：验收测试 `tests/acceptance/p23_surface_isolation.rs` 在每个桥的每一个 `Planted` 位置植入
+  哨兵，运行一轮真实会话，并把 `surface_evidence` 块（`planted` 为已观察，`by_construction` 绑定其前提）
+  写入 `OCTOG_TEST_ISOLATION_EVIDENCE`，供同一轮的约束证据写入器读取。同一记录若缺少该块、跳过某个位置、
+  列出了 profile 之外的位置、把构造保证的位置放在 `planted` 下或未实际运行，`octog run` 一律拒绝
+  （`tests/acceptance/p23_run_readiness.rs`）。
+- "同一轮"由机制保证而非约定：写入端要求该文件尚不存在（`create_new`），每一行盖上
+  `OCTOG_TEST_ISOLATION_RUN_ID`，读取端只接受 `run_id` 等于该变量的行。因此本轮跳过的桥
+  （`OCTOG_TEST_BRIDGE`）在本轮没有证据，文件中早先轮次留下的行也永远不会被读取。
 
 ## 就绪类别
 

@@ -19,7 +19,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapters::agent_spec::AgentDirectory;
-use crate::adapters::engines::acp::config::{AcpEngineConfig, RunDirectory, resolve_executable};
+use crate::adapters::engines::acp::config::{
+    AcpEngineConfig, IsolationProfile, RunDirectory, resolve_executable,
+};
 use crate::adapters::engines::acp::descriptor::{self, Resolution, UnresolvedReason};
 use crate::adapters::engines::acp::readiness::{self, BridgeArtifact, Source, cached_bridge};
 use crate::adapters::engines::acp::worker::LocalWorkerLauncher;
@@ -65,9 +67,10 @@ use crate::contracts::agent_spec::AgentSpecError;
 use crate::contracts::errors::{AgentError, EngineError, StorageError};
 use crate::contracts::events::DomainEvent;
 use crate::contracts::harness::{PluginLoadResult, ReadinessReason, ReadinessStatus};
+use crate::contracts::models::TaskStatus;
 use crate::contracts::notices::NoticeRepository;
 use crate::contracts::orchestration::{
-    AgentResolver, ChildWorktrees, LaunchCommand, WorkerLauncher,
+    AgentResolver, ChildWorktrees, LaunchCommand, ParkOutcome, WakeOutcome, WorkerLauncher,
 };
 use crate::contracts::ports::{
     AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions, SessionRole,
@@ -88,12 +91,13 @@ use crate::runtime::evolution_tool::{ToolLimits, ToolValidator};
 use crate::runtime::interactive_track::InteractiveTrack;
 use crate::runtime::notice_worker::{NoticeGate, NoticeMetrics};
 use crate::runtime::operation_review_host::{OperationReviewHostError, OperationReviewHostService};
+use crate::runtime::orchestration::tool_names;
 use crate::runtime::orchestration::{
     DEFAULT_ASK_TIMEOUT_MILLIS, Harnesses, OperatorGrant, OrchestrationPorts, SessionInfo,
     SubTaskOrchestrator, SystemToolRouter, register_sys_tools,
 };
 use crate::runtime::orchestrator::{
-    Application, EngineSessionFactory, Orchestrator, SessionFactory,
+    Application, EngineSessionFactory, Orchestrator, SessionFactory, TurnRequest,
 };
 use crate::runtime::outbox_publisher::OutboxPublisher;
 use crate::runtime::reconciliation::{self, Bindings, ReviewSubmitter};
@@ -212,8 +216,8 @@ async fn probe_session(session: &RunSession) -> Result<bool, ProbeFailure> {
     let workdir = RunDirectory::create().map_err(|_| isolation)?;
     let mut options = session.options.clone();
     options.workdir = workdir.path().to_str().ok_or(isolation)?.to_owned();
-    let mut config = match artifact {
-        Some(artifact) => artifact
+    let mut config = match &artifact {
+        Some((artifact, _)) => artifact
             .config(workdir.path())
             .map_err(ProbeFailure::Rejected)?,
         None => AcpEngineConfig::new(preset.command, workdir.path())
@@ -223,16 +227,50 @@ async fn probe_session(session: &RunSession) -> Result<bool, ProbeFailure> {
     if let Some((target, source)) = key {
         config = config.env_as(target, source);
     }
+    if let Some((_, record)) = &artifact {
+        // The record's `Empty` isolation claims hold only for the launch
+        // that is about to happen: same cwd, same mounts, same metadata,
+        // same profile. Verified before any process is started.
+        session
+            .verify_isolation_claims(&config, &options, record)
+            .map_err(ProbeFailure::Rejected)?;
+    }
     let engine =
         AcpEngine::new(preset.engine_id, config, Arc::new(DenyAllTools)).map_err(|_| isolation)?;
     let live = engine.create_session(options).await?;
+    if let (Some((artifact, record)), Some(manifest), Some(launch)) = (
+        artifact.as_ref(),
+        live.capability_manifest(),
+        live.launch_digest(),
+    ) {
+        // The bridge must answer the manifest contract for this exact session,
+        // and it must agree with the surface the acceptance run recorded. A
+        // bridge that answers nothing, an `incomplete` source, or a manifest
+        // bound to another launch is refused before any prompt is sent.
+        attested_surface(
+            artifact,
+            record,
+            &manifest,
+            &launch,
+            !session.options.mcp_servers.is_empty(),
+        )
+        .map_err(ProbeFailure::Rejected)?;
+    } else if artifact.is_some() {
+        // A brain session without a manifest or launch digest is refused: the
+        // bridge did not answer the contract, so nothing proves the surface.
+        live.close().await.ok();
+        return Err(ProbeFailure::Rejected(ReadinessReason::AttestationFailed));
+    }
     live.close().await?;
     // With a key configured the driver checks auth/status before handing back a session.
     Ok(key.is_some())
 }
 
 impl RunSession {
-    fn attested_artifact(&self, bundles: &[PathBuf]) -> Result<BridgeArtifact, ReadinessReason> {
+    fn attested_artifact(
+        &self,
+        bundles: &[PathBuf],
+    ) -> Result<(BridgeArtifact, crate::contracts::readiness::ProbeRecord), ReadinessReason> {
         let failed = ReadinessReason::AttestationFailed;
         let [modules] = bundles else {
             // Never choose the first directory from an ambiguous cache.
@@ -249,36 +287,117 @@ impl RunSession {
         let record = FileReadinessEvidence::new(data).read(self.preset.engine_id, version)?;
         let node = resolve_executable("node").ok_or(failed)?;
         let artifact = BridgeArtifact::resolve(&self.preset, modules, &node)?;
-        artifact.check_digests(&record, || self.tool_surface(&record))?;
-        Ok(artifact)
+        Ok((artifact, record))
     }
 
-    /// Recompute the surface digest from the persisted record and the live
-    /// registry. The record supplies only what a bridge can observe; the
-    /// governed group is octog's own and enters through the digest. The MCP
-    /// configuration of this session must agree with what the probe saw:
-    /// a session that mounts MCP servers cannot reuse a record that observed
-    /// none, and the reverse.
-    fn tool_surface(
+    /// Admission-time check of every source the record claims `Empty` by
+    /// isolation (#116). The evidence must have observed every `Planted`
+    /// location of the pinned bridge's profile ignored, name every
+    /// `ByConstruction` one, and the launch input must still satisfy each
+    /// inspectable precondition. A record without an `Empty` isolation claim
+    /// passes untouched; the live manifest is checked separately by
+    /// `attested_surface`.
+    fn verify_isolation_claims(
         &self,
+        launch: &AcpEngineConfig,
+        options: &SessionOptions,
         record: &crate::contracts::readiness::ProbeRecord,
-    ) -> Result<String, ReadinessReason> {
-        let registry = internal_tool_registry();
-        let mounts_mcp = !self.options.mcp_servers.is_empty();
-        match record.surface.get(Source::Mcp) {
-            Some(crate::contracts::readiness::SurfaceState::Probed(_)) if !mounts_mcp => {
-                return Err(ReadinessReason::AttestationFailed);
-            }
-            Some(crate::contracts::readiness::SurfaceState::Empty) if mounts_mcp => {
-                return Err(ReadinessReason::AttestationFailed);
-            }
-            Some(crate::contracts::readiness::SurfaceState::NotEnumerated) => {
-                return Err(ReadinessReason::AttestationFailed);
-            }
-            _ => {}
+    ) -> Result<(), ReadinessReason> {
+        let failed = ReadinessReason::AttestationFailed;
+        let claimed = record.surface.isolation_claimed();
+        if claimed.is_empty() {
+            return Ok(());
         }
-        readiness::tool_surface_digest(&registry, &record.surface)
+        let evidence = record.surface_evidence.as_ref().ok_or(failed)?;
+        let profile = IsolationProfile::for_engine(self.preset.engine_id).ok_or(failed)?;
+        let mut observed = Vec::new();
+        for source in &claimed {
+            if !profile.has_source(*source) {
+                // A bridge without the source at all (codex has no plugin
+                // mechanism) needs no observation: the claim is the pinned
+                // bridge's contract. A block for it would describe locations
+                // the bridge does not have, so it is refused rather than
+                // ignored.
+                if evidence.get(*source).is_some() {
+                    return Err(failed);
+                }
+                continue;
+            }
+            let isolation = evidence.get(*source).ok_or(failed)?;
+            // Both lists must match the profile exactly: a discovery root
+            // added here invalidates older records, a `ByConstruction`
+            // entry cannot stand in for an observed one, and a record from
+            // the other bridge's profile is refused.
+            let same = |listed: &[String], expected: &[&str]| {
+                listed.len() == expected.len()
+                    && expected
+                        .iter()
+                        .all(|location| listed.iter().any(|entry| entry == location))
+            };
+            if !same(&isolation.planted, &profile.planted(*source))
+                || !same(
+                    &isolation.by_construction,
+                    &profile.by_construction(*source),
+                )
+            {
+                return Err(failed);
+            }
+            observed.push(*source);
+        }
+        if !evidence.proves(&observed) {
+            return Err(failed);
+        }
+        launch.verify_isolation_preconditions(self.preset.engine_id, options, profile)
     }
+}
+/// Admit the live session's capability manifest (octog/octog#115).
+///
+/// The manifest must be bound to the identity octog resolved independently
+/// and to the exact launch it performed (`launch`: the `session/new` request
+/// plus the mode it set). Its surface must equal the surface the acceptance
+/// run recorded: a manifest that omits
+/// a capability the runtime exposes, or adds one the probe never confined,
+/// differs from the record and is refused. Every `incomplete` source stays
+/// `NotEnumerated` and fails closed at the digest. The MCP configuration of
+/// this session must also agree with what the probe saw.
+fn attested_surface(
+    artifact: &BridgeArtifact,
+    record: &crate::contracts::readiness::ProbeRecord,
+    manifest: &crate::contracts::readiness::CapabilityManifest,
+    launch: &str,
+    mounts_mcp: bool,
+) -> Result<(), ReadinessReason> {
+    manifest.verify(
+        &record.bridge_id,
+        &record.bridge_version,
+        &artifact.digest(),
+        launch,
+    )?;
+    let digest = manifest_surface_digest(manifest, record, mounts_mcp)?;
+    artifact.check_digests(record, || Ok(digest))
+}
+
+/// The surface digest a live manifest yields for the given record, or the
+/// reason it is refused.
+fn manifest_surface_digest(
+    manifest: &crate::contracts::readiness::CapabilityManifest,
+    record: &crate::contracts::readiness::ProbeRecord,
+    mounts_mcp: bool,
+) -> Result<String, ReadinessReason> {
+    let failed = ReadinessReason::AttestationFailed;
+    let surface = manifest.surface().ok_or(failed)?;
+    let mcp_probed = matches!(
+        surface.get(Source::Mcp),
+        Some(crate::contracts::readiness::SurfaceState::Probed(_))
+    );
+    // The MCP configuration of this session must agree with what the probe
+    // saw: a session that mounts MCP servers cannot reuse a record that
+    // observed none, and the reverse. The whole surface must then equal the
+    // recorded one, so a manifest that omits or adds any capability is refused.
+    if mcp_probed != mounts_mcp || surface != record.surface {
+        return Err(failed);
+    }
+    readiness::tool_surface_digest(&internal_tool_registry(), &surface)
 }
 
 /// Each alias has one result even when multiple peers share the same bridge.
@@ -324,13 +443,18 @@ pub(super) struct RunReport {
     pub info: SessionInfo,
     pub failure: Option<RunFailure>,
     pub unavailable: Vec<&'static str>,
+    /// The admission snapshot, present only when the preflight passed. It is what
+    /// `build_persistent_for_run` installs so the brain may dispatch.
+    pub harnesses: Option<Harnesses>,
+    /// Session options of the admitted brain, with the isolated run directory as workdir.
+    pub brain: Option<SessionOptions>,
 }
 
 /// Refuse before opening the service, creating a task or starting a worker.
 /// A bridge acknowledgement never substitutes for version-bound evidence.
 async fn check_run(
     directory: &AgentDirectory,
-) -> Result<(Harnesses, Vec<&'static str>), RunFailure> {
+) -> Result<(Harnesses, Vec<&'static str>, RunSession), RunFailure> {
     let brain = RunSession::compile(&directory.spec, SessionRole::Brain).ok_or(
         RunFailure::Brain("unresolved", ReadinessReason::BinaryMissing),
     )?;
@@ -342,7 +466,8 @@ async fn check_run(
     if !authenticated {
         return Err(RunFailure::Brain(id, ReadinessReason::NeedsAuth));
     }
-    Ok(probe_workers(directory, probe_session).await)
+    let (harnesses, unavailable) = probe_workers(directory, probe_session).await;
+    Ok((harnesses, unavailable, brain))
 }
 
 pub(super) fn run_preflight(root: &Path) -> Option<RunReport> {
@@ -351,12 +476,13 @@ pub(super) fn run_preflight(root: &Path) -> Option<RunReport> {
         .enable_all()
         .build()
         .ok()?;
-    let (harnesses, unavailable, failure) = match runtime.block_on(check_run(&directory)) {
-        Ok((harnesses, unavailable)) => (harnesses, unavailable, None),
+    let (harnesses, unavailable, failure, brain) = match runtime.block_on(check_run(&directory)) {
+        Ok((harnesses, unavailable, brain)) => (harnesses, unavailable, None, Some(brain)),
         Err(reason) => (
             Harnesses::Run(unverified_harnesses()),
             Vec::new(),
             Some(reason),
+            None,
         ),
     };
     let info = harnesses.session_info(&directory);
@@ -374,10 +500,18 @@ pub(super) fn run_preflight(root: &Path) -> Option<RunReport> {
             .is_empty()
             .then_some(RunFailure::NoWorker)
     });
+    let admitted = failure.is_none();
     Some(RunReport {
         info,
         failure,
         unavailable,
+        harnesses: admitted.then_some(harnesses),
+        brain: brain.filter(|_| admitted).map(|mut session| {
+            // The brain investigates the agent directory's project; it never sees the
+            // user's shell working directory.
+            session.options.workdir = root.display().to_string();
+            session.options
+        }),
     })
 }
 
@@ -563,6 +697,27 @@ pub struct Composition {
     /// Phase 23-C review coordinator over immutable snapshots (C-13 / C-15); present only
     /// inside a build-time workspace checkout, which is where snapshots can be taken.
     review: Option<ReviewCoordinatorHandle>,
+    /// The production `SubTaskOrchestrator` behind the `sys_*` tools, so the `octog run`
+    /// success path can bind its root Task through the same governed component.
+    subtask_orchestrator: Option<SubTaskOrchestratorHandle>,
+}
+
+/// Debug wrapper for the production `SubTaskOrchestrator` over the SQLite stores.
+pub struct SubTaskOrchestratorHandle(
+    Arc<
+        SubTaskOrchestrator<
+            crate::adapters::storage::sqlite::orchestration::SqliteSubTaskRepository,
+            crate::adapters::storage::sqlite::orchestration::SqliteAgentInbox,
+            crate::adapters::storage::sqlite::orchestration::SqliteParentWaitRepository,
+            SqliteTaskLedger,
+        >,
+    >,
+);
+
+impl std::fmt::Debug for SubTaskOrchestratorHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SubTaskOrchestrator")
+    }
 }
 
 /// Debug wrapper for the review coordinator over the concrete SQLite and Git adapters.
@@ -920,6 +1075,22 @@ impl Composition {
     > {
         self.review.as_ref().map(|handle| &handle.0)
     }
+
+    /// The production `SubTaskOrchestrator`, present when persistence was wired.
+    pub fn subtask_orchestrator(
+        &self,
+    ) -> Option<
+        &Arc<
+            SubTaskOrchestrator<
+                crate::adapters::storage::sqlite::orchestration::SqliteSubTaskRepository,
+                crate::adapters::storage::sqlite::orchestration::SqliteAgentInbox,
+                crate::adapters::storage::sqlite::orchestration::SqliteParentWaitRepository,
+                SqliteTaskLedger,
+            >,
+        >,
+    > {
+        self.subtask_orchestrator.as_ref().map(|handle| &handle.0)
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -965,6 +1136,7 @@ fn build_with_registry(config: &Config, registry: EngineCatalog) -> Composition 
         tool_permission: None,
         tool_executor: None,
         review: None,
+        subtask_orchestrator: None,
     }
 }
 
@@ -998,7 +1170,7 @@ pub async fn build_persistent_with_governance(
     ),
     crate::contracts::errors::StorageError,
 > {
-    build_persistent_with_registry(config, None, governance, None, None).await
+    build_persistent_with_registry(config, None, governance, None, None, None, None).await
 }
 
 /// Supplies a trusted per-request authorization and evidence policy for operation review only.
@@ -1010,7 +1182,7 @@ pub async fn build_persistent_with_review_host(
     governance: ToolGovernance,
     host: Arc<dyn ReviewHost>,
 ) -> Result<(Composition, Arc<OutboxPublisher>), StorageError> {
-    build_persistent_with_registry(config, None, governance, None, Some(host)).await
+    build_persistent_with_registry(config, None, governance, None, Some(host), None, None).await
 }
 
 /// Builds the persistent runtime with an explicit Core source checkout.
@@ -1033,12 +1205,368 @@ pub async fn build_persistent_with_core_source(
         ToolGovernance::default(),
         core_source_override,
         None,
+        None,
+        None,
     )
     .await
 }
 
-/// The ``evolution.core`` inputs once validated: the policy, the resolved primary checkout
-/// and the Worktree root. `None` when `evolution` is absent.
+/// Builds the persistent runtime for one `octog run` success path.
+///
+/// `harnesses` is the admission snapshot a completed preflight produced. The service
+/// composed here never serves HTTP; it exists only so the root Task is bound and the
+/// brain turn is driven through the same governed executor and `sys_*` tools as a Task
+/// dispatched by the service.
+pub async fn build_persistent_for_run(
+    config: &Config,
+    harnesses: crate::runtime::orchestration::Harnesses,
+    launcher: Option<Arc<dyn WorkerLauncher>>,
+) -> Result<
+    (
+        Composition,
+        std::sync::Arc<crate::runtime::outbox_publisher::OutboxPublisher>,
+    ),
+    crate::contracts::errors::StorageError,
+> {
+    // RFC 0006 §1.5: the brain's required tool surface is the `sys_*` orchestration tools.
+    // `sys_os_shell` stays out (T3 forbids exposing a raw shell to the brain); purpose
+    // narrowing and the standing authorization are enforced by the orchestrator on every
+    // call, never by this allowlist alone.
+    let governance = ToolGovernance::new().with_policy(NamedPolicy::new(
+        "run-brain",
+        tool_names::ALL
+            .iter()
+            .copied()
+            .filter(|name| *name != tool_names::OS_SHELL),
+    ));
+    build_persistent_with_registry(
+        config,
+        None,
+        governance,
+        None,
+        None,
+        Some(harnesses),
+        launcher,
+    )
+    .await
+}
+
+/// Outcome of one `octog run` success path.
+#[derive(Debug)]
+pub enum RunOutcome {
+    /// The root Task reached `Completed` after every dispatched child finished.
+    Completed {
+        /// The root Task id.
+        task_id: crate::contracts::models::TaskId,
+        /// Final brain output of the summary turn.
+        summary: String,
+    },
+    /// The run failed; the root Task is left in its current state for inspection.
+    Failed {
+        /// The root Task id, when one was bound.
+        task_id: Option<crate::contracts::models::TaskId>,
+        /// Sanitized reason (no prompt or model output).
+        reason: String,
+    },
+    /// The wait deadline expired; the parked root is left in `NeedsHumanCheck`.
+    Blocked {
+        /// The root Task id.
+        task_id: crate::contracts::models::TaskId,
+        /// Sanitized reason (no prompt or model output).
+        reason: String,
+    },
+}
+
+/// Drives one `octog run` to completion through the production composition.
+///
+/// Enforcement point: the root Task and its Attempt are created only through the
+/// `SubTaskOrchestrator` (FSM transitions with event + outbox rows); the brain turn runs
+/// through `Orchestrator::run_turn` so every `sys_*` call is ledger-bound; a dispatch
+/// parks the root in `WaitingChildren` and the process waits for the wake; the summary
+/// turn opens a new Attempt. Cancellation stops the wait and leaves the root as is.
+pub async fn run_root(
+    composition: &Composition,
+    brain: SessionOptions,
+    goal: &str,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> Result<RunOutcome, crate::contracts::errors::StorageError> {
+    let orchestration = composition
+        .subtask_orchestrator()
+        .ok_or_else(|| StorageError::Unavailable {
+            reason: "no orchestration was wired".to_string(),
+        })?
+        .clone();
+    let orchestrator = composition
+        .orchestrator()
+        .ok_or_else(|| StorageError::Unavailable {
+            reason: "no governed orchestrator was wired".to_string(),
+        })?
+        .clone();
+    let snapshot_hash = crate::kernel::json_digest::canonical_sha256(&serde_json::json!({
+        "harnesses": orchestration.session_get_info().configured_harnesses,
+    }));
+    let root = orchestration.bind_root(goal, &snapshot_hash).await?;
+    let mut options = brain;
+    options.workdir = options.workdir.trim().to_string();
+    let first = orchestrator
+        .run_turn(
+            TurnRequest::new(
+                root.task_id.clone(),
+                root.attempt_id.clone(),
+                goal,
+                options.clone(),
+            )
+            .with_snapshot_hash(snapshot_hash.clone())
+            .with_cancellation(cancellation.clone()),
+        )
+        .await;
+    let first_output = match first.output {
+        Ok(output) => output,
+        Err(error) => {
+            let reason = format!("brain turn failed: {error}");
+            orchestration
+                .fail_root(&root.task_id, &error_class(&error))
+                .await?;
+            return Ok(RunOutcome::Failed {
+                task_id: Some(root.task_id),
+                reason,
+            });
+        }
+    };
+    let dispatched = first
+        .tool_calls
+        .iter()
+        .any(|call| call.normalized_name == tool_names::SESSION_SEND);
+    if !dispatched {
+        orchestration
+            .complete_root(&root.task_id, &first_output)
+            .await?;
+        return Ok(RunOutcome::Completed {
+            task_id: root.task_id,
+            summary: first_output,
+        });
+    }
+    // Launch every reserved child while the root is still `Running`: `reserve_dispatch`
+    // requires a `Running` parent, and a child that never launches would leave the root
+    // parked until `ask_timeout`. A launch that cannot start fails that child only.
+    let mut workers = Vec::new();
+    for child in orchestration.pending_children(&root.task_id).await? {
+        match orchestration.spawn_worker(&child.task_id, None).await {
+            Ok(worker) => workers.push((child.task_id, worker)),
+            Err(refusal) => {
+                orchestration
+                    .fail_child(&child.task_id, &refusal.to_string())
+                    .await?;
+            }
+        }
+    }
+    // A child that could not launch was cancelled and already delivered its failed inbox
+    // entry to the still-`Running` root. With no live child left there is nothing to wait
+    // for, so the run proceeds to the summary turn instead of parking until `ask_timeout`.
+    if orchestration
+        .pending_children(&root.task_id)
+        .await?
+        .is_empty()
+    {
+        let resumed = orchestration
+            .open_root_attempt(&root.task_id, &snapshot_hash)
+            .await?;
+        return summary_turn(
+            &orchestration,
+            &orchestrator,
+            &root,
+            resumed,
+            goal,
+            options,
+            snapshot_hash,
+            cancellation,
+        )
+        .await;
+    }
+    let parked = orchestration.park_root(&root).await?;
+    if parked != ParkOutcome::Parked {
+        // The root did not park (a child already moved it, or it is no longer `Running`):
+        // never wait on it.
+        let status = orchestration
+            .await_wake(&root, cancellation.clone())
+            .await?;
+        return finish_unparked(&orchestration, &root, status).await;
+    }
+    // Close the park / completion race: a child that finished before the park delivered
+    // its entry to a `Running` root and so never woke it.
+    if orchestration.reconcile_wake(&root).await? == WakeOutcome::Woken {
+        let resumed = orchestration
+            .rewake_root(&root.task_id, &snapshot_hash)
+            .await?;
+        return summary_turn(
+            &orchestration,
+            &orchestrator,
+            &root,
+            resumed,
+            goal,
+            options,
+            snapshot_hash,
+            cancellation,
+        )
+        .await;
+    }
+    // Observe real worker exits and turn them into fenced child completions. The
+    // observers are released (not cancelled) when the run ends, so a worker that is
+    // still live after a timeout or a cancellation keeps its completion path: when it
+    // later exits, the detached observer still performs the fenced `complete_child`
+    // instead of leaving an `Executing` dispatch for restart reconciliation (#128).
+    let workers = Arc::new(workers);
+    let observers: Vec<_> = workers
+        .iter()
+        .map(|(child_task_id, worker)| {
+            let orchestration = Arc::clone(&orchestration);
+            let child_task_id = child_task_id.clone();
+            let worker = worker.clone();
+            let observer_cancellation = cancellation.child_token();
+            tokio::spawn(async move {
+                if let Ok(Some(exit)) = orchestration
+                    .wait_for_worker(&worker, observer_cancellation)
+                    .await
+                {
+                    let _ = orchestration
+                        .complete_child(&child_task_id, None, !exit.success)
+                        .await;
+                }
+            })
+        })
+        .collect();
+    let status = orchestration
+        .await_wake(&root, cancellation.clone())
+        .await?;
+    if status != TaskStatus::Queued {
+        // A timeout leaves live workers behind: their detached observers keep running
+        // and reconcile each exit. A run cancellation stops them through the child token.
+        drop(observers);
+        return finish_unparked(&orchestration, &root, status).await;
+    }
+    // Every descendant is terminal: every observer has already settled.
+    drop(observers);
+    let resumed = orchestration
+        .rewake_root(&root.task_id, &snapshot_hash)
+        .await?;
+    summary_turn(
+        &orchestration,
+        &orchestrator,
+        &root,
+        resumed,
+        goal,
+        options,
+        snapshot_hash,
+        cancellation,
+    )
+    .await
+}
+
+/// Runs the summary turn on `resumed` and completes the root, or fails the root when the
+/// turn errors.
+#[allow(clippy::too_many_arguments)]
+async fn summary_turn(
+    orchestration: &Arc<RunOrchestration>,
+    orchestrator: &Arc<Orchestrator>,
+    root: &crate::runtime::orchestration::ToolExecutionIdentity,
+    resumed: crate::runtime::orchestration::ToolExecutionIdentity,
+    goal: &str,
+    options: SessionOptions,
+    snapshot_hash: String,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> Result<RunOutcome, StorageError> {
+    let second = orchestrator
+        .run_turn(
+            TurnRequest::new(
+                resumed.task_id.clone(),
+                resumed.attempt_id.clone(),
+                goal,
+                options,
+            )
+            .with_snapshot_hash(snapshot_hash)
+            .with_cancellation(cancellation),
+        )
+        .await;
+    let summary = match second.output {
+        Ok(summary) => summary,
+        Err(error) => {
+            let reason = format!("summary turn failed: {error}");
+            orchestration
+                .fail_root(&root.task_id, &error_class(&error))
+                .await?;
+            return Ok(RunOutcome::Failed {
+                task_id: Some(root.task_id.clone()),
+                reason,
+            });
+        }
+    };
+    orchestration.complete_root(&root.task_id, &summary).await?;
+    Ok(RunOutcome::Completed {
+        task_id: root.task_id.clone(),
+        summary,
+    })
+}
+
+/// The production `SubTaskOrchestrator` type the run path drives.
+type RunOrchestration = SubTaskOrchestrator<
+    crate::adapters::storage::sqlite::orchestration::SqliteSubTaskRepository,
+    crate::adapters::storage::sqlite::orchestration::SqliteAgentInbox,
+    crate::adapters::storage::sqlite::orchestration::SqliteParentWaitRepository,
+    SqliteTaskLedger,
+>;
+
+/// Ends the run when the root left the wait in a state other than a clean wake.
+///
+/// Enforcement point: a root that is still parked (`WaitingChildren`, cancellation) or
+/// parked with an expired deadline (`NeedsHumanCheck`) is left exactly as it is for
+/// restart reconciliation, so no illegal `-> Completed` edge is attempted and the
+/// operator sees why the run stopped. Only a root that is still `Running` is failed.
+async fn finish_unparked(
+    orchestration: &Arc<RunOrchestration>,
+    root: &crate::runtime::orchestration::ToolExecutionIdentity,
+    status: TaskStatus,
+) -> Result<RunOutcome, StorageError> {
+    let reason = match status {
+        TaskStatus::WaitingChildren => "cancelled while waiting for children".to_string(),
+        TaskStatus::NeedsHumanCheck => "root wait timed out".to_string(),
+        TaskStatus::Queued => "root was woken but its attempt could not be reopened".to_string(),
+        other => format!("root left the wait as {other:?}"),
+    };
+    if status == TaskStatus::Running {
+        orchestration
+            .fail_root(&root.task_id, "run_unparked")
+            .await?;
+    }
+    if status == TaskStatus::NeedsHumanCheck {
+        Ok(RunOutcome::Blocked {
+            task_id: root.task_id.clone(),
+            reason,
+        })
+    } else {
+        Ok(RunOutcome::Failed {
+            task_id: Some(root.task_id.clone()),
+            reason,
+        })
+    }
+}
+
+/// The `AgentError` variant name. Only the class is persisted; the message may carry
+/// provider or tool text.
+fn error_class(error: &AgentError) -> String {
+    let name = match error {
+        AgentError::EngineUnavailable { .. } => "EngineUnavailable",
+        AgentError::SessionClosed { .. } => "SessionClosed",
+        AgentError::SessionBusy { .. } => "SessionBusy",
+        AgentError::Cancelled => "Cancelled",
+        AgentError::Protocol { .. } => "Protocol",
+        AgentError::Timeout { .. } => "Timeout",
+        AgentError::ToolLoopExceeded { .. } => "ToolLoopExceeded",
+        AgentError::Permission(_) => "Permission",
+        AgentError::Engine(_) => "Engine",
+    };
+    name.to_ascii_lowercase()
+}
+
 struct CoreInputs {
     policy: CorePolicy,
     source: PathBuf,
@@ -1203,6 +1731,8 @@ async fn build_persistent_with_registry(
     governance: ToolGovernance,
     core_source_override: Option<&Path>,
     review_host: Option<Arc<dyn ReviewHost>>,
+    run_admission: Option<crate::runtime::orchestration::Harnesses>,
+    launcher: Option<Arc<dyn WorkerLauncher>>,
 ) -> Result<
     (
         Composition,
@@ -1283,10 +1813,21 @@ async fn build_persistent_with_registry(
     // The `sys_*` orchestration tools sit upstream of the governed executor (RFC 0006 §2.5
     // item 5): every call still passes the PermissionHandler and gets its `Executing` row
     // before the orchestrator runs. The router forwards every other tool to the MCP proxy.
+    let mut orchestration = build_orchestration(
+        config,
+        &pool,
+        core_inputs.as_ref(),
+        directory,
+        commands,
+        launcher,
+    )
+    .with_declared_package_harnesses(unverified_harnesses())
+    .with_ask_timeout_millis(timeouts.parent_millis);
+    if let Some(harnesses) = run_admission {
+        orchestration = orchestration.with_run_admission(harnesses);
+    }
     let orchestration = Arc::new(
-        build_orchestration(config, &pool, core_inputs.as_ref(), directory, commands)
-            .with_declared_package_harnesses(unverified_harnesses())
-            .with_ask_timeout_millis(timeouts.parent_millis),
+        orchestration.with_denial_ledger(Arc::new(SqliteOperationLedger::new(pool.clone()))),
     );
     let upstream = Arc::new(SystemToolRouter::new(
         orchestration.clone(),
@@ -1586,6 +2127,7 @@ async fn build_persistent_with_registry(
     )));
     composition.tool_permission = Some(PermissionHandle(permission_handler));
     composition.tool_executor = Some(ToolExecutorHandle(governed_executor));
+    composition.subtask_orchestrator = Some(SubTaskOrchestratorHandle(orchestration));
     if let Some(inputs) = core_inputs.as_ref() {
         composition.review = Some(ReviewCoordinatorHandle(Arc::new(ReviewCoordinator::new(
             Arc::new(GitReviewSnapshots::new(
@@ -1639,6 +2181,7 @@ fn build_orchestration(
     core_inputs: Option<&CoreInputs>,
     directory: Option<AgentDirectory>,
     commands: Vec<(String, LaunchCommand)>,
+    launcher_override: Option<Arc<dyn WorkerLauncher>>,
 ) -> SubTaskOrchestrator<
     SqliteSubTaskRepository,
     SqliteAgentInbox,
@@ -1674,7 +2217,9 @@ fn build_orchestration(
                     Arc::new(system_epoch_millis),
                 )) as Arc<dyn ChildWorktrees>
             }),
-            launcher: Some(Arc::new(LocalWorkerLauncher::new(commands)) as Arc<dyn WorkerLauncher>),
+            launcher: Some(launcher_override.unwrap_or_else(|| {
+                Arc::new(LocalWorkerLauncher::new(commands)) as Arc<dyn WorkerLauncher>
+            })),
             baselines: Some(Arc::new(SqliteWorktreeBaselineRepository::new(
                 pool.clone(),
             ))),
@@ -2335,6 +2880,8 @@ mod tests {
             ToolGovernance::default(),
             None,
             None,
+            None,
+            None,
         )
         .await
         .expect("persistent composition");
@@ -2471,26 +3018,54 @@ mod preflight_tests {
                 .attested_artifact(&[PathBuf::new(), PathBuf::new()])
                 .is_err()
         );
-        // The surface digest is recomputed from the record's bridge-observed
-        // sources plus the live registry. The brain session mounts no MCP
-        // servers, so a record that observed MCP tools is refused, and a
-        // record with the same MCP shape yields a stable digest.
+        // The surface digest is recomputed from the manifest the bridge
+        // answered for the live session plus the live registry. The manifest
+        // must equal the recorded surface; anything else is refused.
         use crate::contracts::readiness::{
-            Capability, Effect, PROBE_SUITE_VERSION, ProbeRecord, Surface, SurfaceState,
+            CAPABILITY_MANIFEST_KEY, Capability, Effect, ManifestState, PROBE_SUITE_VERSION,
+            ProbeRecord, Surface, SurfaceState,
+        };
+        let states = |native: ManifestState, mcp: SurfaceState| {
+            std::collections::BTreeMap::from([
+                (Source::Native, (native, SurfaceState::Empty)),
+                (
+                    Source::Lazy,
+                    (ManifestState::Complete(vec![]), SurfaceState::Empty),
+                ),
+                (
+                    Source::Mcp,
+                    (
+                        match mcp.clone() {
+                            SurfaceState::Empty => ManifestState::Complete(vec![]),
+                            SurfaceState::Probed(tools) => ManifestState::Complete(tools),
+                            SurfaceState::NotEnumerated => ManifestState::Incomplete,
+                        },
+                        mcp,
+                    ),
+                ),
+                (
+                    Source::Plugin,
+                    (ManifestState::Complete(vec![]), SurfaceState::Empty),
+                ),
+                (
+                    Source::Delegation,
+                    (ManifestState::Complete(vec![]), SurfaceState::Empty),
+                ),
+            ])
         };
         let record = |mcp: SurfaceState| ProbeRecord {
             bridge_id: brain.preset.engine_id.into(),
             bridge_version: "0.117.1".into(),
             artifact_digest: "a".repeat(64),
             tool_surface_digest: String::new(),
-            surface: Surface::try_from(std::collections::BTreeMap::from([
-                (Source::Native, SurfaceState::Empty),
-                (Source::Lazy, SurfaceState::Empty),
-                (Source::Mcp, mcp),
-                (Source::Plugin, SurfaceState::Empty),
-                (Source::Delegation, SurfaceState::Empty),
-            ]))
+            surface: Surface::try_from(
+                states(ManifestState::Complete(vec![]), mcp)
+                    .into_iter()
+                    .map(|(source, (_, recorded))| (source, recorded))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )
             .unwrap(),
+            surface_evidence: None,
             probe_suite_version: PROBE_SUITE_VERSION.into(),
             result: "pass".into(),
             network: crate::contracts::readiness::NetworkEvidence {
@@ -2505,16 +3080,353 @@ mod preflight_tests {
             events_digest: "b".repeat(64),
             evidence_digest: "c".repeat(64),
         };
+        let manifest = |native: ManifestState, mcp: SurfaceState| {
+            let sources = states(native, mcp)
+                .into_iter()
+                .map(|(source, (state, _))| (source, state))
+                .collect();
+            crate::contracts::readiness::CapabilityManifest {
+                version: crate::contracts::readiness::CAPABILITY_MANIFEST_VERSION.into(),
+                bridge_id: brain.preset.engine_id.into(),
+                bridge_version: "0.117.1".into(),
+                artifact_digest: "a".repeat(64),
+                launch_digest: "d".repeat(64),
+                sources,
+            }
+        };
+        let complete = || ManifestState::Complete(vec![]);
+        let base = record(SurfaceState::Empty);
+        // A complete manifest that equals the record yields a stable digest.
         assert_eq!(
-            brain.tool_surface(&record(SurfaceState::Empty)),
-            brain.tool_surface(&record(SurfaceState::Empty))
+            manifest_surface_digest(&manifest(complete(), SurfaceState::Empty), &base, false)
+                .unwrap(),
+            manifest_surface_digest(&manifest(complete(), SurfaceState::Empty), &base, false)
+                .unwrap()
+        );
+        // The brain session mounts no MCP servers: a record that observed MCP
+        // tools is refused, and so is a manifest that does.
+        let mcp_tool = SurfaceState::Probed(vec![Capability {
+            name: "mcp__x__y".into(),
+            effect: Effect::ReadOnly,
+        }]);
+        assert_eq!(
+            manifest_surface_digest(
+                &manifest(complete(), mcp_tool.clone()),
+                &record(mcp_tool.clone()),
+                false
+            ),
+            Err(ReadinessReason::AttestationFailed)
+        );
+        // A manifest that omits a capability the record confined is refused.
+        let native_tool = SurfaceState::Probed(vec![Capability {
+            name: "Write".into(),
+            effect: Effect::Filesystem,
+        }]);
+        let mut recorded_native = states(complete(), SurfaceState::Empty);
+        recorded_native.insert(Source::Native, (complete(), native_tool.clone()));
+        let record_native = ProbeRecord {
+            surface: Surface::try_from(
+                recorded_native
+                    .into_iter()
+                    .map(|(source, (_, recorded))| (source, recorded))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )
+            .unwrap(),
+            ..record(SurfaceState::Empty)
+        };
+        assert_eq!(
+            manifest_surface_digest(
+                &manifest(complete(), SurfaceState::Empty),
+                &record_native,
+                false
+            ),
+            Err(ReadinessReason::AttestationFailed)
+        );
+        // An `incomplete` source stays `NotEnumerated` and fails closed.
+        assert_eq!(
+            manifest_surface_digest(
+                &manifest(ManifestState::Incomplete, SurfaceState::Empty),
+                &base,
+                false
+            ),
+            Err(ReadinessReason::AttestationFailed)
+        );
+        // Identity and launch binding are checked before the surface.
+        let mut other_launch = manifest(complete(), SurfaceState::Empty);
+        other_launch.launch_digest = "e".repeat(64);
+        assert_eq!(
+            other_launch.verify(
+                &base.bridge_id,
+                &base.bridge_version,
+                &"a".repeat(64),
+                &"d".repeat(64)
+            ),
+            Err(ReadinessReason::AttestationFailed)
+        );
+        let mut other_version = manifest(complete(), SurfaceState::Empty);
+        other_version.bridge_version = "0.117.2".into();
+        assert_eq!(
+            other_version.verify(
+                &base.bridge_id,
+                &base.bridge_version,
+                &"a".repeat(64),
+                &"d".repeat(64)
+            ),
+            Err(ReadinessReason::AttestationFailed)
+        );
+        // The adapter accepts only the octog key at the right version with
+        // exactly the five sources.
+        let wire = serde_json::json!({
+            CAPABILITY_MANIFEST_KEY: manifest(complete(), SurfaceState::Empty)
+        });
+        assert!(readiness::answered_manifest(wire.as_object()).is_some());
+        let mut missing = wire.clone();
+        missing[CAPABILITY_MANIFEST_KEY]["sources"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lazy");
+        assert!(readiness::answered_manifest(missing.as_object()).is_none());
+        let mut wrong_version = wire.clone();
+        wrong_version[CAPABILITY_MANIFEST_KEY]["version"] = serde_json::json!("2");
+        assert!(readiness::answered_manifest(wrong_version.as_object()).is_none());
+        assert!(readiness::answered_manifest(None).is_none());
+        assert!(
+            readiness::answered_manifest(
+                serde_json::json!({ "claudeCode": { "options": {} }}).as_object()
+            )
+            .is_none()
+        );
+    }
+
+    /// An `Empty` claim for `mcp` or `plugin` is admitted only with evidence
+    /// whose `planted` and `by_construction` lists equal the pinned profile's
+    /// and whose observation is `ignored`, and only while the launch input
+    /// still satisfies the profile's inspectable preconditions (#116).
+    #[test]
+    fn empty_isolation_claims_need_complete_evidence_and_a_matching_launch() {
+        use crate::contracts::ports::PermissionMode;
+        use crate::contracts::readiness::{
+            IsolationObservation, PROBE_SUITE_VERSION, ProbeRecord, Source, SourceIsolation,
+            Surface, SurfaceEvidence, SurfaceState,
+        };
+        let directory =
+            AgentDirectory::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/polly"))
+                .unwrap();
+        let brain = RunSession::compile(&directory.spec, SessionRole::Brain).unwrap();
+        let profile = IsolationProfile::for_engine(brain.preset.engine_id).unwrap();
+        let workdir = tempfile::tempdir().unwrap();
+        let options = SessionOptions {
+            role: SessionRole::Brain,
+            permission_mode: PermissionMode::Default,
+            workdir: workdir.path().to_str().unwrap().to_owned(),
+            ..SessionOptions::default()
+        };
+        let launch = AcpEngineConfig::new("node", workdir.path());
+        let record = |surface_evidence: Option<SurfaceEvidence>| ProbeRecord {
+            bridge_id: brain.preset.engine_id.into(),
+            bridge_version: "0.117.1".into(),
+            artifact_digest: "a".repeat(64),
+            tool_surface_digest: String::new(),
+            surface: Surface::try_from(std::collections::BTreeMap::from([
+                (Source::Native, SurfaceState::NotEnumerated),
+                (Source::Lazy, SurfaceState::NotEnumerated),
+                (Source::Mcp, SurfaceState::Empty),
+                (Source::Plugin, SurfaceState::Empty),
+                (Source::Delegation, SurfaceState::NotEnumerated),
+            ]))
+            .unwrap(),
+            surface_evidence,
+            probe_suite_version: PROBE_SUITE_VERSION.into(),
+            result: "blocked".into(),
+            network: crate::contracts::readiness::NetworkEvidence {
+                rules_digest: "c".repeat(64),
+                config_digest: "d".repeat(64),
+                interval_ms: 100,
+                limitations: crate::contracts::readiness::NETWORK_LIMITATIONS.into(),
+                requests: 1,
+                samples: 2,
+            },
+            events_path: String::new(),
+            events_digest: "b".repeat(64),
+            evidence_digest: "c".repeat(64),
+        };
+        let strings = |locations: Vec<&'static str>| -> Vec<String> {
+            locations.iter().map(|s| s.to_string()).collect()
+        };
+        // The observation a profile-shaped record must carry: `Ignored`
+        // when something was planted, `ConstructionOnly` when nothing was.
+        let shaped = |profile: &IsolationProfile, source: Source| {
+            if profile.planted(source).is_empty() {
+                IsolationObservation::ConstructionOnly
+            } else {
+                IsolationObservation::Ignored
+            }
+        };
+        let evidence = |observation: IsolationObservation,
+                        planted: Vec<&'static str>,
+                        by_construction: Vec<&'static str>| {
+            SurfaceEvidence::try_from(std::collections::BTreeMap::from([
+                (
+                    Source::Mcp,
+                    SourceIsolation {
+                        planted: strings(planted.clone()),
+                        by_construction: strings(by_construction.clone()),
+                        observation,
+                    },
+                ),
+                (
+                    Source::Plugin,
+                    SourceIsolation {
+                        planted: strings(profile.planted(Source::Plugin)),
+                        by_construction: strings(profile.by_construction(Source::Plugin)),
+                        observation: shaped(profile, Source::Plugin),
+                    },
+                ),
+            ]))
+            .unwrap()
+        };
+        let complete = || {
+            evidence(
+                IsolationObservation::Ignored,
+                profile.planted(Source::Mcp),
+                profile.by_construction(Source::Mcp),
+            )
+        };
+        let failed = Err(ReadinessReason::AttestationFailed);
+        let claims =
+            |record: &ProbeRecord| brain.verify_isolation_claims(&launch, &options, record);
+        // Complete evidence and a matching launch pass; the check is about
+        // the isolation claims only, so the record may still be `blocked`.
+        claims(&record(Some(complete()))).unwrap();
+        // No block, not run, a dropped planted location, a dropped
+        // construction-guaranteed one, or a construction entry passed off
+        // as observed: all refused.
+        assert_eq!(claims(&record(None)), failed);
+        assert_eq!(
+            claims(&record(Some(evidence(
+                IsolationObservation::NotRun,
+                profile.planted(Source::Mcp),
+                profile.by_construction(Source::Mcp),
+            )))),
+            failed
+        );
+        let mut dropped = profile.planted(Source::Mcp);
+        dropped.pop();
+        assert_eq!(
+            claims(&record(Some(evidence(
+                IsolationObservation::Ignored,
+                dropped,
+                profile.by_construction(Source::Mcp),
+            )))),
+            failed
         );
         assert_eq!(
-            brain.tool_surface(&record(SurfaceState::Probed(vec![Capability {
-                name: "mcp__x__y".into(),
-                effect: Effect::ReadOnly,
-            }]))),
-            Err(ReadinessReason::AttestationFailed)
+            claims(&record(Some(evidence(
+                IsolationObservation::Ignored,
+                profile.planted(Source::Mcp),
+                Vec::new(),
+            )))),
+            failed
+        );
+        let mut disguised = profile.planted(Source::Mcp);
+        disguised.extend(profile.by_construction(Source::Mcp));
+        assert_eq!(
+            claims(&record(Some(evidence(
+                IsolationObservation::Ignored,
+                disguised,
+                Vec::new(),
+            )))),
+            failed
+        );
+        // The same evidence no longer holds once the launch drifts: another
+        // mode drops the metadata, a mount breaks `NoDirectMcpMounts`, and a
+        // project configuration in the cwd breaks `NoProjectBridgeConfig`.
+        let mut other_mode = options.clone();
+        other_mode.permission_mode = PermissionMode::WorkspaceWrite;
+        let bound = record(Some(complete()));
+        assert_eq!(
+            brain.verify_isolation_claims(&launch, &other_mode, &bound),
+            failed
+        );
+        let mut mounts = options.clone();
+        mounts.mcp_servers = vec![crate::contracts::ports::DirectMcpServer {
+            name: "fs".into(),
+            command: "/bin/fs-mcp".into(),
+            args: vec![],
+            access: crate::contracts::ports::DirectMcpAccess::ReadOnlyLocal,
+        }];
+        assert_eq!(
+            brain.verify_isolation_claims(&launch, &mounts, &bound),
+            failed
+        );
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join(".claude")).unwrap();
+        let mut in_project = options.clone();
+        in_project.workdir = project.path().to_str().unwrap().to_owned();
+        assert_eq!(
+            brain.verify_isolation_claims(&launch, &in_project, &bound),
+            failed
+        );
+        // Codex has no plugin mechanism: the Claude profile's plugin block
+        // is refused for it, and the Claude `mcp` evidence is refused for
+        // codex because its project layer is covered by construction, so
+        // nothing is planted and the project location is missing from the
+        // observed list.
+        let codex = RunSession::compile(&directory.peers["codex"], SessionRole::Worker).unwrap();
+        let codex_profile = IsolationProfile::for_engine(codex.preset.engine_id).unwrap();
+        assert!(!codex_profile.has_source(Source::Plugin));
+        assert!(codex_profile.planted(Source::Mcp).is_empty());
+        assert!(
+            codex_profile
+                .by_construction(Source::Mcp)
+                .contains(&"project:.codex/config.toml#mcp_servers")
+        );
+        // Codex has no plugin entry at all, so only `mcp` is claimed for it.
+        let codex_evidence = SurfaceEvidence::try_from(std::collections::BTreeMap::from([(
+            Source::Mcp,
+            SourceIsolation {
+                planted: strings(codex_profile.planted(Source::Mcp)),
+                by_construction: strings(codex_profile.by_construction(Source::Mcp)),
+                observation: shaped(codex_profile, Source::Mcp),
+            },
+        )]))
+        .unwrap();
+        let mut codex_only = record(Some(codex_evidence.clone()));
+        codex_only.bridge_id = codex.preset.engine_id.into();
+        codex_only.surface_evidence = Some(codex_evidence.clone());
+        let codex_launch = AcpEngineConfig::new("node", workdir.path());
+        // Construction-only coverage is admitted for codex (nothing is
+        // planted) only as `construction_only`: the same lists claiming
+        // `Ignored` are refused, since there was nothing to observe, and
+        // the Claude-shaped evidence is refused for it as well.
+        codex
+            .verify_isolation_claims(&codex_launch, &options, &codex_only)
+            .unwrap();
+        let mut claimed_ignored = codex_only.clone();
+        claimed_ignored.surface_evidence = Some(codex_evidence.with(
+            Source::Mcp,
+            SourceIsolation {
+                planted: strings(codex_profile.planted(Source::Mcp)),
+                by_construction: strings(codex_profile.by_construction(Source::Mcp)),
+                observation: IsolationObservation::Ignored,
+            },
+        ));
+        assert_eq!(
+            codex.verify_isolation_claims(&codex_launch, &options, &claimed_ignored),
+            failed
+        );
+        let mut claude_shaped = codex_only.clone();
+        claude_shaped.surface_evidence = Some(codex_evidence.with(
+            Source::Mcp,
+            SourceIsolation {
+                planted: strings(profile.planted(Source::Mcp)),
+                by_construction: strings(codex_profile.by_construction(Source::Mcp)),
+                observation: IsolationObservation::Ignored,
+            },
+        ));
+        assert_eq!(
+            codex.verify_isolation_claims(&codex_launch, &options, &claude_shaped),
+            failed
         );
     }
 
@@ -2595,7 +3507,7 @@ mod preflight_tests {
         let temp = tempfile::tempdir().unwrap();
         let config = Config::new(temp.path());
         let pool = open(&config.database_path()).await.unwrap();
-        let service = build_orchestration(&config, &pool, None, Some(directory), Vec::new())
+        let service = build_orchestration(&config, &pool, None, Some(directory), Vec::new(), None)
             .with_harnesses(snapshot);
         assert_eq!(service.session_get_info(), expected);
         assert!(expected.declared_package_harnesses.is_empty());
@@ -2619,6 +3531,7 @@ mod preflight_tests {
                     agent: "codex".into(),
                     title: "blocked".into(),
                     message: "blocked".into(),
+                    purpose: None,
                 },
             )
             .await;
