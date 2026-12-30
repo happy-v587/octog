@@ -170,6 +170,18 @@ Test-isolation check (spec §3.3 TI-1 / TI-2 rules, run by the CI `test-isolatio
 cargo run --locked --quiet -p octog-archcheck --bin octog-test-isolation
 ```
 
+Isolation plugin controls (RFC 0057, #116; run by the CI `test` matrix entry after `cargo test`). They need `node` and the pinned Claude SDK, the exact version `claude-agent-acp@0.117.1` depends on, installed into a throwaway `node_modules`; no provider credentials:
+
+```
+sdk_dir="$(mktemp -d)" && printf '{"name":"octog-isolation-controls","private":true}\n' >"$sdk_dir/package.json"
+npm install --prefix "$sdk_dir" --ignore-scripts --no-audit --no-fund @anthropic-ai/claude-agent-sdk@0.3.341
+OCTOG_TEST_NPM_MODULES="$sdk_dir/node_modules" cargo test --locked -p octog --test acceptance \
+  the_planted_plugin_is_loaded_when_registered -- --ignored
+cargo test --locked -p octog --test acceptance the_sentinel_marker_detects_a_started_server -- --ignored
+```
+
+`the_planted_plugin_is_loaded_when_registered` is the positive and negative control for the plugin isolation proof: it must load the fixture under a registered profile and must load nothing under the isolated launch inputs. When the pinned bridge or SDK version changes, re-verify the plugin registration behaviour and update the version above together with the preset.
+
 Confirm new commands are reproducible locally before adding them to this file and CI.
 
 CI also has a fail-closed `Verify sqlx offline metadata` check: when the root package or any manifest under `crates/` has a `sqlx` dependency, `.sqlx/` matching `SQLX_OFFLINE=true` must be committed; Phase 4 has already introduced `sqlx`, so this check must actually pass and must not take the not-applicable branch. It is an additional CI gate, not a local acceptance command.

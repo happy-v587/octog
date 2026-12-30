@@ -498,6 +498,9 @@ pub enum AgentEvent {
         call_id: String,
         ok: bool,
     },
+    CommandsChanged {
+        names: Vec<String>,
+    },
     Completed,
     Failed {
         message: String,

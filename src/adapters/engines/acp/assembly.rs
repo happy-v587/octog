@@ -338,6 +338,7 @@ mod tests {
                     new["_meta"]["claudeCode"]["options"],
                     serde_json::json!({
                         "settingSources": [], "settings":{"disableAllHooks":true},
+                        "strictMcpConfig":true,
                         "allowDangerouslySkipPermissions":false
                     })
                 );

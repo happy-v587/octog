@@ -259,6 +259,129 @@ affected source `incomplete`; otherwise octog keeps using a surface that has alr
 Updating the manifest per capability generation and comparing it before every tool call is a
 follow-up bridge-side contract; until it exists, any source that claims dynamic discovery can only
 be `incomplete`. octog's own fail-closed rule is not relaxed by this: no bridge answer, no PASS.
+### Isolation evidence for `mcp` and `plugin` (#116)
+
+`Native`, `Lazy` and `Delegation` are the bridge's own and stay `not_enumerated` until a
+bridge-side enumeration exists (#115). `Mcp` and `Plugin` are different: octog owns the
+isolated launch environment, so it can prove them absent. Such a proof is a record field,
+`surface_evidence`, bound into `evidence_digest`:
+
+```
+"surface_evidence": {
+  "mcp": {
+    "planted":         ["<every Planted location of the bridge profile>"],
+    "by_construction": ["<every ByConstruction location, under a named precondition>"],
+    "observation":     "ignored" | "construction_only"
+  }
+}
+```
+
+- Every location of the pinned bridge's isolation profile
+  (`IsolationProfile::{mcp,plugin}_locations` in `src/adapters/engines/acp/config.rs`, spelled
+  `<root>:<path>[#<key>]` with `root` one of `user`, `project`, `managed`, `home`, `request`)
+  carries exactly one coverage kind:
+  - `Planted`: the acceptance run put a sentinel there and observed it ignored.
+  - `ByConstruction(precondition)`: no octog launch can carry anything there while the
+    precondition holds. The record lists it under `by_construction`, never under `planted`,
+    so a record cannot claim an observation it did not make.
+  A source's coverage is `planted ∪ by_construction`; it must be non-empty and no location may
+  appear in both lists. `planted` may be empty on its own (codex `mcp`, claude `plugin`), because
+  admission still requires both lists to equal the profile's exactly.
+  Admission requires both lists of the record to equal the profile's lists exactly. A location
+  added later, a record from the other bridge, or a `ByConstruction` entry standing in for an
+  observed one invalidates the record.
+- `ignored` requires at least one `Planted` location and means the acceptance run planted a
+  sentinel in every `Planted` location, started a
+  real session through the pinned bridge, and observed: no sentinel process started, no
+  sentinel tool exposed, no sentinel command offered (the bridge reports the slash commands
+  it has loaded, which is where a plugin command or a skill surfaces, whether or not the
+  model ever invokes it), no stream error naming the sentinel, and the turn completed (so the
+  absence is an observation, not a missing attempt). Free text in the model's reply is not a
+  signal: the prompt asks about a probe word distinct from every sentinel name, so a correctly
+  isolated reply that mentions the probe is not a leak, while a tool call or an error naming a
+  sentinel is.
+  The bridge reports the loaded command list as the ACP `available_commands_update` update,
+  which the adapter now maps to `AgentEvent::CommandsChanged { names }` (spec §4.1) instead of
+  dropping it; names only, so no description text reaches events or records.
+- `construction_only` requires `planted` to be empty and `by_construction` non-empty, and
+  means the run started the session and completed the turn with nothing to plant: every
+  location is covered by construction and the record says so instead of reusing `ignored`
+  for an empty observation. `ignored` with an empty `planted` list, and `construction_only`
+  with a non-empty one, are both refused by `proves()`.
+- Falsifiability. Each source has its own sentinel per location. Positive controls:
+  `the_sentinel_marker_detects_a_started_server` runs the sentinel directly and requires the
+  marker, so an absent marker means "not started" rather than "marker broken";
+  `the_planted_plugin_is_loaded_when_registered` (SDK only, no provider call) runs the
+  pinned SDK against the very plugin fixture the acceptance test writes, with the profile
+  registering the marketplace, and requires the plugin's own `SessionStart` hook marker and
+  an `octog-sentinel:*` command in `supportedCommands()`; the same fixture under the
+  isolated launch's inputs (`settingSources: []`, a fresh profile) must load nothing and
+  run no hook. Negative
+  control: octog has no launch path that drops a `Planted` location while keeping the
+  metadata (Claude's `ReadOnly` mode is refused by `mode_id`, and `isolate` is the only
+  writer of `profile_dir`), so "isolation off shows the leak" cannot be driven through
+  `AcpEngine`; the admission-side refusal is tested instead, and the leak direction is NOT_RUN.
+- Binding to the actual launch (not to configuration intent). Admission
+  (`RunSession::verify_isolation_claims`, before any process is started and before the live
+  manifest of the previous section is compared with the record) re-verifies
+  every `checked()` precondition against the launch input it is about to use and refuses the
+  record when any no longer holds. For claude: `settingSources: []`,
+  `settings.disableAllHooks: true`, `strictMcpConfig: true`, no direct MCP mounts, no child
+  `CLAUDE_CONFIG_DIR`, a working directory without `.codex/`, `.mcp.json`, `.claude/` or
+  `.agents/`. For codex: no direct MCP mounts and the same project-directory check, applied
+  to the working directory and to the git root above it (found by walking up for a `.git`
+  entry; no git process is spawned). Verified against `@openai/codex@0.177.3`, the app-server
+  `codex-acp@2.14.1` embeds: `config/read` for a subdirectory of a repository lists the
+  repository's `.codex/` as a project layer, lists both it and the subdirectory's own when the
+  subdirectory has one, and lists no project layer at all without a git root. Both: no
+  OS-level managed policy file (`NoManagedPolicy`: `/etc/claude-code/managed-settings.json`,
+  `/Library/Application Support/ClaudeCode/managed-settings.json`,
+  `%PROGRAMDATA%\ClaudeCode\managed-settings.json`, `/etc/codex/managed_config.toml`,
+  `/Library/Application Support/Codex/managed_config.toml`,
+  `%PROGRAMDATA%\Codex\managed_config.toml`); octog cannot remove such a policy, so an
+  `Empty` MCP claim is refused on a host that has one. The profile root, `CODEX_HOME` and the
+  working directory are not record fields because the launch cannot name them independently:
+  `isolate` creates the profile per session and `build_command` derives `CODEX_HOME` from it,
+  and the admission check above runs on the actual `SessionOptions` of this session. The
+  bridge binary is already bound through `bridge_version` and the events digest.
+- `strictMcpConfig: true` is load-bearing for claude. Per the pinned SDK
+  (`@anthropic-ai/claude-agent-sdk` shipped with `claude-agent-acp@0.117.1`), it is the only
+  control that ignores project `.mcp.json`, plugin-provided servers and on-disk agent
+  frontmatter; `settingSources: []` disables only the `settings.json` layers. For codex,
+  `codex-acp@2.14.1` forwards the local config's `mcp_servers` unchanged when the request
+  mounts none, and the embedded app-server reads the project `.codex/config.toml` layer. Codex
+  has no control that ignores a populated project layer, so a sentinel planted there would be
+  loaded; the project location is therefore `ByConstruction(NoProjectBridgeConfig)`: the
+  launch refuses a cwd that carries a project `.codex/config.toml`, or that sits inside a
+  repository whose root carries one. The project layer is additionally gated by codex's
+  project trust: the app-server reports the layer with a `disabledReason` unless
+  `CODEX_HOME/config.toml` lists the repository under `[projects.<path>]` as trusted. octog's
+  `CODEX_HOME` is the per-session profile whose `config.toml` holds only the comment and the
+  gateway block octog writes (`CodexConfigMinimal`), so it never carries a trust entry; the
+  admission check does not rely on that gate and refuses the layout regardless. Consequently every codex
+  `mcp` location is covered by construction, `planted` is empty for it, and the codex `mcp`
+  proof has no observational component. It is weaker than claude's, whose project layers
+  are observed; the construction preconditions are checked on the actual `SessionOptions` at
+  admission.
+- Claude plugins are `construction_only` as well. Verified against the pinned SDK
+  (`@anthropic-ai/claude-agent-sdk@0.3.341`): a project `.claude/plugins/` marketplace root
+  and a project `enabledPlugins` entry load nothing unless the profile's
+  `plugins/known_marketplaces.json` and `plugins/installed_plugins.json` register and
+  install the marketplace; the CLI logs "marketplace not registered" and skips the entry.
+  Both files live under `CLAUDE_CONFIG_DIR`, which `isolate` creates fresh per session, so
+  the two project plugin locations are `ByConstruction(FreshProfileDirectory)` like the
+  user-level ones, and no claude plugin location is `Planted`. A loaded plugin is
+  observable through its own hook (the fixture carries one) and through the command list;
+  the isolated run still writes the fixture to disk and asserts neither fires.
+- Codex has no plugin mechanism. `codex-acp@2.14.1` and its embedded app-server expose no
+  plugin surface, so `CODEX_ISOLATION.plugin_locations` is empty and `plugin = empty` for
+  codex is the pinned bridge's contract, carried without a `surface_evidence.plugin` entry
+  (an entry for a source the bridge does not have is refused). Skills are a separate
+  capability source: an empty `skills/list` never implies `plugin = empty`, and whether skills
+  join the manifest is a #115 / RFC question, not part of this proof.
+- Isolation evidence alone never produces a PASS: the record stays `blocked` while any of
+  `native`, `lazy` or `delegation` is `not_enumerated`.
+
 
 ## Configuration isolation evidence
 
@@ -267,6 +390,17 @@ be `incomplete`. octog's own fail-closed rule is not relaxed by this: no bridge 
 - codex: assert the child's `CODEX_HOME` is the octog-owned directory and that a sentinel in
   the real `~/.codex` is not read. octog owns the spawn environment, so this is provable by
   construction plus one negative test.
+- Both (#116): the acceptance test `tests/acceptance/p23_surface_isolation.rs` plants a
+  sentinel in every `Planted` location of each bridge, runs one real turn, and records the
+  `surface_evidence` block (`planted` observed, `by_construction` under its precondition)
+  under `OCTOG_TEST_ISOLATION_EVIDENCE` for the confinement writer of the same run. The
+  "same run" binding is mechanical, not conventional: the writer requires the file not to
+  exist yet (`create_new`), stamps every line with `OCTOG_TEST_ISOLATION_RUN_ID`, and the
+  reader accepts a line only when its `run_id` equals that variable. A bridge the run skipped
+  (`OCTOG_TEST_BRIDGE`) therefore has no evidence in this run, and a line left by an earlier
+  run in the same file is never read. The same record without the block, with one that skipped
+  a location, named an unlisted one, put a construction-guaranteed location under `planted`,
+  or did not run, is refused by `octog run` (`tests/acceptance/p23_run_readiness.rs`).
 
 ## Readiness categories
 
