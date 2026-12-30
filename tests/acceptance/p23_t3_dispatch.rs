@@ -695,7 +695,11 @@ async fn f06_nonzero_worker_exit_fails_the_child_and_wakes_the_parent() {
         Reply::Sse(vec![text("worker failed")]),
     ])
     .await;
-    let composition = compose_exiting(&fx, "exit 7").await;
+    let composition = compose_exiting(
+        &fx,
+        r#"if [ "$EXIT_WORKER" = "hang" ]; then sleep 30; else exit 7; fi"#,
+    )
+    .await;
     let outcome = run_root(
         &composition,
         brain_options(),
