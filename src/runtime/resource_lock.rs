@@ -493,9 +493,4 @@ mod tests {
                 .is_err()
         );
     }
-
-    #[allow(dead_code)]
-    fn unused(error: StorageError) -> StorageError {
-        error
-    }
 }
