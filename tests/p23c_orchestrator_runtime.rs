@@ -1216,6 +1216,113 @@ async fn cancel_after_manual_closure_preserves_the_unknown_operation() {
 }
 
 #[tokio::test]
+async fn cancel_after_a_confirmed_success_review_closes_the_attempt_and_keeps_the_review() {
+    use octog::adapters::storage::sqlite::ledger::SqliteStartupReconciliation;
+    use octog::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
+    use octog::contracts::models::{
+        OperationReviewEvidenceType, OperationReviewId, OperationReviewOutcome,
+    };
+    use octog::contracts::ports::{OperationReviewRepository, OperationReviewRequest};
+
+    // #129: startup reconciliation leaves the dispatch `Unknown`, and a human
+    // review proves the child's work succeeded. The Operation stays `Unknown`
+    // and the Attempt stays open, so the old close branch (which only accepted
+    // `ManuallyClosed`) fenced the confirmed stop out and the child could never
+    // leave `NeedsHumanCheck`.
+    let (h, _, stopped) = parked_parent_with_worker(false).await;
+    let child = TaskId::new("parent-a");
+    SqliteStartupReconciliation::new(h.pool.clone())
+        .startup_reconciliation_at(1010)
+        .await
+        .unwrap();
+    SqliteOperationReviewRepository::new(h.pool.clone())
+        .submit(OperationReviewRequest {
+            review_id: OperationReviewId::new("review-a"),
+            operation_id: initial_operation(&h).await,
+            task_id: TaskId::new("parent"),
+            reviewer: "operator".into(),
+            reviewed_at_millis: 1012,
+            outcome: OperationReviewOutcome::ConfirmedSuccess,
+            evidence_type: OperationReviewEvidenceType::HumanVoucher,
+            evidence_ref: "voucher:dispatch-a".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
+    assert_eq!(
+        dispatch_state(&h).await,
+        ("Unknown".into(), false, 0),
+        "the review does not close the child Attempt itself"
+    );
+
+    let manager = h.orchestrator.task_manager();
+    stopped.notify_one();
+    let result = manager.cancel(&child, 1013).await.unwrap();
+    assert_eq!(result.status, TaskStatus::Cancelled);
+    assert_eq!(status(&h, "parent-a").await, TaskStatus::Cancelled);
+    assert_eq!(dispatch_state(&h).await, ("Unknown".into(), true, 0));
+    let review: String = sqlx::query_scalar("SELECT review_status FROM operations WHERE id=?")
+        .bind(initial_operation(&h).await.as_str())
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(review, "ConfirmedSuccess", "the review record is preserved");
+    let reviews: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operation_reviews")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(reviews, 1);
+    assert!(h.worktree.removed.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn an_unconfirmed_stop_after_a_confirmed_success_review_keeps_the_attempt_open() {
+    use octog::adapters::storage::sqlite::ledger::SqliteStartupReconciliation;
+    use octog::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
+    use octog::contracts::models::{
+        OperationReviewEvidenceType, OperationReviewId, OperationReviewOutcome,
+    };
+    use octog::contracts::ports::{OperationReviewRepository, OperationReviewRequest};
+
+    // Negative control for #129: the reviewed `Unknown` dispatch closes only
+    // on a *confirmed* stop. While the probe still sees a live process the
+    // Attempt stays open and the review record is untouched.
+    let (h, _, stopped) = parked_parent_with_worker(true).await;
+    let child = TaskId::new("parent-a");
+    SqliteStartupReconciliation::new(h.pool.clone())
+        .startup_reconciliation_at(1010)
+        .await
+        .unwrap();
+    SqliteOperationReviewRepository::new(h.pool.clone())
+        .submit(OperationReviewRequest {
+            review_id: OperationReviewId::new("review-a"),
+            operation_id: initial_operation(&h).await,
+            task_id: TaskId::new("parent"),
+            reviewer: "operator".into(),
+            reviewed_at_millis: 1012,
+            outcome: OperationReviewOutcome::ConfirmedSuccess,
+            evidence_type: OperationReviewEvidenceType::HumanVoucher,
+            evidence_ref: "voucher:dispatch-a".into(),
+        })
+        .await
+        .unwrap();
+
+    let manager = h.orchestrator.task_manager();
+    stopped.notify_one();
+    let result = manager.cancel(&child, 1013).await.unwrap();
+    assert_eq!(result.status, TaskStatus::NeedsHumanCheck);
+    assert_eq!(status(&h, "parent-a").await, TaskStatus::NeedsHumanCheck);
+    assert_eq!(dispatch_state(&h).await, ("Unknown".into(), false, 0));
+    let review: String = sqlx::query_scalar("SELECT review_status FROM operations WHERE id=?")
+        .bind(initial_operation(&h).await.as_str())
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(review, "ConfirmedSuccess");
+    assert!(!h.worktree.removed.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
 async fn cancel_after_completion_cannot_close_a_newer_dispatch() {
     assert_replaced_dispatch_is_untouched(false).await;
 }
