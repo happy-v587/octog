@@ -174,9 +174,14 @@ impl SqliteSubTaskRepository {
         .map_err(map_row)?
         .rows_affected();
         if updated != 1 {
-            // Manual closure already settled the parent-owned operation. A
+            // A human review already settled the parent-owned operation. A
             // confirmed stop may close its dangling child attempt, but must
-            // preserve the Unknown outcome and its human review.
+            // preserve the Unknown outcome and its human review. Any decided
+            // review qualifies, not only manual closure: a `ConfirmedSuccess`
+            // review (the child's work did succeed; wake the parent) leaves
+            // the Operation `Unknown` and the Attempt open as well, and the
+            // old `ManuallyClosed`-only predicate left that child impossible
+            // to cancel (#129).
             if !accept_unknown {
                 return Ok(FencedWrite::Rejected);
             }
@@ -205,7 +210,7 @@ impl SqliteSubTaskRepository {
             let closed = sqlx::query(
                 "UPDATE attempts SET ended_at = ? WHERE id = ? AND ended_at IS NULL
                  AND EXISTS (SELECT 1 FROM operations WHERE id = ?
-                             AND status = 'Unknown' AND review_status = 'ManuallyClosed')",
+                             AND status = 'Unknown' AND review_status <> 'Unreviewed')",
             )
             .bind(now)
             .bind(format!("attempt-{}", operation_id.as_str()))
