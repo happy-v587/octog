@@ -3,9 +3,8 @@
 
 //! Local rules and policy: deterministic, IO-free.
 //!
-//! Modules: effort routing, engine routing policy, tool-name normalization, the fail-closed
-//! permission policy, the tool metadata registry, the context budget, and the event bus.
-//! Phase history is in spec §16.
+//! The module list below is the source of truth for what lives here; phase history is in
+//! spec §16.
 
 pub mod agent_spec_validation;
 pub mod context_budget;

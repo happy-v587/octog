@@ -7,8 +7,8 @@
 //! (binary `octog-archcheck`, spec §3.2):
 //!
 //! - [`contracts`]: Ports and shared types; depends on no infrastructure crate;
-//! - [`domain`]: deterministic domain logic (Task state machine, approvals, decision cores);
-//!   depends on `contracts` only;
+//! - [`domain`]: deterministic domain logic (the Task state machine); depends on `contracts`
+//!   only;
 //! - [`kernel`]: local rules and policy (effort routing, engine routing, permissions,
 //!   tool registry); depends on `contracts`/`domain` only;
 //! - [`runtime`]: orchestration over Ports; depends only on `contracts`, `kernel` and `domain`;
