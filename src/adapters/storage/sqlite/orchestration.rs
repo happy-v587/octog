@@ -853,6 +853,58 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         tx.commit().await.map_err(unavailable)?;
         Ok(FencedWrite::Committed)
     }
+
+    async fn open_attempt(
+        &self,
+        task_id: &TaskId,
+        attempt_id: &AttemptId,
+        session_id: &str,
+        reason: &str,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = millis(timestamp_millis, "timestamp_millis")?;
+        sqlx::query(
+            "INSERT INTO sessions (id, created_at) VALUES (?, ?)
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(session_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        sqlx::query(
+            "INSERT INTO attempts (id, task_id, session_id, reason, started_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(attempt_id.as_str())
+        .bind(task_id.as_str())
+        .bind(session_id)
+        .bind(reason)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(())
+    }
+
+    async fn end_attempt(
+        &self,
+        task_id: &TaskId,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = millis(timestamp_millis, "timestamp_millis")?;
+        sqlx::query("UPDATE attempts SET ended_at = ? WHERE task_id = ? AND ended_at IS NULL")
+            .bind(now)
+            .bind(task_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_row)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(())
+    }
 }
 
 /// Reject stale stop results before changing the Task, even for a timeout.
@@ -1044,12 +1096,14 @@ impl SqliteAgentInbox {
 
         // A retry must neither lose a wake after a failed Outbox write nor wake a later
         // attempt with an old failure. Only a newly inserted entry can trigger a wake.
+        // A failed child does not wake the parent early: the entry is persisted at once,
+        // but the parent resumes only once every descendant is terminal, so sibling
+        // workers keep their exit observers until they have reported (#128).
         let parent = &delivery.parent_task_id;
         let mut woken = false;
         if allow_wake
             && delivery.kind.wakes_parent()
-            && (delivery.kind == InboxKind::Failed
-                || !has_pending_descendants(&mut tx, parent).await?)
+            && !has_pending_descendants(&mut tx, parent).await?
         {
             let attempt = sqlx::query_scalar::<_, String>(
                 "SELECT w.parent_attempt_id FROM parent_waits w JOIN tasks t ON t.id = w.parent_task_id
@@ -1302,6 +1356,49 @@ impl ParentWaitRepository for SqliteParentWaitRepository {
     ) -> Result<WakeOutcome, StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
         let outcome = Self::wake_in(&mut tx, parent_task_id, parent_attempt_id, now_millis).await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(outcome)
+    }
+
+    async fn wake_settled(
+        &self,
+        parent_task_id: &TaskId,
+        now_millis: u64,
+    ) -> Result<WakeOutcome, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        // The live wait decides the Attempt; a parent that is not parked has nothing to
+        // reconcile and must not be woken by a stale entry.
+        let attempt = sqlx::query_scalar::<_, String>(
+            "SELECT w.parent_attempt_id FROM parent_waits w JOIN tasks t ON t.id = w.parent_task_id
+             WHERE w.parent_task_id = ? AND t.status = 'waiting_children'",
+        )
+        .bind(parent_task_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let Some(attempt) = attempt else {
+            return Ok(WakeOutcome::NotParked);
+        };
+        let settled = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM agent_inbox
+             WHERE parent_task_id = ? AND consumed_at_millis IS NULL
+               AND kind IN ('completed','failed'))",
+        )
+        .bind(parent_task_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if settled != 1 || has_pending_descendants(&mut tx, parent_task_id).await? {
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(WakeOutcome::NotParked);
+        }
+        let outcome = Self::wake_in(
+            &mut tx,
+            parent_task_id,
+            &AttemptId::new(attempt),
+            now_millis,
+        )
+        .await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(outcome)
     }

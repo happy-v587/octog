@@ -7,8 +7,10 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use super::Config;
 use super::composition_root::{
-    RunFailure, ValidationReport, run_preflight, validate_agent_directory,
+    RunFailure, RunOutcome, RunReport, ValidationReport, build_persistent_for_run, run_preflight,
+    run_root, validate_agent_directory,
 };
 
 const USAGE: &str = "Usage: octog agents validate <dir> [--enable-workspace-plugin <path>]...\n       octog run <dir> <goal>";
@@ -59,7 +61,8 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
         // Never pass a user goal into an unverified session.
-        if let Some(report) = run_preflight(&PathBuf::from(root)) {
+        let root = PathBuf::from(root);
+        if let Some(report) = run_preflight(&root) {
             println!(
                 "{}",
                 serde_json::json!({
@@ -68,7 +71,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
                     "declared_package_harnesses": report.info.declared_package_harnesses
                 })
             );
-            for bridge in report.unavailable {
+            for bridge in &report.unavailable {
                 eprintln!("Worker session unavailable ({bridge})");
             }
             match report.failure {
@@ -80,8 +83,10 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
                     eprintln!("Run refused: bridge session unavailable ({bridge})")
                 }
                 Some(RunFailure::NoWorker) => eprintln!("Run refused: no selectable worker"),
-                // Even a future attestation cannot authorize an unbound turn.
-                None => eprintln!("Run refused: governed brain turn unavailable"),
+                None => {
+                    let goal = goal.to_str().unwrap_or_default().trim().to_string();
+                    return run_admitted(&root, &goal, report);
+                }
             }
         } else {
             eprintln!("Run refused: cannot initialize the agent directory");
@@ -99,6 +104,84 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Drives one admitted run: compose the persistent runtime with the preflight snapshot,
+/// bind the root Task and run the brain turn (RFC 0006 §2.8 T3).
+///
+/// Enforcement point: this path runs only after `run_preflight` returned no failure, so the
+/// brain and at least one worker were probed; the admission snapshot is handed to the
+/// composed `SubTaskOrchestrator` so a dispatch is refused if a bridge is no longer ready.
+fn run_admitted(root: &std::path::Path, goal: &str, report: RunReport) -> ExitCode {
+    let (Some(harnesses), Some(brain)) = (report.harnesses, report.brain) else {
+        eprintln!("Run refused: governed brain turn unavailable");
+        return ExitCode::FAILURE;
+    };
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("Run refused: configuration error: {error}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    if config
+        .agent_dir()
+        .is_none_or(|agent_dir| !same_directory(agent_dir, root))
+    {
+        eprintln!("Run refused: agent_defaults.agent_dir must name the run directory");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Run failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async move {
+        let (composition, _publisher) = build_persistent_for_run(&config, harnesses, None).await?;
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        run_root(&composition, brain, goal, cancellation).await
+    });
+    match result {
+        Ok(RunOutcome::Completed { task_id, summary }) => {
+            println!(
+                "{}",
+                serde_json::json!({ "task_id": task_id.as_str(), "status": "completed" })
+            );
+            println!("{summary}");
+            ExitCode::SUCCESS
+        }
+        Ok(RunOutcome::Failed { task_id, reason }) => {
+            let task = task_id.map_or_else(|| "no task".to_string(), |id| id.as_str().to_string());
+            eprintln!("Run failed ({task}): {reason}");
+            ExitCode::FAILURE
+        }
+        Ok(RunOutcome::Blocked { task_id, reason }) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "task_id": task_id.as_str(),
+                    "status": "needs-human-check",
+                    "reason": reason
+                })
+            );
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("Run failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn same_directory(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let canonical =
+        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical(a) == canonical(b)
 }
 
 fn print_report(report: ValidationReport) -> ExitCode {

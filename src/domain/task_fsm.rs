@@ -28,11 +28,12 @@ use crate::contracts::models::TaskStatus;
 /// Every transition allowed by spec §8.2.
 ///
 /// Must stay consistent with [`is_allowed`]; the tests compare the two entry by entry.
-pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 18] = [
+pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 19] = [
     (TaskStatus::Created, TaskStatus::Queued),
     (TaskStatus::Created, TaskStatus::Cancelled),
     (TaskStatus::Queued, TaskStatus::Running),
     (TaskStatus::Queued, TaskStatus::Cancelled),
+    (TaskStatus::Queued, TaskStatus::Failed),
     (TaskStatus::Running, TaskStatus::WaitingApproval),
     (TaskStatus::Running, TaskStatus::Completed),
     (TaskStatus::Running, TaskStatus::Failed),
@@ -65,6 +66,7 @@ pub const fn is_allowed(from: TaskStatus, to: TaskStatus) -> bool {
             | (Created, Cancelled)
             | (Queued, Running)
             | (Queued, Cancelled)
+            | (Queued, Failed)
             | (Running, WaitingApproval)
             | (Running, Completed)
             | (Running, Failed)

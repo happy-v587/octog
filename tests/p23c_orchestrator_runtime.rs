@@ -22,7 +22,7 @@ use octog::contracts::errors::{StorageError, TaskError};
 use octog::contracts::models::{AttemptId, OperationId, SessionId, TaskId, TaskStatus, Track};
 use octog::contracts::orchestration::{
     AgentResolver, ChildWorktrees, FencedWrite, LaunchCommand, LaunchedWorker, Purpose,
-    StandingAuthorization, SubTaskRepository, WorkerLauncher,
+    StandingAuthorization, SubTaskRepository, WakeOutcome, WorkerLauncher,
 };
 use octog::contracts::ports::{
     CreateTaskRequest, OperationOutcome, TaskRepository, ToolCallRequest, ToolExecutor,
@@ -599,6 +599,91 @@ async fn park_parent_without_pending_children_is_a_no_op() {
     assert_eq!(status(&h, "parent").await, TaskStatus::Running);
 }
 
+/// T3 F-01 regression: `park_parent` decides on pending children before it commits the
+/// park, so a child that completes in between delivers its inbox entry to a parent that is
+/// still `Running` and never wakes it. The parent then parks with nothing left to wait
+/// for. `reconcile_wake`, called right after the park, must wake it.
+#[tokio::test]
+async fn regression_reconcile_wake_closes_the_park_after_completion_race() {
+    let h = harness(6).await;
+    seed_siblings(&h).await;
+    // Park while both children are still pending.
+    assert!(
+        h.orchestrator
+            .park_parent(&identity("parent", "first"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
+    // Replay what a completion racing the park leaves behind: terminal children plus the
+    // inbox entries, with no wake (the parent was `Running` when they were delivered).
+    for child in ["parent-a", "parent-b"] {
+        sqlx::query("UPDATE tasks SET status='completed' WHERE id = ?")
+            .bind(child)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO agent_inbox (parent_task_id, key, child_task_id, kind, seq, created_at_millis)
+         VALUES ('parent', 'raced-a', 'parent-a', 'completed', 1, 1000),
+                ('parent', 'raced-b', 'parent-b', 'completed', 2, 1000)",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
+    assert_eq!(
+        h.orchestrator
+            .reconcile_wake(&identity("parent", "first"))
+            .await
+            .unwrap(),
+        WakeOutcome::Woken
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
+    // Idempotent: the live wait is gone after the wake.
+    assert_eq!(
+        h.orchestrator
+            .reconcile_wake(&identity("parent", "first"))
+            .await
+            .unwrap(),
+        WakeOutcome::NotParked
+    );
+}
+
+/// `reconcile_wake` never wakes a parent that still has a pending child, even when a
+/// sibling already reported.
+#[tokio::test]
+async fn regression_reconcile_wake_keeps_a_parent_with_pending_children_parked() {
+    let h = harness(6).await;
+    seed_siblings(&h).await;
+    assert!(
+        h.orchestrator
+            .park_parent(&identity("parent", "first"))
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE tasks SET status='completed' WHERE id = 'parent-a'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_inbox (parent_task_id, key, child_task_id, kind, seq, created_at_millis)
+         VALUES ('parent', 'raced-a', 'parent-a', 'completed', 1, 1000)",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        h.orchestrator
+            .reconcile_wake(&identity("parent", "first"))
+            .await
+            .unwrap(),
+        WakeOutcome::NotParked
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
+}
+
 async fn seed_siblings(h: &Harness) {
     seed(h, "parent", TaskStatus::Running, "first").await;
     authorize(h, "parent", "first", Purpose::Implement).await;
@@ -634,15 +719,34 @@ async fn regression_remaining_child_wakes_the_current_parent_attempt() {
         .execute(&h.pool)
         .await
         .unwrap();
+    // #128: a failed child is recorded at once but must not wake the parent while its
+    // sibling is still outstanding.
+    assert!(
+        !h.orchestrator
+            .on_child_terminal(&a, TaskStatus::Failed)
+            .await
+            .unwrap(),
+        "a failure with an outstanding sibling does not wake the parent"
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
+    sqlx::query("UPDATE tasks SET status='failed' WHERE id='parent-b'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
     assert!(
         h.orchestrator
-            .on_child_terminal(&a, TaskStatus::Failed)
+            .on_child_terminal(&b, TaskStatus::Failed)
             .await
             .unwrap()
     );
     assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
 
-    // The scheduler starts another turn while B is still outstanding from the first.
+    // The scheduler starts another turn while B is outstanding again from the first:
+    // a retry of A's delivery must not wake the new attempt.
+    sqlx::query("UPDATE tasks SET status='queued' WHERE id='parent-b'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE attempts SET ended_at=1000 WHERE id='first'")
         .execute(&h.pool)
         .await
@@ -818,8 +922,11 @@ async fn parked_parent_with_worker(stays_alive: bool) -> (Harness, Arc<Notify>, 
     (h, probing, stopped)
 }
 
+/// #128: while the cancelled child is still being stopped, a sibling's terminal
+/// notification is recorded but does not wake the parked parent, and the cancellation
+/// still finishes cleanly.
 #[tokio::test]
-async fn review_parent_cancel_finishes_after_a_sibling_wakes_it_during_stop() {
+async fn review_parent_cancel_finishes_while_a_sibling_reports_during_stop() {
     let (h, probing, stopped) = parked_parent_with_worker(false).await;
     let parent = TaskId::new("parent");
     let manager = h.orchestrator.task_manager();
@@ -831,12 +938,13 @@ async fn review_parent_cancel_finishes_after_a_sibling_wakes_it_during_stop() {
             .await
             .unwrap();
         assert!(
-            h.orchestrator
+            !h.orchestrator
                 .on_child_terminal(&TaskId::new("parent-b"), TaskStatus::Failed)
                 .await
-                .unwrap()
+                .unwrap(),
+            "the parked parent is not woken while the cancelled child is still being stopped"
         );
-        assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
+        assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
         stopped.notify_one();
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
@@ -844,7 +952,8 @@ async fn review_parent_cancel_finishes_after_a_sibling_wakes_it_during_stop() {
     })
     .await
     .expect("cancellation must reach and finish the stop check");
-    let task = result.expect("a concurrent wake must not strand a partially cancelled tree");
+    let task =
+        result.expect("a concurrent notification must not strand a partially cancelled tree");
     assert_eq!(task.status, TaskStatus::Cancelled);
     assert_eq!(h.tasks.get(&parent).await.unwrap(), task);
     assert_eq!(status(&h, "parent-a").await, TaskStatus::Cancelled);
@@ -928,7 +1037,9 @@ async fn rejected_dispatch_after_fence_change_preserves_child_and_allows_retry()
     assert_eq!(retry.status, TaskStatus::Cancelled);
     assert_eq!(dispatch_state(&h).await, ("Cancelled".into(), true, 1));
     assert!(h.worktree.removed.load(Ordering::Relaxed));
-    assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
+    // #128: the confirmed cancellation is recorded, but the parent stays parked while
+    // its other child is still outstanding.
+    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
 }
 
 #[tokio::test]

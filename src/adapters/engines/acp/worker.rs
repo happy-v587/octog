@@ -17,7 +17,7 @@ use crate::adapters::engines::acp::config::resolve_executable;
 use crate::adapters::mcp::proxy::kill_process_tree;
 use crate::adapters::storage::sqlite::orchestration::process_start;
 use crate::contracts::errors::StorageError;
-use crate::contracts::orchestration::{LaunchCommand, LaunchedWorker, WorkerLauncher};
+use crate::contracts::orchestration::{LaunchCommand, LaunchedWorker, WorkerExit, WorkerLauncher};
 
 /// Host variables a worker keeps after `env_clear()` (AGENTS.md invariant 8).
 const HOST_ENV_ALLOWLIST: &[&str] = &["PATH", "LANG", "LC_ALL", "TERM"];
@@ -36,7 +36,7 @@ const WINDOWS_ENV_ALLOWLIST: &[&str] = &[
 
 /// Live children by pid, so `terminate` reaches the handle whose tree must be reclaimed.
 type LiveChildren =
-    Arc<std::sync::Mutex<std::collections::HashMap<u32, (String, tokio::process::Child)>>>;
+    Arc<tokio::sync::Mutex<std::collections::HashMap<u32, (String, tokio::process::Child)>>>;
 
 /// Launches harness commands as isolated local processes.
 pub struct LocalWorkerLauncher {
@@ -49,7 +49,7 @@ impl LocalWorkerLauncher {
     pub fn new(commands: impl IntoIterator<Item = (String, LaunchCommand)>) -> Self {
         Self {
             commands: Arc::new(commands.into_iter().collect()),
-            live: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            live: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -102,7 +102,9 @@ impl WorkerLauncher for LocalWorkerLauncher {
         let mut process = tokio::process::Command::new(executable);
         process.args(&command.arguments);
         process.env_clear();
-        process.current_dir(workdir);
+        if !workdir.trim().is_empty() {
+            process.current_dir(workdir);
+        }
         process.kill_on_drop(true);
         process.stdin(std::process::Stdio::null());
         process.stdout(std::process::Stdio::null());
@@ -137,7 +139,7 @@ impl WorkerLauncher for LocalWorkerLauncher {
         let process_start = process_start(pid).unwrap_or_default();
         self.live
             .lock()
-            .expect("live worker map")
+            .await
             .insert(pid, (process_start.clone(), child));
         Ok(LaunchedWorker { pid, process_start })
     }
@@ -146,19 +148,56 @@ impl WorkerLauncher for LocalWorkerLauncher {
         // Persisted evidence can outlive this service. Only signal a matching live handle
         // owned by this launcher. The caller still has to confirm the whole tree stopped.
         let mut child = {
-            let mut live = self.live.lock().expect("live worker map");
+            let mut live = self.live.lock().await;
             let Some((start, _)) = live.get(&worker.pid) else {
                 return Ok(());
             };
             if start != &worker.process_start {
                 return Ok(());
             }
-            live.remove(&worker.pid).expect("matched live worker").1
+            let (_, child) = live.remove(&worker.pid).expect("matched live worker");
+            child
         };
         if matches!(child.try_wait(), Ok(None)) {
             kill_process_tree(Some(worker.pid));
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await;
         }
         Ok(())
+    }
+
+    async fn wait(
+        &self,
+        worker: &LaunchedWorker,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<Option<WorkerExit>, StorageError> {
+        loop {
+            {
+                let mut live = self.live.lock().await;
+                let Some((start, child)) = live.get_mut(&worker.pid) else {
+                    return Ok(None);
+                };
+                if start != &worker.process_start {
+                    return Ok(None);
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        live.remove(&worker.pid);
+                        return Ok(Some(WorkerExit {
+                            success: status.success(),
+                        }));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        return Err(StorageError::Unavailable {
+                            reason: format!("worker exit could not be observed: {error}"),
+                        });
+                    }
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                _ = cancellation.cancelled() => return Ok(None),
+            }
+        }
     }
 }
