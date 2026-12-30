@@ -224,7 +224,7 @@ fn run_case(options: &Options) -> Run {
 fn summarize(output: &str) -> String {
     let lines: Vec<&str> = output
         .lines()
-        .filter(|line| line.contains("FAIL") || line.contains("PASS"))
+        .filter(|line| line.contains("FAIL") || line.contains("PASS") || line.contains("error:"))
         .collect();
     if lines.is_empty() {
         return format!("no result line; output: {output}");
