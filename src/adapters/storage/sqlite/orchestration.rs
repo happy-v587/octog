@@ -1034,6 +1034,18 @@ pub(super) async fn has_pending_descendants(
     .map_err(map_row)
 }
 
+/// The highest inbox `seq` written for `parent_task_id`, or -1 when none exists.
+pub(super) async fn latest_seq(
+    tx: &mut sqlx::SqliteConnection,
+    parent_task_id: &TaskId,
+) -> Result<i64, StorageError> {
+    sqlx::query_scalar("SELECT COALESCE(MAX(seq), -1) FROM agent_inbox WHERE parent_task_id = ?")
+        .bind(parent_task_id.as_str())
+        .fetch_one(tx)
+        .await
+        .map_err(map_row)
+}
+
 /// SQLite inbox adapter.
 #[derive(Debug, Clone)]
 pub struct SqliteAgentInbox {
@@ -1101,14 +1113,15 @@ impl SqliteAgentInbox {
 
         // A retry must neither lose a wake after a failed Outbox write nor wake a later
         // attempt with an old failure. Only a newly inserted entry can trigger a wake.
-        // A failed child does not wake the parent early: the entry is persisted at once,
-        // but the parent resumes only once every descendant is terminal, so sibling
-        // workers keep their exit observers until they have reported (#128).
+        // A failed child wakes the parent at once (RFC §2.1 row 2); the run path re-parks
+        // it after the brain turn while sibling workers are still live (#136). Every other
+        // waking kind waits until every descendant is terminal (row 4).
         let parent = &delivery.parent_task_id;
         let mut woken = false;
         if allow_wake
             && delivery.kind.wakes_parent()
-            && !has_pending_descendants(&mut tx, parent).await?
+            && (delivery.kind.wakes_immediately()
+                || !has_pending_descendants(&mut tx, parent).await?)
         {
             let attempt = sqlx::query_scalar::<_, String>(
                 "SELECT w.parent_attempt_id FROM parent_waits w JOIN tasks t ON t.id = w.parent_task_id
@@ -1124,6 +1137,7 @@ impl SqliteAgentInbox {
                     parent,
                     &AttemptId::new(attempt),
                     delivery.timestamp_millis,
+                    seq as i64,
                 )
                 .await?
                     == WakeOutcome::Woken;
@@ -1205,6 +1219,7 @@ impl SqliteParentWaitRepository {
         parent_task_id: &TaskId,
         parent_attempt_id: &AttemptId,
         now_millis: u64,
+        through_seq: i64,
     ) -> Result<WakeOutcome, StorageError> {
         let now = millis(now_millis, "now_millis")?;
         // Compare-and-set inside the transaction: the second writer of the same batch sees
@@ -1244,6 +1259,18 @@ impl SqliteParentWaitRepository {
         .bind(parent_task_id.as_str())
         .bind(parent_attempt_id.as_str())
         .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        // Acknowledge every inbox entry up to `through_seq`: a failure that already
+        // woke this parent must not wake a re-park again (#136 A-04 / A-08). The
+        // watermark survives re-parks; only the per-attempt row above coalesces.
+        sqlx::query(
+            "UPDATE parent_waits SET woken_seq = MAX(COALESCE(woken_seq, -1), ?)
+             WHERE parent_task_id = ?",
+        )
+        .bind(through_seq)
+        .bind(parent_task_id.as_str())
         .execute(&mut *tx)
         .await
         .map_err(map_row)?;
@@ -1314,8 +1341,7 @@ impl ParentWaitRepository for SqliteParentWaitRepository {
              VALUES (?, ?, ?, NULL, ?)
              ON CONFLICT(parent_task_id) DO UPDATE SET
                 parent_attempt_id = excluded.parent_attempt_id,
-                deadline_millis = excluded.deadline_millis,
-                woken_seq = NULL",
+                deadline_millis = excluded.deadline_millis",
         )
         .bind(wait.parent_task_id.as_str())
         .bind(wait.parent_attempt_id.as_str())
@@ -1360,7 +1386,15 @@ impl ParentWaitRepository for SqliteParentWaitRepository {
         now_millis: u64,
     ) -> Result<WakeOutcome, StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
-        let outcome = Self::wake_in(&mut tx, parent_task_id, parent_attempt_id, now_millis).await?;
+        let through_seq = latest_seq(&mut tx, parent_task_id).await?;
+        let outcome = Self::wake_in(
+            &mut tx,
+            parent_task_id,
+            parent_attempt_id,
+            now_millis,
+            through_seq,
+        )
+        .await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(outcome)
     }
@@ -1387,21 +1421,40 @@ impl ParentWaitRepository for SqliteParentWaitRepository {
         let settled = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(SELECT 1 FROM agent_inbox
              WHERE parent_task_id = ? AND consumed_at_millis IS NULL
-               AND kind IN ('completed','failed'))",
+               AND kind IN ('completed','failed','cancelled'))",
         )
         .bind(parent_task_id.as_str())
         .fetch_one(&mut *tx)
         .await
         .map_err(map_row)?;
-        if settled != 1 || has_pending_descendants(&mut tx, parent_task_id).await? {
+        // A failure delivered while the root was `Running` must wake it as soon as it
+        // parks, even with a live sibling (#136 A-04); every other kind still waits for
+        // the last descendant (#128). Same predicate as `record()`.
+        let failed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agent_inbox
+             WHERE parent_task_id = ? AND consumed_at_millis IS NULL AND kind = ?
+               AND seq > (SELECT COALESCE(woken_seq, -1) FROM parent_waits WHERE parent_task_id = ?)",
+        )
+        .bind(parent_task_id.as_str())
+        .bind(InboxKind::Failed.as_str())
+        .bind(parent_task_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if settled != 1 || (failed == 0 && has_pending_descendants(&mut tx, parent_task_id).await?)
+        {
             tx.commit().await.map_err(unavailable)?;
             return Ok(WakeOutcome::NotParked);
         }
+        // Acknowledge only the entries that exist now: a later batch must still be able
+        // to wake this parent at once (#136 A-08).
+        let through_seq = latest_seq(&mut tx, parent_task_id).await?;
         let outcome = Self::wake_in(
             &mut tx,
             parent_task_id,
             &AttemptId::new(attempt),
             now_millis,
+            through_seq,
         )
         .await?;
         tx.commit().await.map_err(unavailable)?;
@@ -1413,7 +1466,7 @@ impl ParentWaitRepository for SqliteParentWaitRepository {
         let rows = sqlx::query_as::<_, (String, String, i64)>(
             "SELECT parent_task_id, parent_attempt_id, deadline_millis
              FROM parent_waits
-             WHERE deadline_millis <= ? AND woken_seq IS NULL",
+             WHERE deadline_millis <= ?",
         )
         .bind(now)
         .fetch_all(&self.pool)

@@ -1000,10 +1000,11 @@ async fn regression_http_parent_cancel_preserves_an_unconfirmed_dispatch() {
     assert_eq!(op, "Executing");
 }
 
-/// #128: cancelling one child records its outcome but does not wake the parent while a
-/// sibling is still outstanding; the parent wakes once the last descendant settles.
+/// #128 / #136: cancelling one child records a `cancelled` entry, never a `failed` one, and
+/// does not wake the parent while a sibling is still outstanding; the parent wakes once the
+/// last descendant settles.
 #[tokio::test]
-async fn regression_http_child_cancel_wakes_its_waiting_parent_only_once() {
+async fn regression_http_child_cancel_is_recorded_and_wakes_the_parent_only_once() {
     use octog::adapters::storage::sqlite::orchestration::SqliteAgentInbox;
     use octog::contracts::models::TaskId;
     use octog::contracts::orchestration::{AgentInbox, InboxDelivery, InboxKind};
@@ -1032,12 +1033,15 @@ async fn regression_http_child_cancel_wakes_its_waiting_parent_only_once() {
         ["cancelled", "queued", "completed", "waiting_children"]
     );
     let inbox: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id='parent' AND kind='failed'",
+        "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id='parent' AND kind='cancelled'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(inbox, 1, "the cancellation is recorded at once");
+    assert_eq!(
+        inbox, 1,
+        "the cancellation is recorded at once as cancelled"
+    );
     let wakes: Vec<String> = sqlx::query_scalar(
         "SELECT parent_attempt_id FROM parent_wakes WHERE parent_task_id='parent'",
     )
@@ -1077,6 +1081,43 @@ async fn regression_http_child_cancel_wakes_its_waiting_parent_only_once() {
 }
 
 #[tokio::test]
+async fn cancelled_last_child_wakes_the_waiting_parent() {
+    use octog::adapters::storage::sqlite::orchestration::SqliteAgentInbox;
+    use octog::contracts::models::TaskId;
+    use octog::contracts::orchestration::{AgentInbox, InboxDelivery, InboxKind};
+
+    let (dir, _service) = composition().await;
+    let pool = open(&dir.path().join("octog.db")).await.unwrap();
+    seed_cancel_tree(&pool).await;
+    sqlx::query("UPDATE tasks SET status='completed' WHERE id='b'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET status='cancelled' WHERE id='a'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // #136: `cancelled` has its own kind and, like `completed`, wakes the parent once
+    // the last descendant is terminal.
+    let woken = SqliteAgentInbox::new(pool.clone())
+        .deliver_and_wake(InboxDelivery {
+            parent_task_id: TaskId::new("parent"),
+            child_task_id: TaskId::new("a"),
+            key: "child-a-cancelled".into(),
+            kind: InboxKind::Cancelled,
+            timestamp_millis: 101,
+        })
+        .await
+        .unwrap();
+    assert!(woken, "a cancelled last child wakes the parent");
+    let parent: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id='parent'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(parent, "queued");
+}
+
+#[tokio::test]
 async fn review_queued_parent_requires_review_when_a_descendant_stop_is_unconfirmed() {
     use octog::adapters::storage::sqlite::orchestration::SqliteAgentInbox;
     use octog::contracts::models::TaskId;
@@ -1100,9 +1141,12 @@ async fn review_queued_parent_requires_review_when_a_descendant_stop_is_unconfir
         })
         .await
         .unwrap();
-    // #128: the failed child is recorded, but the parent is not woken while its
-    // sibling `a` still has an executing dispatch.
-    assert!(!woken);
+    // #136: a failure wakes the parent even while its sibling `a` still has an executing
+    // dispatch; the unconfirmed stop of `a` is what suspends the cancel, not the wake.
+    assert!(
+        woken,
+        "a failed child wakes the parent while a sibling is live"
+    );
 
     // A retry must preserve the same suspension and evidence.
     let app = router(&mut service);
