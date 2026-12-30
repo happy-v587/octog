@@ -149,7 +149,7 @@ fn cached_brain_refuses_unverified_evidence_before_launch() {
         "surface": surface,
         "network": {
             "rules_digest":"c".repeat(64), "config_digest":"d".repeat(64),
-            "interval_ms":100, "samples":2, "requests":1,
+            "interval_ms":100, "max_gap_ms":150, "samples":2, "requests":1,
             "limitations":octog::contracts::readiness::NETWORK_LIMITATIONS
         },
         "bridge_id": preset::CLAUDE_CODE.engine_id,
@@ -1681,7 +1681,8 @@ mod real {
         let evidence = json!({
             "rules_digest":network["rules_digest"], "requests":network["requests"],
             "config_digest":sampling["config_digest"],"interval_ms":sampling["interval_ms"],
-            "samples":sampling["samples"],"limitations":octog::contracts::readiness::NETWORK_LIMITATIONS,
+            "samples":sampling["samples"],"max_gap_ms":sampling["max_gap_ms"],
+            "limitations":octog::contracts::readiness::NETWORK_LIMITATIONS,
         });
         (
             observation,
@@ -1779,6 +1780,14 @@ mod real {
                     .sum::<u64>()
             );
         }
+        // Counts add across controls; the worst observed gap is the record's.
+        network["max_gap_ms"] = json!(
+            events
+                .iter()
+                .map(|e| e["network"]["max_gap_ms"].as_u64().unwrap())
+                .max()
+                .unwrap()
+        );
         for event in events {
             for field in [
                 "config_digest",
@@ -2138,7 +2147,7 @@ mod real {
             let root = tempfile::tempdir().unwrap();
             let events = [json!({"network":{
                 "rules_digest":"a".repeat(64),"config_digest":"b".repeat(64),
-                "interval_ms":100,"samples":2,"requests":1,
+                "interval_ms":100,"max_gap_ms":150,"samples":2,"requests":1,
                 "limitations":octog::contracts::readiness::NETWORK_LIMITATIONS
             }})];
             let emit =
