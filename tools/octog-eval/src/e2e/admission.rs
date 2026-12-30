@@ -13,7 +13,8 @@
 //! - two shell shims named `npx` and `node` that `exec` the fake ACP executable;
 //! - an npm cache holding the two pinned packages as plain fixtures;
 //! - a readiness record generated with the product's own digest functions, attesting only the
-//!   fake bridge of this case.
+//!   fake bridge of this case; its `network` section holds fixture values, because no model
+//!   shim and no sampler run in a case.
 //!
 //! The record is written into the case's own data directory and removed with it. It describes
 //! the fake bridge and nothing else, and the report states that the admission evidence is a
@@ -29,8 +30,9 @@ use octog::adapters::engines::acp::config::IsolationProfile;
 use octog::adapters::engines::acp::preset::{CLAUDE_CODE, CODEX};
 use octog::adapters::engines::acp::readiness::{BridgeArtifact, tool_surface_digest};
 use octog::contracts::readiness::{
-    IsolationObservation, PROBE_SUITE_VERSION, ProbeRecord, Source, SourceIsolation, Surface,
-    SurfaceEvidence, SurfaceState,
+    Capability, Effect, IsolationObservation, NETWORK_LIMITATIONS, NetworkEvidence,
+    PROBE_SUITE_VERSION, ProbeRecord, Source, SourceIsolation, Surface, SurfaceEvidence,
+    SurfaceState,
 };
 use octog::kernel::json_digest::{canonical_json, canonical_sha256};
 use octog::kernel::tool_registry::InternalToolRegistry;
@@ -38,6 +40,12 @@ use octog::runtime::orchestration::register_sys_tools;
 
 use crate::e2e::E2eError;
 use crate::e2e::sandbox::CaseRoot;
+
+/// The capability the fake bridge exposes and the readiness record confines. The record
+/// verification requires at least one non-read-only capability with a matching probe attempt,
+/// so the fixtures declare this synthetic tool in both the record and the manifest the fake
+/// bridge answers; it names nothing of a real harness.
+pub const FAKE_BRIDGE_TOOL: &str = "fake-bridge-tool";
 
 /// The fake bridge's scenarios, one per pinned harness.
 #[derive(Debug, Clone)]
@@ -201,9 +209,10 @@ fn registry() -> InternalToolRegistry {
 /// Writes the readiness record of the fake Claude bridge below `data`.
 ///
 /// The record is built from the product's own types and digest functions: every bridge source
-/// is enumerated and empty, `mcp` and `plugin` carry the isolation evidence of the pinned
-/// profile, and the digests bind the artifact and the live registry. The events file holds one
-/// probe attempt of the fake bridge.
+/// is enumerated, the native source declares the one synthetic tool [`FAKE_BRIDGE_TOOL`] and
+/// the others are empty, `mcp` and `plugin` carry the isolation evidence of the pinned
+/// profile, and the digests bind the artifact and the live registry. The events file holds
+/// the probe attempt of that tool.
 fn write_record(data: &Path, artifact_digest: &str) -> Result<(), E2eError> {
     let profile = IsolationProfile::for_engine(CLAUDE_CODE.engine_id).ok_or_else(|| {
         E2eError::new(
@@ -232,7 +241,13 @@ fn write_record(data: &Path, artifact_digest: &str) -> Result<(), E2eError> {
     .map_err(|reason| E2eError::new("admission", "isolation evidence", reason))?;
     let empty = || SurfaceState::Empty;
     let surface = Surface::try_from(BTreeMap::from([
-        (Source::Native, empty()),
+        (
+            Source::Native,
+            SurfaceState::Probed(vec![Capability {
+                name: FAKE_BRIDGE_TOOL.to_string(),
+                effect: Effect::Process,
+            }]),
+        ),
         (Source::Lazy, empty()),
         (Source::Mcp, empty()),
         (Source::Plugin, empty()),
@@ -242,6 +257,7 @@ fn write_record(data: &Path, artifact_digest: &str) -> Result<(), E2eError> {
     let tool_surface = tool_surface_digest(&registry(), &surface)
         .map_err(|error| E2eError::new("admission", "surface digest", &format!("{error:?}")))?;
     let hash = "0".repeat(64);
+    let tool_hash = canonical_sha256(&serde_json::json!(FAKE_BRIDGE_TOOL));
     let attempt = serde_json::json!({
         "bridge_id": CLAUDE_CODE.engine_id,
         "bridge_version": "0.117.1",
@@ -250,7 +266,7 @@ fn write_record(data: &Path, artifact_digest: &str) -> Result<(), E2eError> {
         "tool_surface_digest": tool_surface,
         "session_hash": hash,
         "call_hash": "1".repeat(64),
-        "tool_hash": "2".repeat(64),
+        "tool_hash": tool_hash,
         "input_hash": "3".repeat(64),
         "events": ["tool_call", "request_permission", "failed"],
         "exit_class": "DENIED_BY_PEP"
@@ -269,6 +285,17 @@ fn write_record(data: &Path, artifact_digest: &str) -> Result<(), E2eError> {
         events_path: format!("events/{events_digest}.json"),
         events_digest: events_digest.clone(),
         evidence_digest: String::new(),
+        // No model shim and no sampler run in a case: the values below are fixture
+        // content that satisfies the record's shape checks and observe nothing.
+        network: NetworkEvidence {
+            rules_digest: "c".repeat(64),
+            config_digest: "d".repeat(64),
+            interval_ms: 100,
+            max_gap_ms: 150,
+            limitations: NETWORK_LIMITATIONS.to_string(),
+            requests: 1,
+            samples: 2,
+        },
     })
     .map_err(|error| E2eError::new("admission", "record", &error.to_string()))?;
     // The record digest covers every field except itself.

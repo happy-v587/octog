@@ -28,6 +28,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use octog_eval::e2e::admission::FAKE_BRIDGE_TOOL;
 use serde_json::{Value, json};
 
 const EXIT_ON_START: i32 = 7;
@@ -270,10 +271,11 @@ fn answer(
 }
 
 /// The capability manifest octog admits for the brain (octog/octog#115): every bridge
-/// source enumerated and empty, bound to the launch digest octog sent and to the artifact
-/// digest octog resolved. The record and manifest types carry no camel-case rename, so the
-/// wire uses the Rust field names. Without an artifact digest (the worker probes) the field is
-/// empty and octog does not verify the manifest.
+/// source enumerated, the native source declaring the one synthetic tool the readiness
+/// record confines and the others empty, bound to the launch digest octog sent and to the
+/// artifact digest octog resolved. The record and manifest types carry no camel-case rename,
+/// so the wire uses the Rust field names. Without an artifact digest (the worker probes) the
+/// field is empty and octog does not verify the manifest.
 fn manifest(launch_digest: &str, artifact_digest: Option<&str>) -> Value {
     let empty = json!({"complete": []});
     json!({
@@ -283,7 +285,7 @@ fn manifest(launch_digest: &str, artifact_digest: Option<&str>) -> Value {
         "artifact_digest": artifact_digest.unwrap_or(""),
         "launch_digest": launch_digest,
         "sources": {
-            "native": empty,
+            "native": {"complete": [{"name": FAKE_BRIDGE_TOOL, "effect": "process"}]},
             "lazy": empty,
             "mcp": empty,
             "plugin": empty,
