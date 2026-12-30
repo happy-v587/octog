@@ -48,12 +48,18 @@ fn owned_fixture_command(root: &Path, mode: &str) -> Command {
     cmd
 }
 
+fn published_pid(path: &Path) -> Option<Pid> {
+    fs::read_to_string(path)
+        .ok()?
+        .parse()
+        .ok()
+        .and_then(Pid::from_raw)
+}
+
 async fn read_pid(path: &Path) -> Pid {
     timeout(Duration::from_secs(2), async {
         loop {
-            if let Ok(raw) = fs::read_to_string(path)
-                && let Some(pid) = raw.parse().ok().and_then(Pid::from_raw)
-            {
+            if let Some(pid) = published_pid(path) {
                 return pid;
             }
             sleep(Duration::from_millis(5)).await;
@@ -379,6 +385,62 @@ async fn grace_expiry_forces_the_owned_tree_to_stop_before_drain() {
         ]
     );
     eprintln!("forced tree timeout: elapsed {elapsed:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_termination_grace_forces_stop_before_drain() {
+    let root = tempfile::tempdir().unwrap();
+    let budget = Budgets {
+        execution: EXECUTION,
+        grace: Duration::ZERO,
+        ..DEFAULT
+    };
+    let cancel = CancellationToken::new();
+    let exercise = run(
+        owned_fixture_command(root.path(), "resist"),
+        budget,
+        &cancel,
+        Faults::default(),
+    );
+    let ready = root.path().join("leader.pid");
+    // Blocking I/O holds the paused clock until the owned fixture has installed its TERM
+    // handler and published its PID. Resume before waiting on the real process lifecycle.
+    let (report, leader) = tokio::join!(exercise, async {
+        let leader = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(pid) = published_pid(&ready) {
+                    return pid;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "owned fixture publishes PID"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+        .await
+        .expect("fixture readiness task");
+        assert_eq!(getpgid(Some(leader)), Ok(leader));
+        tokio::time::resume();
+        leader
+    });
+
+    assert_eq!(report.outcome, Outcome::TimedOut);
+    assert_eq!(
+        report.steps,
+        [
+            Step::Running,
+            Step::Timeout,
+            Step::Terminate,
+            Step::GraceExpired,
+            Step::ForceKill,
+            Step::ConfirmStop,
+            Step::StopConfirmed,
+            Step::Drain,
+        ]
+    );
+    assert_eq!(test_kill_process_group(leader), Err(Errno::SRCH));
 }
 
 #[tokio::test]
