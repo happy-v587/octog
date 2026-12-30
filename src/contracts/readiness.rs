@@ -19,10 +19,11 @@ pub const NETWORK_LIMITATIONS: &str =
     "Observation only. Connections shorter than the sampling interval may be missed.";
 
 /// Largest tolerated ratio between the observed maximum gap and the
-/// configured `interval_ms`. The acceptance sampler waits at most 30 s for
-/// its final snapshot at a 100 ms cadence, so a completed observation can
-/// never report a gap above 300 intervals; one that does comes from a
-/// stalled or restarted sampler and cannot pass admission.
+/// configured `interval_ms`. The acceptance sampler is killed 30 s after it
+/// is told to stop, and only an observer that exited on its own publishes a
+/// summary, so a published gap cannot exceed the observer lifetime (about
+/// 300 intervals at the 100 ms cadence). The bound refuses a summary from an
+/// observer that outlived its deadline or was restarted.
 pub const MAX_SAMPLE_GAP_MULTIPLIER: u64 = 300;
 
 /// Where a capability comes from. Every source must appear in a record, even
