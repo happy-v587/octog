@@ -695,11 +695,63 @@ async fn f06_nonzero_worker_exit_fails_the_child_and_wakes_the_parent() {
         Reply::Sse(vec![text("worker failed")]),
     ])
     .await;
-    let composition = compose_exiting(
-        &fx,
-        r#"if [ "$EXIT_WORKER" = "hang" ]; then sleep 30; else exit 7; fi"#,
-    )
-    .await;
+    struct FirstHangsLauncher;
+    static LAUNCH_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    #[async_trait::async_trait]
+    impl WorkerLauncher for FirstHangsLauncher {
+        fn command_of(&self, _harness_id: &str) -> Option<LaunchCommand> {
+            Some(LaunchCommand {
+                executable: if cfg!(windows) {
+                    "cmd.exe".to_string()
+                } else {
+                    "sh".to_string()
+                },
+                arguments: if cfg!(windows) {
+                    vec!["/C".to_string(), "exit 7".to_string()]
+                } else {
+                    vec!["-c".to_string(), "exit 7".to_string()]
+                },
+                env_allowlist: Vec::new(),
+                vendor: None,
+            })
+        }
+        async fn launch(
+            &self,
+            _command: &LaunchCommand,
+            _workdir: &str,
+        ) -> Result<LaunchedWorker, octog::contracts::errors::StorageError> {
+            let index = LAUNCH_INDEX.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if index == 0 {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+            let local = octog::adapters::engines::acp::worker::LocalWorkerLauncher::new([(
+                "codex-native".to_string(),
+                self.command_of("codex-native").expect("command"),
+            )]);
+            WorkerLauncher::launch(&local, _command, _workdir).await
+        }
+        async fn terminate(
+            &self,
+            _worker: &LaunchedWorker,
+        ) -> Result<(), octog::contracts::errors::StorageError> {
+            Ok(())
+        }
+    }
+    let harnesses =
+        octog::runtime::orchestration::Harnesses::Run(std::collections::BTreeMap::from([
+            (
+                "claude-native".to_string(),
+                octog::contracts::harness::ReadinessStatus::Ready,
+            ),
+            (
+                "codex-native".to_string(),
+                octog::contracts::harness::ReadinessStatus::Ready,
+            ),
+        ]));
+    let (composition, _publisher) =
+        build_persistent_for_run(&fx.config, harnesses, Some(Arc::new(FirstHangsLauncher)))
+            .await
+            .expect("composition");
     let outcome = run_root(
         &composition,
         brain_options(),
@@ -764,7 +816,63 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
         Reply::Sse(vec![text("exiting worker summarized")]),
     ])
     .await;
-    let composition = compose_exiting(&fx, "exit 7").await;
+    struct FirstHangsLauncher;
+    static LAUNCH_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    #[async_trait::async_trait]
+    impl WorkerLauncher for FirstHangsLauncher {
+        fn command_of(&self, _harness_id: &str) -> Option<LaunchCommand> {
+            Some(LaunchCommand {
+                executable: if cfg!(windows) {
+                    "cmd.exe".to_string()
+                } else {
+                    "sh".to_string()
+                },
+                arguments: if cfg!(windows) {
+                    vec!["/C".to_string(), "exit 7".to_string()]
+                } else {
+                    vec!["-c".to_string(), "exit 7".to_string()]
+                },
+                env_allowlist: Vec::new(),
+                vendor: None,
+            })
+        }
+        async fn launch(
+            &self,
+            _command: &LaunchCommand,
+            _workdir: &str,
+        ) -> Result<LaunchedWorker, octog::contracts::errors::StorageError> {
+            let index = LAUNCH_INDEX.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if index == 0 {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+            let local = octog::adapters::engines::acp::worker::LocalWorkerLauncher::new([(
+                "codex-native".to_string(),
+                self.command_of("codex-native").expect("command"),
+            )]);
+            WorkerLauncher::launch(&local, _command, _workdir).await
+        }
+        async fn terminate(
+            &self,
+            _worker: &LaunchedWorker,
+        ) -> Result<(), octog::contracts::errors::StorageError> {
+            Ok(())
+        }
+    }
+    let harnesses =
+        octog::runtime::orchestration::Harnesses::Run(std::collections::BTreeMap::from([
+            (
+                "claude-native".to_string(),
+                octog::contracts::harness::ReadinessStatus::Ready,
+            ),
+            (
+                "codex-native".to_string(),
+                octog::contracts::harness::ReadinessStatus::Ready,
+            ),
+        ]));
+    let (composition, _publisher) =
+        build_persistent_for_run(&fx.config, harnesses, Some(Arc::new(FirstHangsLauncher)))
+            .await
+            .expect("composition");
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         run_root(
