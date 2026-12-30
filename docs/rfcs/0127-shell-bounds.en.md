@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000 draft: Shell output bounds and timeout"
+title: "RFC 0127 draft: Shell output bounds and timeout"
 description: "An isolated Unix prototype for bounded shell output, stop evidence and final pipe drain."
 ---
 
-English | [简体中文](0000-shell-bounds.md)
+English | [简体中文](0127-shell-bounds.md)
 
 - Proposal Name: `shell_bounds`
 - Start Date: 2026-12-30
-- RFC PR: Pending
+- RFC PR: [octog/octog#127](https://github.com/octog/octog/pull/127)
 - Tracking Issue: [octog/octog#65](https://github.com/octog/octog/issues/65)
 
 # Summary and motivation

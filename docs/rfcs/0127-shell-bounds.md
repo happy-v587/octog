@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000 草案：Shell 输出上限与超时"
+title: "RFC 0127 草案：Shell 输出上限与超时"
 description: "通过独立 Unix 原型验证 Shell 输出上限、停止证据和管道最终排空。"
 ---
 
-简体中文 | [English](0000-shell-bounds.en.md)
+简体中文 | [English](0127-shell-bounds.en.md)
 
 - Proposal Name: `shell_bounds`
 - Start Date: 2026-12-30
-- RFC PR: Pending
+- RFC PR: [octog/octog#127](https://github.com/octog/octog/pull/127)
 - Tracking Issue: [octog/octog#65](https://github.com/octog/octog/issues/65)
 
 # 摘要与动机
