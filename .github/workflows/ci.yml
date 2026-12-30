@@ -151,6 +151,28 @@ jobs:
           done
           exit 1
 
+      # RFC 0057 (#116): the plugin isolation proof rests on a positive and a negative control
+      # against the pinned Claude SDK (no provider credentials). Command and SDK version are
+      # recorded in AGENTS.md "Isolation plugin controls"; a bridge or SDK pin change must
+      # re-verify them there first.
+      - name: Set up Node for the isolation plugin controls
+        if: matrix.check == 'test'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+
+      - name: Run the isolation plugin controls
+        if: matrix.check == 'test'
+        run: |
+          set -euo pipefail
+          sdk_dir="$RUNNER_TEMP/octog-isolation-sdk"
+          mkdir -p "$sdk_dir"
+          printf '{"name":"octog-isolation-controls","private":true}\n' >"$sdk_dir/package.json"
+          npm install --prefix "$sdk_dir" --ignore-scripts --no-audit --no-fund @anthropic-ai/claude-agent-sdk@0.3.341
+          OCTOG_TEST_NPM_MODULES="$sdk_dir/node_modules" cargo test --locked -p octog --test acceptance \
+            the_planted_plugin_is_loaded_when_registered -- --ignored
+          cargo test --locked -p octog --test acceptance the_sentinel_marker_detects_a_started_server -- --ignored
+
       # Phase 4 introduces sqlx. Once a crate depends on it, a missing .sqlx/ directory is a
       # hard failure: the offline build must not silently degrade to a skipped step.
       - name: Verify sqlx offline metadata
