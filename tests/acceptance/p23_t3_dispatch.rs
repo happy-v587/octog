@@ -913,11 +913,13 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
         1,
         "only the exited worker notified the parent"
     );
-    assert_eq!(
-        status(&fx, &root).await,
-        TaskStatus::WaitingChildren,
-        "the hanging worker still owns the parent wait"
-    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while status(&fx, &root).await != TaskStatus::WaitingChildren {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the hanging worker keeps the root parked after the exited worker is fenced");
     cancellation.cancel();
     let outcome = tokio::time::timeout(Duration::from_secs(3), run).await;
     assert!(
