@@ -880,7 +880,9 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             };
-            if status(&fx, &exited).await == TaskStatus::Failed {
+            if status(&fx, &exited).await == TaskStatus::Failed
+                && status(&fx, &root).await == TaskStatus::WaitingChildren
+            {
                 break (root, exited);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -890,7 +892,9 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
     let (root, exited) = tokio::select! {
         outcome = &mut run => panic!("the hanging worker must keep the run parked: {outcome:?}"),
         observed = observed => observed,
-        () = deadline => panic!("the exited worker was not observed while the other worker hung"),
+        () = deadline => {
+            panic!("the exited worker was not fenced while the root waited on the hanging worker")
+        }
     };
     assert_eq!(
         scalar_of(
@@ -913,13 +917,6 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
         1,
         "only the exited worker notified the parent"
     );
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while status(&fx, &root).await != TaskStatus::WaitingChildren {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the hanging worker keeps the root parked after the exited worker is fenced");
     cancellation.cancel();
     let outcome = tokio::time::timeout(Duration::from_secs(3), run).await;
     assert!(
