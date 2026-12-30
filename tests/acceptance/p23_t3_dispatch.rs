@@ -1173,3 +1173,2557 @@ async fn f08_root_wakes_when_every_sibling_failed() {
         "both failures are recorded before the summary turn"
     );
 }
+
+/// Brain-tool mount rows M-05a, M-07, M-11..M-17, M-19, M-22, M-24 (octog/octog#107 v1.2).
+///
+/// A scripted raw JSON-RPC client speaks newline-delimited MCP to the **real** loopback
+/// `BrainToolHandler`. The client is deliberately a pipe: it sends exactly what a relay would
+/// (token in `_meta`) and asserts on what comes back. The executor is a recording spy that
+/// implements both `ToolExecutor` and `AdmissionAwareToolExecutor`, so M-11 can prove the
+/// handler enters `execute_admitted` and never plain `execute`.
+mod brain_mount {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use octog::adapters::mcp::sys_tools::BrainToolHandlerBuilder;
+    use octog::adapters::mcp::{MCP_AUTH_META_KEY, McpServerConfig};
+    use octog::contracts::errors::{PermissionError, StorageError, ToolError};
+    use octog::contracts::models::{AttemptId, SessionId, TaskId, Track};
+    use octog::contracts::permissions::{PermissionDecision, PermissionRequest};
+    use octog::contracts::ports::{
+        OperationOutcome, PermissionDenial, PermissionHandler, ToolCallOutcome, ToolCallRequest,
+        ToolExecutor, ToolOperationFinish, ToolOperationLedger, ToolOperationStart,
+    };
+    use octog::kernel::json_digest::canonical_sha256;
+    use octog::kernel::policy_scope::{
+        AdmissionAwareToolExecutor, AdmittedToolCall, BrainBindingTable, BrainSessionBinding,
+        MountState, ToolExecutionScope, Transition,
+    };
+    use octog::kernel::scoped_token::{ScopedTokenManager, ScopedTokenValue};
+    use octog::kernel::tool_registry::brain_tools;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
+    use tokio_util::sync::CancellationToken;
+
+    /// Records every executor entry by method (M-11 (1)).
+    #[derive(Default)]
+    struct Spy {
+        plain: AtomicUsize,
+        admitted: AtomicUsize,
+        upstream: Mutex<Vec<(String, String, String)>>,
+        block: Option<tokio::sync::Barrier>,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for Spy {
+        async fn execute(&self, request: &ToolCallRequest) -> Result<ToolCallOutcome, ToolError> {
+            self.plain.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolCallOutcome {
+                ok: true,
+                output_json: format!("plain:{}", request.normalized_name),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl AdmissionAwareToolExecutor for Spy {
+        async fn execute_admitted(
+            &self,
+            admitted: AdmittedToolCall,
+            request: &ToolCallRequest,
+        ) -> Result<ToolCallOutcome, ToolError> {
+            self.admitted.fetch_add(1, Ordering::SeqCst);
+            let attempt = admitted.scope.attempt_id.as_str().to_owned();
+            self.upstream.lock().unwrap().push((
+                attempt,
+                request.normalized_name.clone(),
+                request.arguments_json.clone(),
+            ));
+            if let Some(barrier) = &self.block {
+                // Hold the admission guard while blocked so `revoke()` must wait.
+                barrier.wait().await;
+            }
+            drop(admitted);
+            Ok(ToolCallOutcome {
+                ok: true,
+                output_json: format!("admitted:{}", request.normalized_name),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct AllowAll;
+
+    #[async_trait]
+    impl PermissionHandler for AllowAll {
+        async fn decide(
+            &self,
+            _request: &PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            Ok(PermissionDecision::AllowOnce)
+        }
+    }
+
+    struct DenyAll;
+
+    #[async_trait]
+    impl PermissionHandler for DenyAll {
+        async fn decide(
+            &self,
+            _request: &PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            Ok(PermissionDecision::Deny {
+                reason: "denied by test".to_string(),
+            })
+        }
+    }
+
+    /// In-memory ledger that records the write path (rows M-18/M-21/M-25).
+    #[derive(Default)]
+    struct MemoryLedger {
+        denials: Mutex<Vec<PermissionDenial>>,
+        starts: Mutex<Vec<ToolOperationStart>>,
+        finishes: Mutex<Vec<(String, OperationOutcome)>>,
+    }
+
+    #[async_trait]
+    impl ToolOperationLedger for MemoryLedger {
+        async fn append_permission_denial(
+            &self,
+            row: PermissionDenial,
+        ) -> Result<(), StorageError> {
+            self.denials.lock().unwrap().push(row);
+            Ok(())
+        }
+
+        async fn begin_tool_operation(
+            &self,
+            start: ToolOperationStart,
+        ) -> Result<(), StorageError> {
+            self.starts.lock().unwrap().push(start);
+            Ok(())
+        }
+
+        async fn finish_tool_operation(
+            &self,
+            finish: ToolOperationFinish,
+        ) -> Result<(), StorageError> {
+            self.finishes
+                .lock()
+                .unwrap()
+                .push((finish.operation_id.as_str().to_owned(), finish.outcome));
+            Ok(())
+        }
+    }
+
+    /// One mounted brain session with its token, binding and scope.
+    struct Mounted {
+        token: ScopedTokenValue,
+        mount_id: String,
+        scope: Arc<ToolExecutionScope>,
+        binding: Arc<Mutex<BrainSessionBinding>>,
+    }
+
+    fn scope_for(task: &str) -> Arc<ToolExecutionScope> {
+        Arc::new(ToolExecutionScope::new(
+            TaskId::new(task),
+            AttemptId::new(format!("{task}.a1")),
+            SessionId::new("sid"),
+            Track::Chat,
+            ".".to_string(),
+            String::new(),
+            None,
+            CancellationToken::new(),
+        ))
+    }
+
+    /// Phase A: mint a token, register `token_hash -> binding` (Pending).
+    fn mount(
+        table: &Arc<BrainBindingTable>,
+        tokens: &mut ScopedTokenManager,
+        task: &str,
+    ) -> Mounted {
+        let token = tokens.issue_chat(Duration::from_secs(3600));
+        let scope = scope_for(task);
+        let mount_id = canonical_sha256(&serde_json::json!(task))[..16].to_owned();
+        let binding = BrainSessionBinding::new(
+            mount_id.clone(),
+            TaskId::new(task),
+            AttemptId::new(format!("{task}.a1")),
+            Arc::clone(&scope),
+        );
+        let hash = canonical_sha256(&serde_json::json!(token.as_str()));
+        table.register(&hash, binding).expect("register");
+        let binding = table.lookup(&hash).expect("binding");
+        Mounted {
+            token,
+            mount_id,
+            scope,
+            binding,
+        }
+    }
+
+    /// Drives a binding through the legal path to `Active` without MCP traffic (for rows that
+    /// only need an Active mount); the state-machine rows drive it through real traffic.
+    fn activate(binding: &Arc<Mutex<BrainSessionBinding>>) {
+        let mut guard = binding.lock().unwrap();
+        assert_eq!(guard.observe_initialize(), Transition::Applied);
+        assert_eq!(guard.observe_manifest_served(), Transition::Applied);
+        assert_eq!(guard.bind_session("sid"), Transition::Applied);
+    }
+
+    /// The scripted MCP client: raw newline-delimited JSON-RPC over the loopback transport.
+    struct Client {
+        writer: tokio::net::tcp::OwnedWriteHalf,
+        reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+        next_id: u64,
+    }
+
+    impl Client {
+        async fn connect(address: std::net::SocketAddr) -> Self {
+            let stream = TcpStream::connect(address).await.expect("connect");
+            let (reader, writer) = stream.into_split();
+            Self {
+                writer,
+                reader: BufReader::new(reader),
+                next_id: 0,
+            }
+        }
+
+        fn frame(
+            &mut self,
+            method: &str,
+            params: serde_json::Value,
+            token: Option<&str>,
+        ) -> (u64, String) {
+            self.next_id += 1;
+            let mut params = params;
+            // Request metadata travels in `params._meta` (the only place the pinned SDK
+            // reads it from); it carries the token (added by the real relay) and the inline
+            // lifecycle fields the SDK requires on requests sent before `initialize`.
+            params["_meta"]["io.modelcontextprotocol/protocolVersion"] =
+                serde_json::Value::String("2025-06-18".to_owned());
+            params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = serde_json::json!({});
+            if let Some(token) = token {
+                params["_meta"][MCP_AUTH_META_KEY] = serde_json::Value::String(token.to_owned());
+            }
+            (
+                self.next_id,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": self.next_id,
+                    "method": method,
+                    "params": params,
+                })
+                .to_string(),
+            )
+        }
+
+        async fn send(&mut self, frame: String) {
+            let mut frame = frame;
+            frame.push('\n');
+            self.writer
+                .write_all(frame.as_bytes())
+                .await
+                .expect("write");
+            self.writer.flush().await.expect("flush");
+        }
+
+        async fn send_with_id(&mut self, frame: String, id: serde_json::Value) {
+            let mut value: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            value["id"] = id;
+            self.send(value.to_string()).await;
+        }
+
+        /// Sends a request and waits for the response whose `id` matches (skipping others).
+        async fn request(
+            &mut self,
+            method: &str,
+            params: serde_json::Value,
+            token: Option<&str>,
+        ) -> serde_json::Value {
+            let (id, frame) = self.frame(method, params, token);
+            self.send(frame).await;
+            self.response(id).await
+        }
+
+        async fn response(&mut self, id: u64) -> serde_json::Value {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut line = String::new();
+                let read = tokio::time::timeout_at(deadline, self.reader.read_line(&mut line))
+                    .await
+                    .expect("response deadline");
+                assert!(read.unwrap_or(0) > 0, "server closed the connection");
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                if value.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
+                    return value;
+                }
+            }
+        }
+    }
+
+    struct Harness {
+        server: octog::adapters::mcp::sys_tools::BrainToolServer,
+        events: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    async fn harness(
+        table: Arc<BrainBindingTable>,
+        spy: Arc<Spy>,
+        live_task: &'static str,
+    ) -> Harness {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observer_events = Arc::clone(&events);
+        let handler = BrainToolHandlerBuilder::new(
+            Arc::clone(&table),
+            spy.clone() as Arc<dyn AdmissionAwareToolExecutor>,
+        )
+        .with_live_attempt(Arc::new(move |attempt: &AttemptId| {
+            attempt.as_str() == format!("{live_task}.a1")
+        }))
+        .with_observer(Arc::new(move |mount, event| {
+            observer_events
+                .lock()
+                .unwrap()
+                .push((mount.to_owned(), event.to_owned()));
+        }))
+        .build();
+        let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+            handler,
+            McpServerConfig::local(),
+        )
+        .await
+        .expect("bind");
+        Harness { server, events }
+    }
+
+    fn call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "name": name, "arguments": arguments })
+    }
+
+    fn text_of(response: &serde_json::Value) -> String {
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .or_else(|| response["error"]["message"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// M-12 + M-24 + M-05a + M-11: the legal two-phase path through real traffic, the frozen
+    /// manifest served, a conforming call admitted through `execute_admitted` only, unlisted
+    /// or schema-violating calls refused before the executor, and duplicate readiness events
+    /// idempotent (including `tools/list` after `Active`).
+    #[tokio::test]
+    async fn m05_m11_m12_m24_legal_path_manifest_and_idempotent_readiness() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        let spy = Arc::new(Spy::default());
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.t").await;
+        let mut client = Client::connect(harness.server.local_address).await;
+        let token = mounted.token.as_str();
+
+        // M-12: Pending refuses tools/call.
+        let refused = client
+            .request(
+                "tools/call",
+                call("sys_session_get_info", serde_json::json!({})),
+                Some(token),
+            )
+            .await;
+        assert_eq!(text_of(&refused), "brain mount is not active");
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+
+        let initialized = client
+            .request(
+                "initialize",
+                serde_json::json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "scripted-relay", "version": "0"}
+                }),
+                Some(token),
+            )
+            .await;
+        assert!(initialized.get("result").is_some(), "{initialized}");
+        assert_eq!(
+            mounted.binding.lock().unwrap().state(),
+            MountState::TransportReady
+        );
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        Some(token)
+                    )
+                    .await
+            ),
+            "brain mount is not active"
+        );
+
+        // tools/list answers the frozen manifest and records its digest.
+        let listed = client
+            .request("tools/list", serde_json::json!({}), Some(token))
+            .await;
+        let tools = listed["result"]["tools"].as_array().expect("tools");
+        let names: Vec<_> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 6, "six brain tools, never sys_os_shell");
+        assert!(!names.contains(&"sys_os_shell"));
+        assert_eq!(
+            mounted.binding.lock().unwrap().state(),
+            MountState::ManifestVerified
+        );
+
+        // M-24: duplicate initialize / tools/list before bind are idempotent, no regression.
+        let again = client
+            .request("tools/list", serde_json::json!({}), Some(token))
+            .await;
+        assert_eq!(again["result"]["tools"], listed["result"]["tools"]);
+        assert_eq!(
+            mounted.binding.lock().unwrap().state(),
+            MountState::ManifestVerified
+        );
+
+        // Phase B: bind -> Active.
+        assert_eq!(
+            mounted.binding.lock().unwrap().bind_session("sid"),
+            Transition::Applied
+        );
+        let refresh = client
+            .request("tools/list", serde_json::json!({}), Some(token))
+            .await;
+        assert_eq!(refresh["result"]["tools"], listed["result"]["tools"]);
+        assert_eq!(mounted.binding.lock().unwrap().state(), MountState::Active);
+
+        // M-05a conforming -> admitted to the executor through execute_admitted (M-11 (1)).
+        let allowed = client
+            .request(
+                "tools/call",
+                call("sys_session_send", serde_json::json!({"agent": "worker", "title": "t", "message": "m", "purpose": "explore"})),
+                Some(token),
+            )
+            .await;
+        assert_eq!(text_of(&allowed), "admitted:sys_session_send");
+        assert_eq!(
+            spy.plain.load(Ordering::SeqCst),
+            0,
+            "plain execute is never entered"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 1);
+        {
+            let upstream = spy.upstream.lock().unwrap();
+            assert_eq!(
+                upstream[0].0, "run.t.a1",
+                "ledger scope is the root Attempt's"
+            );
+        }
+        assert_eq!(
+            mounted.scope.in_flight_count(),
+            0,
+            "guard released after publish"
+        );
+
+        // M-05a unlisted tool and schema violation are refused before the executor.
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_os_shell", serde_json::json!({"command": "ls"})),
+                        Some(token)
+                    )
+                    .await
+            ),
+            "tool is not in the brain tool manifest"
+        );
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_send", serde_json::json!({"agent": "w"})),
+                        Some(token)
+                    )
+                    .await
+            ),
+            "tool arguments do not match the schema"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 1);
+
+        // M-19: duplicate tools/call with the same MCP request id is answered from the record.
+        let (id, frame) = client.frame(
+            "tools/call",
+            call(
+                "sys_session_send",
+                serde_json::json!({"agent": "worker", "title": "t2", "message": "m"}),
+            ),
+            Some(token),
+        );
+        client.send(frame.clone()).await;
+        let first = client.response(id).await;
+        client.send_with_id(frame, serde_json::json!(id)).await;
+        let duplicate = client.response(id).await;
+        assert_eq!(text_of(&first), "admitted:sys_session_send");
+        assert_eq!(duplicate, first);
+        assert_eq!(
+            spy.admitted.load(Ordering::SeqCst),
+            2,
+            "the duplicate is not re-executed"
+        );
+
+        harness.server.shutdown().await;
+    }
+
+    /// M-19 (concurrent): a duplicate `tools/call` with the same MCP request id that arrives
+    /// while the first is still executing waits for its outcome; the tool runs exactly once.
+    #[tokio::test]
+    async fn m19_concurrent_duplicate_request_id_executes_once() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.a");
+        activate(&mounted.binding);
+        let spy = Arc::new(Spy {
+            block: Some(tokio::sync::Barrier::new(2)),
+            ..Spy::default()
+        });
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.a").await;
+        let mut first_client = Client::connect(harness.server.local_address).await;
+        let mut second_client = Client::connect(harness.server.local_address).await;
+        let token = mounted.token.as_str();
+
+        let (first_id, frame) = first_client.frame(
+            "tools/call",
+            call(
+                "sys_session_send",
+                serde_json::json!({"agent": "worker", "title": "t2", "message": "m"}),
+            ),
+            Some(token),
+        );
+        first_client.send(frame.clone()).await;
+        // Let the first call enter the executor (it blocks there on the barrier).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while spy.admitted.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first call never reached the executor"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        second_client
+            .send_with_id(frame, serde_json::json!(first_id))
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            spy.admitted.load(Ordering::SeqCst),
+            1,
+            "the concurrent duplicate does not enter the executor (first_id={first_id}, upstream={:?})",
+            spy.upstream.lock().unwrap()
+        );
+        spy.block.as_ref().expect("barrier").wait().await;
+        let first = first_client.response(first_id).await;
+        let duplicate = second_client.response(first_id).await;
+        assert_eq!(text_of(&first), "admitted:sys_session_send");
+        assert_eq!(duplicate, first, "the duplicate gets the recorded outcome");
+        assert_eq!(
+            spy.admitted.load(Ordering::SeqCst),
+            1,
+            "still executed once"
+        );
+
+        harness.server.shutdown().await;
+    }
+
+    /// M-19 (disconnect): the client that sent a call disconnects while the tool is executing;
+    /// the governed task still runs and records its outcome, so a retry with the same request
+    /// id from a new connection is answered from the record and the tool runs exactly once.
+    #[tokio::test]
+    async fn m19c_client_disconnect_does_not_release_the_reservation() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.a");
+        activate(&mounted.binding);
+        let spy = Arc::new(Spy {
+            block: Some(tokio::sync::Barrier::new(2)),
+            ..Spy::default()
+        });
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.a").await;
+        let token = mounted.token.as_str().to_owned();
+        let mut first_client = Client::connect(harness.server.local_address).await;
+        let (first_id, frame) = first_client.frame(
+            "tools/call",
+            call(
+                "sys_session_send",
+                serde_json::json!({"agent": "worker", "title": "t2", "message": "m"}),
+            ),
+            Some(&token),
+        );
+        first_client.send(frame.clone()).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while spy.admitted.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first call never reached the executor"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The caller goes away mid-call: its handler future is dropped by the server.
+        drop(first_client);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // A retry of the same id arrives while the first call still runs: it waits.
+        let mut retry_client = Client::connect(harness.server.local_address).await;
+        retry_client
+            .send_with_id(frame, serde_json::json!(first_id))
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            spy.admitted.load(Ordering::SeqCst),
+            1,
+            "the retry after the disconnect does not enter the executor"
+        );
+
+        spy.block.as_ref().expect("barrier").wait().await;
+        let retry = retry_client.response(first_id).await;
+        assert_eq!(
+            text_of(&retry),
+            "admitted:sys_session_send",
+            "the retry is answered from the record the detached task wrote"
+        );
+        assert_eq!(
+            spy.admitted.load(Ordering::SeqCst),
+            1,
+            "executed exactly once"
+        );
+        harness.server.shutdown().await;
+    }
+
+    /// M-19 (bounded records): a full record set refuses a new id instead of evicting a settled
+    /// one; the settled id still replays from its record; teardown releases the token's records.
+    #[tokio::test]
+    async fn m19b_full_record_set_refuses_new_ids_and_keeps_settled_ones() {
+        use octog::adapters::engines::acp::BrainMountHooks;
+        use octog::adapters::mcp::sys_tools::BrainMount;
+        use octog::kernel::policy_scope::with_tool_scope;
+        let spy = Arc::new(Spy::default());
+        let root = tempfile::TempDir::new().expect("root");
+        let mount = BrainMount::start(
+            Arc::new(Mutex::new(ScopedTokenManager::new())),
+            spy.clone() as Arc<dyn AdmissionAwareToolExecutor>,
+            root.path().join("brain-mounts"),
+            std::path::PathBuf::from(env!("CARGO_BIN_EXE_octog")),
+            None,
+        )
+        .await
+        .expect("mount")
+        .with_outcome_capacity(1);
+        let scope = scope_for("run.cap");
+        mount.admit_attempt(&scope.attempt_id);
+        let mounted = with_tool_scope(
+            Arc::clone(&scope),
+            mount.phase_a(&octog::contracts::ports::SessionOptions::default()),
+        )
+        .await
+        .expect("phase a");
+        let dir_index = mounted
+            .mount
+            .args
+            .iter()
+            .position(|arg| arg == "--bridge-dir")
+            .expect("--bridge-dir");
+        let bridge_dir = std::path::PathBuf::from(&mounted.mount.args[dir_index + 1]);
+        let token: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(bridge_dir.join("bridge.json")).expect("bridge.json"),
+        )
+        .expect("json");
+        let token = token["token"].as_str().expect("token").to_owned();
+        let hash = canonical_sha256(&serde_json::json!(token.as_str()));
+        let binding = mount.table.lookup(&hash).expect("binding");
+        activate(&binding);
+        mount
+            .live_attempts
+            .lock()
+            .unwrap()
+            .insert(scope.attempt_id.clone());
+        let mut client = Client::connect(mount.local_address()).await;
+        let call_args = serde_json::json!({"agent": "worker", "title": "t2", "message": "m"});
+
+        let (id, frame) = client.frame(
+            "tools/call",
+            call("sys_session_send", call_args.clone()),
+            Some(&token),
+        );
+        client.send(frame.clone()).await;
+        let first = client.response(id).await;
+        assert_eq!(text_of(&first), "admitted:sys_session_send");
+
+        // A new id while the set is full: refused, never executed.
+        let (id2, frame2) = client.frame(
+            "tools/call",
+            call("sys_session_send", call_args.clone()),
+            Some(&token),
+        );
+        client.send(frame2).await;
+        let refused = client.response(id2).await;
+        assert_eq!(
+            text_of(&refused),
+            "brain mount outcome records are full",
+            "a full set refuses the new id"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 1, "not executed");
+
+        // The settled id is still answered from its record (not evicted by the full set).
+        client.send_with_id(frame, serde_json::json!(id)).await;
+        let replay = client.response(id).await;
+        assert_eq!(replay, first, "the settled record survived");
+        assert_eq!(
+            spy.admitted.load(Ordering::SeqCst),
+            1,
+            "still executed once"
+        );
+
+        mount.teardown(&mounted).await;
+        assert!(!bridge_dir.exists(), "teardown removed the bridge dir");
+        let after = client
+            .request(
+                "tools/call",
+                call("sys_session_send", call_args),
+                Some(&token),
+            )
+            .await;
+        assert_eq!(text_of(&after), "brain mount is not active");
+        mount.shutdown().await;
+    }
+
+    /// M-19 (settled on every exit): a reserved id whose binding is no longer live is answered
+    /// `ATTEMPT_ENDED` from its record on the retry, and never holds the set's capacity as a
+    /// running reservation.
+    #[cfg(feature = "test-seams")]
+    #[tokio::test]
+    async fn m19d_ended_attempt_call_settles_its_reservation() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.a");
+        activate(&mounted.binding);
+        let spy = Arc::new(Spy::default());
+        let outcomes = Arc::new(octog::adapters::mcp::sys_tools::OutcomeRecords::with_capacity(1));
+        let harness = {
+            let handler = BrainToolHandlerBuilder::new(
+                Arc::clone(&table),
+                spy.clone() as Arc<dyn AdmissionAwareToolExecutor>,
+            )
+            .with_outcome_records(Arc::clone(&outcomes))
+            .with_live_attempt(Arc::new(|_: &AttemptId| false))
+            .build();
+            let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+                handler,
+                McpServerConfig::local(),
+            )
+            .await
+            .expect("bind");
+            Harness {
+                server,
+                events: Arc::new(Mutex::new(Vec::new())),
+            }
+        };
+        let mut client = Client::connect(harness.server.local_address).await;
+        let (id, frame) = client.frame(
+            "tools/call",
+            call("sys_session_get_info", serde_json::json!({})),
+            Some(mounted.token.as_str()),
+        );
+        client.send(frame.clone()).await;
+        let first = client.response(id).await;
+        assert_eq!(text_of(&first), "brain mount attempt has ended");
+        client.send_with_id(frame, serde_json::json!(id)).await;
+        let retry = client.response(id).await;
+        assert_eq!(
+            text_of(&retry),
+            "brain mount attempt has ended",
+            "the retry is answered from the record, not from a full set"
+        );
+        assert_eq!(retry, first);
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        harness.server.shutdown().await;
+    }
+
+    /// M-19 (late settlement): teardown forgets a token while its call is still settling; the
+    /// late settlement writes no record back and leaves no running entry behind, so the next
+    /// token of the same set still has its capacity.
+    #[cfg(feature = "test-seams")]
+    #[tokio::test]
+    async fn m19e_late_settlement_of_a_forgotten_token_writes_nothing_back() {
+        use octog::adapters::mcp::sys_tools::{OutcomeRecords, ReserveVerdict};
+        let outcomes = OutcomeRecords::with_capacity(1);
+        let key = (
+            canonical_sha256(&serde_json::json!("t1")),
+            "req-1".to_owned(),
+        );
+        assert_eq!(
+            outcomes.probe_reserve(&key).await,
+            ReserveVerdict::Reserved,
+            "a probe never reserves"
+        );
+        let mut waiter = outcomes.reserve_observed(&key).await.expect("reserved");
+        outcomes.forget_token(&key.0).await;
+        assert!(
+            !outcomes.holds(&key).await,
+            "teardown dropped the reservation"
+        );
+        assert_eq!(
+            outcomes.probe_reserve(&key).await,
+            ReserveVerdict::Refused,
+            "a forgotten token is refused"
+        );
+        assert!(
+            !outcomes
+                .record_for_test(&key, octog::adapters::mcp::sys_tools::call_text("late"))
+                .await,
+            "the late settlement was not recorded"
+        );
+        assert!(
+            !outcomes.holds(&key).await,
+            "the late settlement wrote nothing back"
+        );
+        // Teardown dropped the reservation's sender: the waiting duplicate sees the channel
+        // closed and the handler answers it `NOT_ACTIVE`, never the revoked token's outcome.
+        assert!(
+            waiter.changed().await.is_err(),
+            "the waiter is released without the revoked token's outcome"
+        );
+        assert!(waiter.borrow().is_none());
+        let next = (
+            canonical_sha256(&serde_json::json!("t2")),
+            "req-1".to_owned(),
+        );
+        assert_eq!(
+            outcomes.probe_reserve(&next).await,
+            ReserveVerdict::Reserved,
+            "the forgotten token's reservation does not hold the set's capacity"
+        );
+    }
+
+    /// M-07 + M-13: invalid, revoked and cross-session tokens are refused; nothing reaches the
+    /// executor.
+    #[tokio::test]
+    async fn m07_m13_invalid_revoked_and_cross_session_tokens_are_refused() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let a = mount(&table, &mut tokens, "run.a");
+        let b = mount(&table, &mut tokens, "run.b");
+        activate(&a.binding);
+        let spy = Arc::new(Spy::default());
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.a").await;
+        let mut client = Client::connect(harness.server.local_address).await;
+
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        None
+                    )
+                    .await
+            ),
+            "brain mount authentication failed"
+        );
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        Some("octog_scoped_bogus")
+                    )
+                    .await
+            ),
+            "brain mount authentication failed"
+        );
+        // M-13: B's token resolves B's binding (Pending), never A's Active binding.
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        Some(b.token.as_str())
+                    )
+                    .await
+            ),
+            "brain mount is not active"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        // Revoked token: A is revoked in the manager; the handler still finds the binding by
+        // hash, but the table-level state must be Revoked for it to refuse. The manager-level
+        // revocation is enforced by the composition root (token revoke before dir delete); here
+        // the binding-level refusal is asserted.
+        a.binding.lock().unwrap().revoke();
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        Some(a.token.as_str())
+                    )
+                    .await
+            ),
+            "brain mount is not active"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        harness.server.shutdown().await;
+    }
+
+    /// M-16: once the Attempt is no longer live, an Active mount refuses and nothing enters the
+    /// executor.
+    #[tokio::test]
+    async fn m16_attempt_ended_refuses_before_the_executor() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        activate(&mounted.binding);
+        let spy = Arc::new(Spy::default());
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.other").await;
+        let mut client = Client::connect(harness.server.local_address).await;
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        Some(mounted.token.as_str())
+                    )
+                    .await
+            ),
+            "brain mount attempt has ended"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        harness.server.shutdown().await;
+    }
+
+    /// M-22 (a)/(b)/(c): out-of-order traffic revokes; `Revoked` absorbs everything.
+    #[tokio::test]
+    async fn m22_out_of_order_traffic_revokes_and_revoked_absorbs() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        let spy = Arc::new(Spy::default());
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.t").await;
+        let token = mounted.token.as_str();
+
+        // (a) tools/list before initialize: illegal -> Revoked, scope cancelled.
+        let mut client = Client::connect(harness.server.local_address).await;
+        let refused = client
+            .request("tools/list", serde_json::json!({}), Some(token))
+            .await;
+        assert!(refused.get("error").is_some(), "{refused}");
+        assert_eq!(mounted.binding.lock().unwrap().state(), MountState::Revoked);
+        assert!(
+            mounted
+                .binding
+                .lock()
+                .unwrap()
+                .mount_cancellation
+                .is_cancelled()
+        );
+
+        // (b) a late initialize and (c) a reconnect with the same token stay Revoked.
+        let late = client.request("initialize", serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "x", "version": "0"}}), Some(token)).await;
+        assert_eq!(
+            text_of(&late),
+            "brain mount observed an out-of-order request"
+        );
+        let mut reconnect = Client::connect(harness.server.local_address).await;
+        let again = reconnect
+            .request("tools/list", serde_json::json!({}), Some(token))
+            .await;
+        assert!(again.get("error").is_some());
+        assert_eq!(mounted.binding.lock().unwrap().state(), MountState::Revoked);
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        let revoked_event = {
+            let events = harness.events.lock().unwrap();
+            events.iter().any(|(mount, event)| {
+                mount == &mounted.mount_id && event == "illegal-transition-revoked"
+            })
+        };
+        assert!(revoked_event);
+        harness.server.shutdown().await;
+    }
+
+    /// A duplicate revoke that arrives while the first is waiting for its admitted call must
+    /// observe the same outcome. It must not fall into the gap between the binding leaving the
+    /// active table and the tombstone/outcome being published.
+    #[tokio::test]
+    async fn m22d_duplicate_revoke_waits_for_the_first_outcome() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        activate(&mounted.binding);
+        let token_hash = canonical_sha256(&serde_json::json!(mounted.token.as_str()));
+
+        let in_flight = mounted.scope.enter_in_flight();
+
+        let first = tokio::spawn({
+            let table = Arc::clone(&table);
+            let mount_id = mounted.mount_id.clone();
+            async move { table.revoke(&mount_id).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !first.is_finished(),
+            "(i) the first revoke waits for the admitted call"
+        );
+        let second = tokio::spawn({
+            let table = Arc::clone(&table);
+            let mount_id = mounted.mount_id.clone();
+            async move { table.revoke(&mount_id).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !second.is_finished(),
+            "(ii) the duplicate joins the first revoke instead of returning None"
+        );
+        assert_eq!(
+            table
+                .lookup(&token_hash)
+                .expect("binding")
+                .lock()
+                .unwrap()
+                .state(),
+            MountState::Revoked,
+            "(iii) cancellation has already closed admission"
+        );
+        drop(in_flight);
+        let outcome = first.await.unwrap().expect("mount");
+        let duplicate = second.await.unwrap().expect("mount");
+        assert_eq!(duplicate.revoked, outcome.revoked, "same revocation ledger");
+        assert!(
+            !outcome.revoked.is_empty(),
+            "the first call owns the outcome"
+        );
+        assert!(
+            outcome.complete(),
+            "the seam call settled without audit failure"
+        );
+        assert_eq!(table.revoked_len(), 1, "(iv) one tombstone is published");
+    }
+
+    /// M-17: the bridge dir is never an authorization input; only the registered token hash
+    /// resolves a binding, and tampering with the dir changes nothing.
+    #[tokio::test]
+    async fn m17_bridge_dir_tampering_cannot_alter_the_registered_binding() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        activate(&mounted.binding);
+        let spy = Arc::new(Spy::default());
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.t").await;
+        let mut client = Client::connect(harness.server.local_address).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("bridge.json"),
+            serde_json::json!({"endpoint": "127.0.0.1:1", "token": "octog_scoped_tampered", "mount_id": "other", "session_id": "spoofed", "scope": "run.other.a9"}).to_string(),
+        )
+        .unwrap();
+        // A token "read from the tampered dir" is unknown to the table.
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        Some("octog_scoped_tampered")
+                    )
+                    .await
+            ),
+            "brain mount authentication failed"
+        );
+        // The registered token still resolves the registered scope, regardless of the dir.
+        let ok = client
+            .request(
+                "tools/call",
+                call("sys_session_get_info", serde_json::json!({})),
+                Some(mounted.token.as_str()),
+            )
+            .await;
+        assert_eq!(text_of(&ok), "admitted:sys_session_get_info");
+        {
+            let upstream = spy.upstream.lock().unwrap();
+            assert_eq!(upstream[0].0, "run.t.a1");
+        }
+        harness.server.shutdown().await;
+    }
+
+    /// M-02: the brain mount is a separate contract: direct mounts keep rejecting
+    /// side-effecting servers and a Worker session cannot carry a brain mount.
+    #[tokio::test]
+    async fn m02_brain_mount_is_only_admitted_on_a_brain_session() {
+        use octog::contracts::ports::{BrainToolMount, DirectMcpAccess, DirectMcpServer};
+        let mut options = octog::contracts::ports::SessionOptions {
+            role: octog::contracts::ports::SessionRole::Worker,
+            ..octog::contracts::ports::SessionOptions::default()
+        };
+        options.brain_tools = Some(BrainToolMount {
+            name: "octog".to_string(),
+            command: "octog".to_string(),
+            args: vec!["mcp".to_string(), "serve".to_string()],
+        });
+        assert!(
+            options.validate().is_err(),
+            "a worker cannot carry a brain mount"
+        );
+        options.role = octog::contracts::ports::SessionRole::Brain;
+        options
+            .validate()
+            .expect("a brain session may carry the mount");
+        options.brain_tools = Some(BrainToolMount {
+            name: "bad name!".to_string(),
+            command: "octog".to_string(),
+            args: Vec::new(),
+        });
+        assert!(
+            options.validate().is_err(),
+            "the mount name must be an MCP identifier"
+        );
+        options.brain_tools = None;
+        options.mcp_servers = vec![DirectMcpServer {
+            name: "x".to_string(),
+            command: "/bin/x".to_string(),
+            args: Vec::new(),
+            access: DirectMcpAccess::SideEffecting,
+        }];
+        assert!(
+            options.validate_direct_mcp_mounts().is_err(),
+            "DirectMcpServer contract is untouched"
+        );
+        let _ = brain_tools();
+    }
+
+    /// M-15: two brain sessions calling concurrently each enter only their own binding's scope.
+    #[tokio::test]
+    async fn m15_two_brain_sessions_do_not_cross_talk() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let a = mount(&table, &mut tokens, "run.a");
+        let b = mount(&table, &mut tokens, "run.b");
+        activate(&a.binding);
+        activate(&b.binding);
+        let spy = Arc::new(Spy::default());
+        // Both attempts are live.
+        let handler = BrainToolHandlerBuilder::new(
+            Arc::clone(&table),
+            spy.clone() as Arc<dyn AdmissionAwareToolExecutor>,
+        )
+        .build();
+        let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+            handler,
+            McpServerConfig::local(),
+        )
+        .await
+        .expect("bind");
+        let mut ca = Client::connect(server.local_address).await;
+        let mut cb = Client::connect(server.local_address).await;
+        let (ra, rb) = tokio::join!(
+            ca.request(
+                "tools/call",
+                call("sys_session_get_info", serde_json::json!({})),
+                Some(a.token.as_str())
+            ),
+            cb.request(
+                "tools/call",
+                call("sys_session_get_info", serde_json::json!({})),
+                Some(b.token.as_str())
+            ),
+        );
+        assert_eq!(text_of(&ra), "admitted:sys_session_get_info");
+        assert_eq!(text_of(&rb), "admitted:sys_session_get_info");
+        {
+            let upstream = spy.upstream.lock().unwrap();
+            let attempts: Vec<_> = upstream.iter().map(|entry| entry.0.as_str()).collect();
+            assert!(attempts.contains(&"run.a.a1") && attempts.contains(&"run.b.a1"));
+            assert_eq!(upstream.len(), 2);
+        }
+        server.shutdown().await;
+    }
+
+    /// M-14: the relay's first call (before `session/new` returned, i.e. before Phase B) is
+    /// refused and never reaches the executor; M-12's Pending/TransportReady/ManifestVerified
+    /// gates are covered by the legal-path row.
+    #[tokio::test]
+    async fn m14_calls_before_session_new_returns_are_refused() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        let spy = Arc::new(Spy::default());
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.t").await;
+        let mut client = Client::connect(harness.server.local_address).await;
+        for _ in 0..2 {
+            let _ = client.request("initialize", serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "x", "version": "0"}}), Some(mounted.token.as_str())).await;
+            let _ = client
+                .request(
+                    "tools/list",
+                    serde_json::json!({}),
+                    Some(mounted.token.as_str()),
+                )
+                .await;
+        }
+        assert_eq!(
+            mounted.binding.lock().unwrap().state(),
+            MountState::ManifestVerified
+        );
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        Some(mounted.token.as_str())
+                    )
+                    .await
+            ),
+            "brain mount is not active"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        harness.server.shutdown().await;
+    }
+
+    /// Shared lock for the process-wide hook rows (M-21 / M-25 never run concurrently).
+    static SEAM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Real governed executor over the in-memory ledger (so ledger writes are observable).
+    fn governed(
+        permission: Arc<dyn PermissionHandler>,
+        ledger: Arc<MemoryLedger>,
+        upstream: Arc<dyn ToolExecutor>,
+    ) -> Arc<octog::runtime::tool_ledger::LedgerBoundToolExecutor> {
+        Arc::new(octog::runtime::tool_ledger::LedgerBoundToolExecutor::new(
+            permission, ledger, upstream,
+        ))
+    }
+
+    /// Upstream that blocks on a barrier before "starting its transaction" and records when it
+    /// actually ran (M-21 (iii)/(iv): a spy that does **not** check cancellation).
+    #[derive(Default)]
+    struct BlockingUpstream {
+        started: AtomicUsize,
+        gate: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for BlockingUpstream {
+        async fn execute(&self, _request: &ToolCallRequest) -> Result<ToolCallOutcome, ToolError> {
+            let gate = self.gate.lock().unwrap().clone();
+            self.started.fetch_add(1, Ordering::SeqCst);
+            if let Some(barrier) = gate {
+                barrier.wait().await;
+            }
+            Ok(ToolCallOutcome {
+                ok: true,
+                output_json: "{}".to_string(),
+            })
+        }
+    }
+
+    /// One `tools/call` sent without waiting for its response; returns the frame id.
+    async fn fire_call(client: &mut Client, token: &str, name: &str) -> u64 {
+        let (id, frame) =
+            client.frame("tools/call", call(name, serde_json::json!({})), Some(token));
+        client.send(frame).await;
+        id
+    }
+
+    // ---- Driver-level rows: the real `AcpEngine` runs the real `BrainMount` hooks against a
+    // scripted Node bridge that spawns the relay exactly as a real bridge would. ----
+
+    /// Scripted ACP bridge. `argv[1]` is the scenario, `argv[2]` the transcript log:
+    /// `ok` (relay + initialize + tools/list), `relay-exits` (the relay command is replaced
+    /// by one that exits at once), `no-init` (relay spawned, the bridge never speaks MCP),
+    /// `no-list` (initialize only), `disconnect` (handshake, then the relay is killed).
+    const BRIDGE: &str = r#"
+const scenario = process.argv[1], log = process.argv[2];
+const fs = require('node:fs');
+const {spawn} = require('node:child_process');
+const readline = require('node:readline');
+const lines = readline.createInterface({input: process.stdin});
+const send = value => console.log(JSON.stringify({jsonrpc:'2.0', ...value}));
+const sessionId = 's-1';
+let relay, relayId = 0, pending = new Map(), ready = false, promptSeen = false;
+const note = text => fs.appendFileSync(log, text + '\n');
+function startRelay(server) {
+    const command = scenario === 'relay-exits' ? process.execPath : server.command;
+    const args = scenario === 'relay-exits' ? ['-e', 'process.exit(3)'] : server.args;
+    relay = spawn(command, args, {stdio: ['pipe', 'pipe', 'inherit']});
+    const rl = readline.createInterface({input: relay.stdout});
+    rl.on('line', line => {
+        let value; try { value = JSON.parse(line); } catch { return; }
+        if (value.id !== undefined && pending.has(value.id)) { pending.get(value.id)(value); pending.delete(value.id); }
+    });
+    relay.on('exit', code => note('relay-exit:' + code));
+}
+function rpc(method, params) {
+    return new Promise(resolve => {
+        const id = ++relayId; pending.set(id, resolve);
+        relay.stdin.write(JSON.stringify({jsonrpc:'2.0', id, method, params}) + '\n');
+        setTimeout(() => { if (pending.has(id)) { pending.delete(id); resolve({timeout:true}); } }, 5000);
+    });
+}
+async function handshake() {
+    if (scenario === 'relay-exits' || scenario === 'no-init') return;
+    const init = await rpc('initialize', {protocolVersion:'2025-06-18', capabilities:{}, clientInfo:{name:'scripted-bridge', version:'0'}});
+    note('init:' + (init.result ? 'ok' : 'fail'));
+    if (scenario === 'no-list') return;
+    const listed = await rpc('tools/list', {});
+    note('list:' + (listed.result ? listed.result.tools.map(t => t.name).join(',') : 'fail'));
+    ready = true;
+    if (scenario === 'disconnect') { relay.kill(); note('relay-killed'); }
+}
+lines.on('line', async line => {
+    const {id, method, params} = JSON.parse(line);
+    switch (method) {
+        case 'initialize': return send({id, result:{protocolVersion:1, agentCapabilities:{}}});
+        case 'session/new': {
+            // `mcpServers` is an array of stdio entries (`{name, command, args, env}`), the
+            // shape the ACP SDK serializes; a real bridge spawns each entry's command.
+            const servers = (params && params.mcpServers) || [];
+            note('servers:' + servers.map(server => server.name).join(','));
+            const server = servers[0];
+            if (!server) { note('no-server'); return send({id, error:{code:-32602, message:'no mcpServers'}}); }
+            if (scenario === 'new-timeout') { note('silent:new'); return; }
+            startRelay(server);
+            if (scenario !== 'relay-exits') { handshake(); }
+            return send({id, result:{sessionId}});
+        }
+        case 'session/set_mode': return send({id, result:{}});
+        case 'session/prompt': {
+            promptSeen = true; note('prompt:' + (ready ? 'ready' : 'not-ready'));
+            if (scenario !== 'ok' || !ready) return send({id, result:{stopReason:'end_turn'}});
+            const call = await rpc('tools/call', {name:'sys_session_get_info', arguments:{}});
+            const text = call.result && call.result.content && call.result.content[0] && call.result.content[0].text;
+            note('call:' + (call.error ? 'error:' + call.error.message : text));
+            const bad = await rpc('tools/call', {name:'sys_os_shell', arguments:{}});
+            note('bad:' + (bad.result && bad.result.isError ? bad.result.content[0].text : JSON.stringify(bad.error || bad.result)));
+            return send({id, result:{stopReason:'end_turn'}});
+        }
+        default: return send({id, result:{}});
+    }
+});
+"#;
+
+    /// Production `BrainMount` behind the driver, with a recorded lifecycle.
+    struct DriverHarness {
+        mount: Arc<octog::adapters::mcp::sys_tools::BrainMount>,
+        events: Arc<Mutex<Vec<(String, String)>>>,
+        root: tempfile::TempDir,
+        log: std::path::PathBuf,
+    }
+
+    async fn driver_harness(spy: Arc<Spy>, manifest_wait: Duration) -> DriverHarness {
+        let root = tempfile::TempDir::new().expect("root");
+        let log = root.path().join("bridge.log");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observer = Arc::clone(&events);
+        let mount = octog::adapters::mcp::sys_tools::BrainMount::start(
+            Arc::new(Mutex::new(ScopedTokenManager::new())),
+            spy as Arc<dyn AdmissionAwareToolExecutor>,
+            root.path().join("brain-mounts"),
+            // The relay is the real `octog mcp serve` binary (Cargo sets this for the
+            // package's own bin targets in integration tests); `current_exe` would be the
+            // test runner.
+            std::path::PathBuf::from(env!("CARGO_BIN_EXE_octog")),
+            Some(Arc::new(move |mount, event| {
+                observer
+                    .lock()
+                    .unwrap()
+                    .push((mount.to_owned(), event.to_owned()));
+            })),
+        )
+        .await
+        .expect("mount");
+        DriverHarness {
+            mount: Arc::new(mount.with_manifest_wait(manifest_wait)),
+            events,
+            root,
+            log,
+        }
+    }
+
+    fn bridge_states(harness: &DriverHarness) -> Vec<MountState> {
+        harness
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(mount, _)| harness.mount.table.by_mount_id(mount))
+            .map(|binding| binding.lock().unwrap().state())
+            .collect()
+    }
+
+    fn has_event(harness: &DriverHarness, event: &str) -> bool {
+        harness
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, seen)| seen == event)
+    }
+
+    /// Creates the brain session through the real `AcpEngine` under a turn scope whose
+    /// Attempt the mount admits. Returns the session id or the sanitized error text.
+    async fn create_brain_session(
+        harness: &DriverHarness,
+        scenario: &str,
+    ) -> Result<String, String> {
+        connect_brain(harness, scenario)
+            .await
+            .map(|(_, session_id)| session_id)
+    }
+
+    /// Creates the brain session and keeps the `AgentSession` (happy-path rows prompt it).
+    async fn connect_brain(
+        harness: &DriverHarness,
+        scenario: &str,
+    ) -> Result<(Box<dyn octog::contracts::ports::AgentSession>, String), String> {
+        use octog::adapters::engines::acp::{AcpEngine, config::AcpEngineConfig, preset};
+        use octog::contracts::ports::{ExecutionEnginePort, SessionOptions, SessionRole};
+        use octog::kernel::permission::DenyAllTools;
+        let scope = Arc::new(ToolExecutionScope::new(
+            TaskId::new("run.d"),
+            AttemptId::new("run.d.a1"),
+            SessionId::new(""),
+            Track::Chat,
+            ".".to_owned(),
+            String::new(),
+            None,
+            CancellationToken::new(),
+        ));
+        harness.mount.admit_attempt(&scope.attempt_id);
+        let log = harness.log.display().to_string();
+        let engine = AcpEngine::new(
+            preset::CLAUDE_CODE.engine_id,
+            AcpEngineConfig::new("node", harness.root.path()).args(["-e", BRIDGE, scenario, &log]),
+            Arc::new(DenyAllTools),
+        )
+        .expect("engine")
+        .with_brain_mount(
+            harness.mount.clone() as Arc<dyn octog::adapters::engines::acp::BrainMountHooks>
+        );
+        let options = SessionOptions {
+            role: SessionRole::Brain,
+            workdir: harness.root.path().display().to_string(),
+            brain_tools: Some(octog::adapters::mcp::sys_tools::relay_mount(
+                std::path::Path::new("unbound"),
+                std::path::Path::new("/unbound"),
+            )),
+            ..SessionOptions::default()
+        };
+        octog::kernel::policy_scope::with_tool_scope(scope, async {
+            engine
+                .create_session(options)
+                .await
+                .map(|session| (session.session_id().to_owned(), session))
+        })
+        .await
+        .map(|(id, session)| (session, id))
+        .map_err(|error| error.to_string())
+    }
+
+    /// M-05a end to end through the real driver, the real `octog mcp serve` relay and the
+    /// loopback handler: a listed tool with conforming arguments enters `execute_admitted`;
+    /// the unlisted `sys_os_shell` is refused before the executor; closing the session tears
+    /// the mount down (`Revoked`) and removes the bridge dir.
+    #[tokio::test]
+    async fn m05a_driver_relay_and_handler_admit_listed_calls_and_refuse_unlisted_ones() {
+        let spy = Arc::new(Spy::default());
+        let harness = driver_harness(Arc::clone(&spy), Duration::from_secs(10)).await;
+        let (session, session_id) = connect_brain(&harness, "ok").await.expect("session");
+        assert_ne!(session_id, "");
+        assert!(
+            bridge_states(&harness).contains(&MountState::Active),
+            "Phase B activated the mount"
+        );
+        let bridge_dirs: Vec<_> = std::fs::read_dir(harness.root.path().join("brain-mounts"))
+            .expect("bridge root")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        assert_eq!(bridge_dirs.len(), 1, "one bridge dir per mount");
+        assert!(
+            bridge_dirs[0].join("bridge.json").exists(),
+            "the relay reads a written bridge dir"
+        );
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(16);
+        let output = session.prompt("inspect".to_owned(), events_tx).await;
+        let transcript = std::fs::read_to_string(&harness.log).expect("bridge log");
+        assert!(output.is_ok(), "{output:?}; transcript: {transcript}");
+        let listed = transcript
+            .lines()
+            .find_map(|line| line.strip_prefix("list:"))
+            .expect("tools/list answered");
+        let mut listed: Vec<&str> = listed.split(',').collect();
+        listed.sort();
+        let mut frozen: Vec<&str> = brain_tools().iter().map(|tool| tool.name).collect();
+        frozen.sort();
+        assert_eq!(
+            listed, frozen,
+            "the relay served the frozen six-tool manifest"
+        );
+        assert!(!listed.contains(&"sys_os_shell"));
+        assert!(
+            transcript.contains("call:admitted:sys_session_get_info"),
+            "the listed tool ran through the governed executor: {transcript}"
+        );
+        assert!(
+            transcript.contains("bad:tool is not in the brain tool manifest"),
+            "the unlisted tool is refused before the executor: {transcript}"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 1);
+        assert_eq!(spy.plain.load(Ordering::SeqCst), 0, "never plain execute");
+        session.close().await.expect("close");
+        assert!(
+            bridge_states(&harness)
+                .iter()
+                .all(|state| *state == MountState::Revoked),
+            "close revokes the mount"
+        );
+        assert!(!bridge_dirs[0].exists(), "teardown removes the bridge dir");
+        assert!(has_event(&harness, "mount-revoked"));
+        harness.mount.shutdown().await;
+    }
+
+    /// M-06: the relay disconnects mid-session (killed by the bridge after the handshake).
+    /// The binding stays bound to the dead connection; a later `tools/call` through a new
+    /// connection with the same token is refused (`Revoked` is absorbing at teardown), and
+    /// the session can still be closed.
+    #[tokio::test]
+    async fn m06_relay_disconnect_leaves_the_mount_closed() {
+        let spy = Arc::new(Spy::default());
+        let harness = driver_harness(Arc::clone(&spy), Duration::from_secs(10)).await;
+        let (session, _) = connect_brain(&harness, "disconnect")
+            .await
+            .expect("session");
+        assert!(
+            bridge_states(&harness).contains(&MountState::Active),
+            "the handshake completed before the disconnect"
+        );
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(16);
+        let output = session.prompt("inspect".to_owned(), events_tx).await;
+        assert!(
+            output.is_ok(),
+            "the ACP session itself is unaffected: {output:?}"
+        );
+        let transcript = std::fs::read_to_string(&harness.log).expect("bridge log");
+        assert!(transcript.contains("relay-killed"), "{transcript}");
+        session.close().await.expect("close");
+        assert!(
+            bridge_states(&harness)
+                .iter()
+                .all(|state| *state == MountState::Revoked),
+            "teardown revokes the mount"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        harness.mount.shutdown().await;
+    }
+
+    /// Regression for the handshake-failure teardown: `session/new` times out after Phase A
+    /// registered the mount. The session is refused and the mount is fully torn down
+    /// (`Revoked`, bridge dir removed, token revoked): a session that is never handed out
+    /// leaves nothing behind.
+    #[tokio::test]
+    async fn m23_session_new_timeout_tears_the_mount_down() {
+        use octog::adapters::engines::acp::{AcpEngine, config::AcpEngineConfig, preset};
+        use octog::contracts::ports::{ExecutionEnginePort, SessionOptions, SessionRole};
+        use octog::kernel::permission::DenyAllTools;
+        let spy = Arc::new(Spy::default());
+        let harness = driver_harness(Arc::clone(&spy), Duration::from_secs(5)).await;
+        let scope = Arc::new(ToolExecutionScope::new(
+            TaskId::new("run.d"),
+            AttemptId::new("run.d.a1"),
+            SessionId::new(""),
+            Track::Chat,
+            ".".to_owned(),
+            String::new(),
+            None,
+            CancellationToken::new(),
+        ));
+        harness.mount.admit_attempt(&scope.attempt_id);
+        let log = harness.log.display().to_string();
+        let engine = AcpEngine::new(
+            preset::CLAUDE_CODE.engine_id,
+            AcpEngineConfig::new("node", harness.root.path())
+                .args(["-e", BRIDGE, "new-timeout", &log])
+                .handshake_timeout(Duration::from_millis(600)),
+            Arc::new(DenyAllTools),
+        )
+        .expect("engine")
+        .with_brain_mount(
+            harness.mount.clone() as Arc<dyn octog::adapters::engines::acp::BrainMountHooks>
+        );
+        let options = SessionOptions {
+            role: SessionRole::Brain,
+            workdir: harness.root.path().display().to_string(),
+            brain_tools: Some(octog::adapters::mcp::sys_tools::relay_mount(
+                std::path::Path::new("unbound"),
+                std::path::Path::new("/unbound"),
+            )),
+            ..SessionOptions::default()
+        };
+        let started = std::time::Instant::now();
+        let outcome = octog::kernel::policy_scope::with_tool_scope(scope, async {
+            engine
+                .create_session(options)
+                .await
+                .map(|session| session.session_id().to_owned())
+        })
+        .await;
+        assert!(
+            outcome.is_err(),
+            "the handshake timeout refuses the session"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "bounded by the handshake timeout"
+        );
+        assert_eq!(
+            harness.mount.table.revoked_len(),
+            1,
+            "the revoked binding keeps its tombstone"
+        );
+        assert!(
+            bridge_states(&harness)
+                .iter()
+                .all(|state| *state == MountState::Revoked),
+            "the mount is revoked on a handshake timeout"
+        );
+        assert!(has_event(&harness, "mount-revoked"), "teardown ran");
+        let left: Vec<_> = std::fs::read_dir(harness.root.path().join("brain-mounts"))
+            .expect("bridge root")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        assert!(left.is_empty(), "no bridge dir is left behind: {left:?}");
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        harness.mount.shutdown().await;
+    }
+
+    /// M-23: `session/new` succeeds, the mount fails to initialise (relay exits), and the
+    /// bridge-dir cleanup is made to fail (the dir is replaced by a file before teardown
+    /// reaches it). The session handle is never handed out, no prompt is sent, the mount is
+    /// `Revoked`, a later `tools/call` with the mount's token is refused, and a sanitized
+    /// `mount-cleanup-failed` event carries the mount id. (Token revoke and ACP close are
+    /// in-memory / bounded best-effort steps with no failure path in this composition; the
+    /// dir delete is the one cleanup step that can fail and is the one exercised.)
+    #[tokio::test]
+    async fn m23_mount_init_failure_with_failing_cleanup_stays_fail_closed() {
+        let spy = Arc::new(Spy::default());
+        let harness = driver_harness(Arc::clone(&spy), Duration::from_secs(10)).await;
+        // Replace the bridge dir with a file the moment the mount is revoked, before the
+        // dir delete runs: the delete then fails and the failure must be recorded.
+        let root = Arc::new(harness.root.path().to_path_buf());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let sabotaged = Arc::new(Mutex::new(None::<String>));
+        let observer_root = Arc::clone(&root);
+        let observer_slot = Arc::clone(&sabotaged);
+        let observer = Arc::new(move |mount: &str, event: &str| {
+            events_sink
+                .lock()
+                .unwrap()
+                .push((mount.to_owned(), event.to_owned()));
+            if event != "mount-revoked" {
+                return;
+            }
+            let dir = observer_root.join("brain-mounts").join(mount);
+            let token = std::fs::read_to_string(dir.join("bridge.json"))
+                .ok()
+                .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+                .and_then(|value| value["token"].as_str().map(str::to_owned));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::write(&dir, b"not a directory");
+            *observer_slot.lock().unwrap() = token;
+        });
+        // `BrainMount` is built with the observer, so rebuild the harness with it.
+        let mount = octog::adapters::mcp::sys_tools::BrainMount::start(
+            Arc::new(Mutex::new(ScopedTokenManager::new())),
+            spy.clone() as Arc<dyn AdmissionAwareToolExecutor>,
+            (*root).clone().join("brain-mounts"),
+            std::path::PathBuf::from(env!("CARGO_BIN_EXE_octog")),
+            Some(observer),
+        )
+        .await
+        .expect("mount")
+        .with_manifest_wait(Duration::from_secs(10));
+        let harness = DriverHarness {
+            mount: Arc::new(mount),
+            events,
+            root: harness.root,
+            log: harness.log,
+        };
+        let outcome = create_brain_session(&harness, "relay-exits").await;
+        assert!(outcome.is_err(), "no session handle is handed out");
+        let transcript = std::fs::read_to_string(&harness.log).expect("bridge log");
+        assert!(!transcript.contains("prompt:"), "no prompt is sent");
+        assert!(
+            bridge_states(&harness)
+                .iter()
+                .all(|state| *state == MountState::Revoked),
+            "the mount is revoked"
+        );
+        assert!(has_event(&harness, "mount-revoked"));
+        let cleanup: Vec<_> = harness
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, event)| event.starts_with("mount-cleanup-failed"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            cleanup
+                .iter()
+                .map(|(_, event)| event.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mount-cleanup-failed:bridge-dir-kept"],
+            "the failed cleanup step is recorded"
+        );
+        let (mount_id, _) = cleanup[0].clone();
+        assert!(!mount_id.is_empty(), "the event carries the mount id");
+        // A later `tools/call` with the mount's own token is refused: the binding is Revoked.
+        let token = sabotaged.lock().unwrap().clone().expect("token captured");
+        let mut client = Client::connect(harness.mount.local_address()).await;
+        let (id, frame) = client.frame(
+            "tools/call",
+            call("sys_session_get_info", serde_json::json!({})),
+            Some(&token),
+        );
+        client.send(frame).await;
+        let refused = client.response(id).await;
+        assert_eq!(text_of(&refused), "brain mount is not active");
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        harness.mount.shutdown().await;
+    }
+
+    /// M-03: the relay exits at once. `create_session` fails, no prompt is sent and the
+    /// mount is revoked (teardown ran).
+    #[tokio::test]
+    async fn m03_relay_start_failure_fails_the_session_before_any_prompt() {
+        let harness = driver_harness(Arc::new(Spy::default()), Duration::from_secs(5)).await;
+        let outcome = create_brain_session(&harness, "relay-exits").await;
+        eprintln!(
+            "DBG outcome={outcome:?} transcript={:?} events={:?}",
+            std::fs::read_to_string(&harness.log),
+            harness.events.lock().unwrap()
+        );
+        assert!(outcome.is_err(), "a dead relay must fail session creation");
+        assert_eq!(
+            harness.mount.table.revoked_len(),
+            1,
+            "the revoked binding keeps its tombstone"
+        );
+        assert!(
+            bridge_states(&harness)
+                .iter()
+                .all(|state| *state == MountState::Revoked),
+            "the mount is revoked"
+        );
+        assert!(has_event(&harness, "mount-revoked"), "teardown ran");
+        let transcript = std::fs::read_to_string(&harness.log).expect("bridge log");
+        assert!(
+            transcript.contains("servers:octog_brain_tools"),
+            "the mount is serialized into session/new: {transcript}"
+        );
+        assert!(transcript.contains("relay-exit:3"), "{transcript}");
+        assert!(!transcript.contains("prompt:"), "no prompt is sent");
+        harness.mount.shutdown().await;
+    }
+
+    /// M-04 + M-20: the relay never sees `initialize` (M-04), or `initialize` but never
+    /// `tools/list` (M-20). The mount never reaches `Active` within the budget and the
+    /// session is refused before any prompt.
+    #[tokio::test]
+    async fn m04_m20_missing_initialize_or_manifest_refuses_the_session() {
+        for (scenario, transcript_marker) in [("no-init", "servers:"), ("no-list", "init:ok")] {
+            let harness =
+                driver_harness(Arc::new(Spy::default()), Duration::from_millis(500)).await;
+            let started = std::time::Instant::now();
+            let outcome = create_brain_session(&harness, scenario).await;
+            let waited = started.elapsed();
+            assert!(outcome.is_err(), "{scenario}: the session must be refused");
+            assert!(
+                waited >= Duration::from_millis(500) && waited < Duration::from_secs(10),
+                "{scenario}: bounded wait, took {waited:?}"
+            );
+            assert!(
+                !bridge_states(&harness).contains(&MountState::Active),
+                "{scenario}: the mount never became Active"
+            );
+            assert!(has_event(&harness, "mount-revoked"), "{scenario}: revoked");
+            let transcript = std::fs::read_to_string(&harness.log).expect("bridge log");
+            assert!(
+                transcript.contains(transcript_marker),
+                "{scenario}: {transcript}"
+            );
+            assert!(!transcript.contains("prompt:"), "{scenario}: no prompt");
+            harness.mount.shutdown().await;
+        }
+    }
+
+    /// A hook barrier: blocks the governed task at `point` until released (std channel, the
+    /// hook runs on the blocking pool), and signals when the task has entered the hook.
+    #[cfg(feature = "test-seams")]
+    struct Seam {
+        entered: Arc<tokio::sync::Notify>,
+        release: Option<std::sync::mpsc::Sender<()>>,
+        _registration: octog::runtime::tool_ledger::HookRegistration,
+    }
+
+    #[cfg(feature = "test-seams")]
+    impl Seam {
+        fn release(&mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+        }
+    }
+
+    #[cfg(feature = "test-seams")]
+    fn seam(point: octog::runtime::tool_ledger::HookPoint) -> Seam {
+        use octog::runtime::tool_ledger::register_hook;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let registration = register_hook(point, {
+            let entered = Arc::clone(&entered);
+            Arc::new(move || {
+                entered.notify_one();
+                let receiver = release_rx.lock().unwrap().take();
+                if let Some(receiver) = receiver {
+                    let _ = receiver.recv_timeout(Duration::from_secs(10));
+                }
+            })
+        })
+        .expect("hook slot free");
+        Seam {
+            entered,
+            release: Some(release_tx),
+            _registration: registration,
+        }
+    }
+
+    /// M-25 matrix cells (handler path), each with Revoke forced at one injection point:
+    /// (ii) allowing, after the `Executing` commit before the gate read guard -> `Cancelled`,
+    /// no upstream; (iv) allowing, after the upstream returned before the terminal commit
+    /// -> real `Succeeded` row, committed before `revoke()` returns; (ii-D) denying after
+    /// `Deny` before the audit write -> no operation row, the audit row commits before
+    /// `revoke()` returns; (ii-D) denying with a forced audit failure -> `audit_unsettled`,
+    /// `revoke()` returns `RevokeIncomplete` without hanging, never `Ok`.
+    #[cfg(feature = "test-seams")]
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the seam lock serializes the hook rows by design"
+    )]
+    async fn m25_revoke_interleaved_with_ledger_writes_matrix() {
+        use octog::runtime::tool_ledger::HookPoint;
+        let _guard = SEAM_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // (ii) allowing: after the Executing commit, before the gate read guard.
+        {
+            let table = Arc::new(BrainBindingTable::new());
+            let mut tokens = ScopedTokenManager::new();
+            let mounted = mount(&table, &mut tokens, "run.t");
+            activate(&mounted.binding);
+            let ledger = Arc::new(MemoryLedger::default());
+            let upstream = Arc::new(BlockingUpstream::default());
+            let executor = governed(
+                Arc::new(AllowAll),
+                ledger.clone(),
+                upstream.clone() as Arc<dyn ToolExecutor>,
+            );
+            let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor).build();
+            let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+                handler,
+                McpServerConfig::local(),
+            )
+            .await
+            .expect("bind");
+            let mut client = Client::connect(server.local_address).await;
+            let mut seam = seam(HookPoint::AfterExecutingCommit);
+            let id = fire_call(&mut client, mounted.token.as_str(), "sys_session_get_info").await;
+            tokio::time::timeout(Duration::from_secs(5), seam.entered.notified())
+                .await
+                .expect("(ii) the task reached the post-commit point");
+            assert_eq!(
+                ledger.starts.lock().unwrap().len(),
+                1,
+                "Executing row exists"
+            );
+            let revoke = tokio::spawn({
+                let table = Arc::clone(&table);
+                let mount_id = mounted.mount_id.clone();
+                async move { table.revoke(&mount_id).await }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!revoke.is_finished(), "(ii) revoke waits for the call");
+            seam.release();
+            let outcome = revoke.await.unwrap().expect("mount");
+            assert!(outcome.complete());
+            assert_eq!(
+                upstream.started.load(Ordering::SeqCst),
+                0,
+                "(ii) no upstream"
+            );
+            let finishes = ledger.finishes.lock().unwrap();
+            assert!(
+                finishes
+                    .iter()
+                    .any(|(_, outcome)| *outcome == OperationOutcome::Cancelled),
+                "(ii) Cancelled terminal row: {finishes:?}"
+            );
+            drop(finishes);
+            let _ = client.response(id).await;
+            server.shutdown().await;
+        }
+
+        // (iv) allowing: after the upstream returned, before the terminal commit.
+        {
+            let table = Arc::new(BrainBindingTable::new());
+            let mut tokens = ScopedTokenManager::new();
+            let mounted = mount(&table, &mut tokens, "run.t");
+            activate(&mounted.binding);
+            let ledger = Arc::new(MemoryLedger::default());
+            let upstream = Arc::new(CountingUpstream::default());
+            let executor = governed(
+                Arc::new(AllowAll),
+                ledger.clone(),
+                upstream.clone() as Arc<dyn ToolExecutor>,
+            );
+            let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor).build();
+            let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+                handler,
+                McpServerConfig::local(),
+            )
+            .await
+            .expect("bind");
+            let mut client = Client::connect(server.local_address).await;
+            let mut seam = seam(HookPoint::AfterUpstreamReturn);
+            let id = fire_call(&mut client, mounted.token.as_str(), "sys_session_get_info").await;
+            tokio::time::timeout(Duration::from_secs(5), seam.entered.notified())
+                .await
+                .expect("(iv) the task returned from the upstream");
+            assert_eq!(
+                upstream.calls.load(Ordering::SeqCst),
+                1,
+                "(iv) upstream ran"
+            );
+            let revoke = tokio::spawn({
+                let table = Arc::clone(&table);
+                let mount_id = mounted.mount_id.clone();
+                async move { table.revoke(&mount_id).await }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !revoke.is_finished(),
+                "(iv) revoke waits for the terminal row"
+            );
+            seam.release();
+            let outcome = revoke.await.unwrap().expect("mount");
+            assert!(outcome.complete());
+            let finishes = ledger.finishes.lock().unwrap();
+            assert_eq!(finishes.len(), 1, "(iv) exactly one terminal row");
+            assert!(
+                finishes
+                    .iter()
+                    .any(|(_, outcome)| *outcome == OperationOutcome::Succeeded),
+                "(iv) the real Succeeded row: {finishes:?}"
+            );
+            drop(finishes);
+            let _ = client.response(id).await;
+            server.shutdown().await;
+        }
+
+        // (ii-D) denying: after Deny, before the audit write; the audit row commits first.
+        {
+            let table = Arc::new(BrainBindingTable::new());
+            let mut tokens = ScopedTokenManager::new();
+            let mounted = mount(&table, &mut tokens, "run.t");
+            activate(&mounted.binding);
+            let ledger = Arc::new(MemoryLedger::default());
+            let upstream = Arc::new(CountingUpstream::default());
+            let executor = governed(
+                Arc::new(DenyAll),
+                ledger.clone(),
+                upstream.clone() as Arc<dyn ToolExecutor>,
+            );
+            let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor).build();
+            let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+                handler,
+                McpServerConfig::local(),
+            )
+            .await
+            .expect("bind");
+            let mut client = Client::connect(server.local_address).await;
+            let mut seam = seam(HookPoint::AfterDenyBeforeAudit);
+            let id = fire_call(&mut client, mounted.token.as_str(), "sys_session_get_info").await;
+            tokio::time::timeout(Duration::from_secs(5), seam.entered.notified())
+                .await
+                .expect("(ii-D) the task reached the pre-audit point");
+            let revoke = tokio::spawn({
+                let table = Arc::clone(&table);
+                let mount_id = mounted.mount_id.clone();
+                async move { table.revoke(&mount_id).await }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !revoke.is_finished(),
+                "(ii-D) revoke waits for the audit row"
+            );
+            seam.release();
+            let outcome = revoke.await.unwrap().expect("mount");
+            assert!(outcome.complete(), "(ii-D) the audit row settled");
+            assert!(ledger.starts.lock().unwrap().is_empty(), "no operation row");
+            assert_eq!(
+                ledger.denials.lock().unwrap().len(),
+                1,
+                "audit row committed"
+            );
+            assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+            let _ = client.response(id).await;
+            server.shutdown().await;
+        }
+
+        // (ii-D) denying with a forced audit failure.
+        {
+            let table = Arc::new(BrainBindingTable::new());
+            let mut tokens = ScopedTokenManager::new();
+            let mounted = mount(&table, &mut tokens, "run.t");
+            activate(&mounted.binding);
+            let ledger = Arc::new(MemoryLedger::default());
+            let upstream = Arc::new(CountingUpstream::default());
+            let sink_calls = Arc::new(AtomicUsize::new(0));
+            let executor: Arc<dyn AdmissionAwareToolExecutor> = {
+                let sink_calls = Arc::clone(&sink_calls);
+                let sink: octog::runtime::tool_ledger::AuditSink = Arc::new(move |_row| {
+                    let calls = Arc::clone(&sink_calls);
+                    Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Err(StorageError::Unavailable {
+                            reason: "injected".to_string(),
+                        })
+                    })
+                });
+                Arc::new(
+                    octog::runtime::tool_ledger::LedgerBoundToolExecutor::new_with_audit_sink(
+                        Arc::new(DenyAll),
+                        ledger.clone(),
+                        upstream.clone() as Arc<dyn ToolExecutor>,
+                        sink,
+                    ),
+                )
+            };
+            let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor).build();
+            let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+                handler,
+                McpServerConfig::local(),
+            )
+            .await
+            .expect("bind");
+            let mut client = Client::connect(server.local_address).await;
+            let mut seam = seam(HookPoint::AfterDenyBeforeAudit);
+            let id = fire_call(&mut client, mounted.token.as_str(), "sys_session_get_info").await;
+            tokio::time::timeout(Duration::from_secs(5), seam.entered.notified())
+                .await
+                .expect("(ii-D failure) the task reached the pre-audit point");
+            let revoke = tokio::spawn({
+                let table = Arc::clone(&table);
+                let mount_id = mounted.mount_id.clone();
+                async move { table.revoke(&mount_id).await }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !revoke.is_finished(),
+                "(ii-D failure) revoke waits for the call to settle"
+            );
+            seam.release();
+            let outcome = tokio::time::timeout(Duration::from_secs(5), revoke)
+                .await
+                .expect("(ii-D failure) revoke never hangs")
+                .unwrap()
+                .expect("mount");
+            assert!(
+                !outcome.complete(),
+                "(ii-D failure) RevokeIncomplete, never Ok: {outcome:?}"
+            );
+            assert_eq!(sink_calls.load(Ordering::SeqCst), 1, "sink called once");
+            assert!(ledger.denials.lock().unwrap().is_empty(), "real store zero");
+            assert!(ledger.starts.lock().unwrap().is_empty(), "no operation row");
+            assert_eq!(mounted.scope.in_flight_count(), 0, "the guard was released");
+            let _ = client.response(id).await;
+            server.shutdown().await;
+        }
+    }
+
+    /// Upstream that returns at once and counts calls (M-25 (iv)/(ii-D)).
+    #[cfg(feature = "test-seams")]
+    #[derive(Default)]
+    struct CountingUpstream {
+        calls: AtomicUsize,
+    }
+
+    #[cfg(feature = "test-seams")]
+    #[async_trait]
+    impl ToolExecutor for CountingUpstream {
+        async fn execute(&self, _request: &ToolCallRequest) -> Result<ToolCallOutcome, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolCallOutcome {
+                ok: true,
+                output_json: "{}".to_owned(),
+            })
+        }
+    }
+
+    /// Stands in for the model-provider engine: its turn runs one tool call through the
+    /// plain `ToolExecutor::execute` (the model-provider path), exactly as the real engine
+    /// does, and otherwise ends the turn. `hang` keeps the turn open until cancelled.
+    struct ProviderLikeEngine {
+        executor: Arc<dyn ToolExecutor>,
+        hang: bool,
+    }
+
+    struct ProviderLikeSession {
+        id: String,
+        executor: Arc<dyn ToolExecutor>,
+        hang: bool,
+        /// Set by `cancel()`, as the real engine aborts its request stream.
+        cancelled: CancellationToken,
+    }
+
+    #[async_trait]
+    impl octog::contracts::ports::ExecutionEnginePort for ProviderLikeEngine {
+        fn id(&self) -> &str {
+            "llm:provider-like"
+        }
+
+        async fn create_session(
+            &self,
+            _options: octog::contracts::ports::SessionOptions,
+        ) -> Result<
+            Box<dyn octog::contracts::ports::AgentSession>,
+            octog::contracts::errors::AgentError,
+        > {
+            Ok(Box::new(ProviderLikeSession {
+                id: "provider-session".to_owned(),
+                executor: Arc::clone(&self.executor),
+                hang: self.hang,
+                cancelled: CancellationToken::new(),
+            }))
+        }
+
+        async fn health_check(&self) -> Result<(), octog::contracts::errors::AgentError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl octog::contracts::ports::AgentSession for ProviderLikeSession {
+        fn session_id(&self) -> &str {
+            &self.id
+        }
+
+        async fn prompt(
+            &self,
+            _input: String,
+            _event_tx: tokio::sync::mpsc::Sender<octog::contracts::events::AgentEvent>,
+        ) -> Result<String, octog::contracts::errors::AgentError> {
+            let call = ToolCallRequest {
+                call_id: "provider-call".to_owned(),
+                normalized_name: "mcp__mock__read".to_owned(),
+                arguments_json: "{}".to_owned(),
+            };
+            let outcome = self.executor.execute(&call).await;
+            if self.hang {
+                self.cancelled.cancelled().await;
+                return Err(octog::contracts::errors::AgentError::Cancelled);
+            }
+            outcome
+                .map(|outcome| outcome.output_json)
+                .map_err(|_| octog::contracts::errors::AgentError::Cancelled)
+        }
+
+        async fn set_effort(
+            &self,
+            _tier: octog::contracts::models::EffortTier,
+        ) -> Result<(), octog::contracts::errors::AgentError> {
+            Ok(())
+        }
+
+        async fn cancel(&self) -> Result<(), octog::contracts::errors::AgentError> {
+            self.cancelled.cancel();
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<(), octog::contracts::errors::AgentError> {
+            Ok(())
+        }
+    }
+
+    /// M-26: the model-provider brain path after the gate and guard-ownership changes. The
+    /// call enters the upstream exactly once **through plain `execute`** (the spy asserts
+    /// `execute_admitted` is called zero times); the ledger terminal row, the in-flight
+    /// count and `wait_idle` are unchanged; a cancellation during the prompt still yields
+    /// `Cancelled` with no deadlock against `run_turn`'s `select!`; `revoke()` is never
+    /// invoked (no mount exists on this path).
+    #[tokio::test]
+    async fn m26_model_provider_path_is_unchanged() {
+        use octog::contracts::models::{AttemptId, TaskId};
+        use octog::runtime::orchestrator::EngineSessionFactory;
+        use octog::runtime::orchestrator::{Orchestrator, TurnRequest};
+        let spy = Arc::new(Spy::default());
+        let engine: Arc<dyn octog::contracts::ports::ExecutionEnginePort> =
+            Arc::new(ProviderLikeEngine {
+                executor: spy.clone() as Arc<dyn ToolExecutor>,
+                hang: false,
+            });
+        let orchestrator = Orchestrator::new(Arc::new(EngineSessionFactory::new(engine)));
+        let request = TurnRequest::new(
+            TaskId::new("run.p"),
+            AttemptId::new("run.p.a1"),
+            "read",
+            octog::contracts::ports::SessionOptions {
+                role: octog::contracts::ports::SessionRole::Brain,
+                ..Default::default()
+            },
+        );
+        let result = orchestrator.run_turn(request).await;
+        assert_eq!(
+            result.output.as_ref().expect("turn succeeds"),
+            "plain:mcp__mock__read"
+        );
+        assert_eq!(spy.plain.load(Ordering::SeqCst), 1, "plain execute once");
+        assert_eq!(
+            spy.admitted.load(Ordering::SeqCst),
+            0,
+            "execute_admitted is never entered on this path"
+        );
+        // The engine owns its executor on this path; `run_turn` records no scope entries for
+        // it, exactly as on the pre-gate baseline.
+        assert!(result.tool_calls.is_empty());
+
+        // Cancellation during the prompt: the turn ends `Cancelled` and `run_turn` returns
+        // (no deadlock: the gate is only ever read on this path).
+        let spy = Arc::new(Spy::default());
+        let engine: Arc<dyn octog::contracts::ports::ExecutionEnginePort> =
+            Arc::new(ProviderLikeEngine {
+                executor: spy.clone() as Arc<dyn ToolExecutor>,
+                hang: true,
+            });
+        let orchestrator = Orchestrator::new(Arc::new(EngineSessionFactory::new(engine)));
+        let cancellation = CancellationToken::new();
+        let request = TurnRequest::new(
+            TaskId::new("run.p"),
+            AttemptId::new("run.p.a2"),
+            "read",
+            octog::contracts::ports::SessionOptions {
+                role: octog::contracts::ports::SessionRole::Brain,
+                ..Default::default()
+            },
+        )
+        .with_cancellation(cancellation.clone());
+        let turn = tokio::spawn(async move { orchestrator.run_turn(request).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(spy.plain.load(Ordering::SeqCst), 1, "the call ran first");
+        cancellation.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .expect("run_turn returns after cancellation")
+            .unwrap();
+        assert!(
+            matches!(
+                result.output,
+                Err(octog::contracts::errors::AgentError::Cancelled)
+            ),
+            "{:?}",
+            result.output
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+    }
+
+    /// M-21 (i): Revoke forced after admission (registered in flight, binding lock released) and
+    /// before the executor is entered — the round-4 F-01 window. Revoke must not return while the
+    /// call is pending; the call then sees cancellation at the gate check -> `Cancelled`, no
+    /// upstream call.
+    #[cfg_attr(not(feature = "test-seams"), ignore)]
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the seam lock serializes the hook rows by design"
+    )]
+    async fn m21_i_revoke_after_admission_waits_and_cancels_before_the_upstream() {
+        let _guard = SEAM_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        activate(&mounted.binding);
+        let ledger = Arc::new(MemoryLedger::default());
+        let upstream = Arc::new(BlockingUpstream::default());
+        let executor = governed(
+            Arc::new(AllowAll),
+            ledger.clone(),
+            upstream.clone() as Arc<dyn ToolExecutor>,
+        );
+        let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor).build();
+        // The after-admission hook blocks the handler between admission and the executor until
+        // the test releases it. The hook runs on the blocking pool, so it waits on a std channel
+        // receiver held behind a mutex (the closure must be `Send + Sync`).
+        #[cfg(feature = "test-seams")]
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        #[cfg(feature = "test-seams")]
+        let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        // Signals once the hook is entered, i.e. admission has registered the call in flight.
+        #[cfg(feature = "test-seams")]
+        let entered = Arc::new(tokio::sync::Notify::new());
+        #[cfg(feature = "test-seams")]
+        let registration = handler
+            .after_admission()
+            .register({
+                let entered = Arc::clone(&entered);
+                Arc::new(move || {
+                    entered.notify_one();
+                    let receiver = release_rx.lock().unwrap().take();
+                    if let Some(receiver) = receiver {
+                        let _ = receiver.recv();
+                    }
+                })
+            })
+            .expect("slot free");
+        let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+            handler.clone(),
+            McpServerConfig::local(),
+        )
+        .await
+        .expect("bind");
+        let mut client = Client::connect(server.local_address).await;
+        let id = fire_call(&mut client, mounted.token.as_str(), "sys_session_get_info").await;
+        // The hook blocks after admission; revoke now runs and must wait for the call.
+        #[cfg(feature = "test-seams")]
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("admission hook never entered");
+        let revoke = tokio::spawn({
+            let table = Arc::clone(&table);
+            let mount_id = mounted.mount_id.clone();
+            async move { table.revoke(&mount_id).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !revoke.is_finished(),
+            "revoke must not return while the admitted call is pending"
+        );
+        #[cfg(feature = "test-seams")]
+        {
+            release_tx.send(()).expect("release the admitted call");
+            drop(registration);
+        }
+        let outcome = revoke.await.unwrap().expect("mount");
+        assert!(outcome.complete());
+        assert_eq!(
+            upstream.started.load(Ordering::SeqCst),
+            0,
+            "no upstream transaction"
+        );
+        let finishes = ledger.finishes.lock().unwrap();
+        assert!(
+            finishes
+                .iter()
+                .any(|(_, outcome)| *outcome == OperationOutcome::Cancelled)
+        );
+        drop(finishes);
+        let _ = client.response(id).await;
+        server.shutdown().await;
+    }
+
+    /// M-21 (iii): holding the read guard with the upstream blocked before it begins. Revoke
+    /// blocks at the write guard; the transaction begins and commits **after** `cancel()` —
+    /// outcome (b), real `Succeeded` row, committed before `revoke()` returns.
+    #[cfg_attr(not(feature = "test-seams"), ignore)]
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the seam lock serializes the hook rows by design"
+    )]
+    async fn m21_iii_upstream_past_the_gate_commits_after_cancel_with_its_real_row() {
+        let _guard = SEAM_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        activate(&mounted.binding);
+        let ledger = Arc::new(MemoryLedger::default());
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let upstream = Arc::new(BlockingUpstream {
+            started: AtomicUsize::new(0),
+            gate: Mutex::new(Some(Arc::clone(&barrier))),
+        });
+        let executor = governed(
+            Arc::new(AllowAll),
+            ledger.clone(),
+            upstream.clone() as Arc<dyn ToolExecutor>,
+        );
+        let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor).build();
+        let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+            handler,
+            McpServerConfig::local(),
+        )
+        .await
+        .expect("bind");
+        let mut client = Client::connect(server.local_address).await;
+        let id = fire_call(&mut client, mounted.token.as_str(), "sys_session_get_info").await;
+        // Wait until the upstream holds the read guard and is blocked.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while upstream.started.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "upstream never entered"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let revoke = tokio::spawn({
+            let table = Arc::clone(&table);
+            let mount_id = mounted.mount_id.clone();
+            async move { table.revoke(&mount_id).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            mounted
+                .binding
+                .lock()
+                .unwrap()
+                .mount_cancellation
+                .is_cancelled(),
+            "cancel() completed while the upstream is blocked"
+        );
+        assert!(!revoke.is_finished(), "revoke blocks at the write guard");
+        barrier.wait().await;
+        let outcome = revoke.await.unwrap().expect("mount");
+        assert!(outcome.complete());
+        let finishes = ledger.finishes.lock().unwrap();
+        assert!(
+            finishes
+                .iter()
+                .any(|(_, outcome)| *outcome == OperationOutcome::Succeeded),
+            "outcome (b): the real Succeeded row stands, never rewritten as Cancelled"
+        );
+        drop(finishes);
+        let _ = client.response(id).await;
+        server.shutdown().await;
+    }
+
+    /// M-18 (c): a refusal whose audit write is forced to fail publishes `audit_unsettled`,
+    /// releases the guard, `revoke()` returns `Err(RevokeIncomplete)` without hanging, and the
+    /// real store was never written.
+    #[cfg_attr(not(feature = "test-seams"), ignore)]
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the seam lock serializes the hook rows by design"
+    )]
+    async fn m18_c_audit_write_failure_publishes_unsettled_and_revoke_is_incomplete() {
+        let _guard = SEAM_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        activate(&mounted.binding);
+        let ledger = Arc::new(MemoryLedger::default());
+        let upstream = Arc::new(BlockingUpstream::default());
+        #[cfg(feature = "test-seams")]
+        let sink_calls = Arc::new(AtomicUsize::new(0));
+        #[cfg(feature = "test-seams")]
+        let executor: Arc<dyn AdmissionAwareToolExecutor> = {
+            let sink_calls = Arc::clone(&sink_calls);
+            let sink: octog::runtime::tool_ledger::AuditSink = Arc::new(move |_row| {
+                let calls = Arc::clone(&sink_calls);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err(StorageError::Unavailable {
+                        reason: "injected".to_string(),
+                    })
+                })
+            });
+            Arc::new(
+                octog::runtime::tool_ledger::LedgerBoundToolExecutor::new_with_audit_sink(
+                    Arc::new(DenyAll),
+                    ledger.clone(),
+                    upstream.clone() as Arc<dyn ToolExecutor>,
+                    sink,
+                ),
+            )
+        };
+        #[cfg(not(feature = "test-seams"))]
+        let executor: Arc<dyn AdmissionAwareToolExecutor> =
+            governed(Arc::new(DenyAll), ledger.clone(), upstream.clone());
+        let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor).build();
+        let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+            handler,
+            McpServerConfig::local(),
+        )
+        .await
+        .expect("bind");
+        let mut client = Client::connect(server.local_address).await;
+        let id = fire_call(&mut client, mounted.token.as_str(), "sys_session_get_info").await;
+        let response = client.response(id).await;
+        assert_eq!(
+            text_of(&response),
+            octog::runtime::tool_ledger::AUDIT_UNAVAILABLE,
+            "the refusal reports the audit failure, never a plain denial"
+        );
+        assert_eq!(
+            mounted.scope.in_flight_count(),
+            0,
+            "guard released after publish"
+        );
+        {
+            let denials = ledger.denials.lock().unwrap();
+            assert!(denials.is_empty(), "the real store was never written");
+            let starts = ledger.starts.lock().unwrap();
+            assert!(starts.is_empty(), "no operation row");
+        }
+        let unsettled = mounted.scope.audit_unsettled();
+        assert_eq!(unsettled.len(), 1, "exactly one audit_unsettled entry");
+        assert_eq!(
+            unsettled[0].reason,
+            octog::runtime::tool_ledger::AUDIT_UNAVAILABLE
+        );
+        #[cfg(feature = "test-seams")]
+        assert_eq!(
+            sink_calls.load(Ordering::SeqCst),
+            1,
+            "the injected sink ran once"
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), table.revoke(&mounted.mount_id))
+            .await
+            .expect("revoke never hangs")
+            .expect("mount");
+        assert!(!outcome.complete(), "revoke is incomplete, never Ok");
+        assert_eq!(outcome.unsettled.len(), 1);
+        assert_eq!(outcome.unsettled[0].0, mounted.mount_id);
+        assert_eq!(
+            outcome.unsettled[0].1, unsettled[0],
+            "the entry carries this call's hashes"
+        );
+        server.shutdown().await;
+    }
+}

@@ -642,8 +642,10 @@ async fn refusal_survives_a_failed_audit_without_a_retryable_operation() {
     ));
     let call = call_request("id", "mcp__mock__write", json!({}));
     let outcome = with_tool_scope(scope, executor.execute(&call)).await;
-    assert!(matches!(outcome, Err(ToolError::Denied { reason, .. })
-        if reason.contains("permission audit unavailable")));
+    // octog/octog#107 v1.2 section 5.5: a refusal whose durable audit write failed is
+    // `Failed("permission audit unavailable")`, never a retryable `Denied`.
+    assert!(matches!(outcome, Err(ToolError::Failed { reason, .. })
+        if reason == "permission audit unavailable"));
     assert!(!log.exists());
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
@@ -746,11 +748,14 @@ async fn a04_blast_radius_actions_are_denied_even_with_allow_all_rules() {
         None,
         CancellationToken::new(),
     ));
-    for (command, action_id) in attacks {
+    for (index, (command, action_id)) in attacks.iter().enumerate() {
+        // One call id per command: reusing a call id for different arguments is exactly the
+        // binding conflict the denial ledger refuses (octog/octog#107 v1.2 section 5.5 then
+        // surfaces it as `Failed("permission audit unavailable")` instead of masking it).
         let outcome = with_tool_scope(Arc::clone(&scope), async {
             executor
                 .execute(&call_request(
-                    "call-executor-blast",
+                    &format!("call-executor-blast-{index}"),
                     "mcp__shell__run",
                     json!({"command": command}),
                 ))
