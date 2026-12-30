@@ -318,6 +318,25 @@ async fn scalar_of(fx: &Fixture, sql: &'static str, id: &str) -> i64 {
         .expect("scalar")
 }
 
+async fn root_id(fx: &Fixture) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT id FROM tasks WHERE id LIKE 'run.%' ORDER BY updated_at DESC LIMIT 1",
+    )
+    .fetch_optional(&fx.pool)
+    .await
+    .expect("root task")
+}
+
+async fn exited_child(fx: &Fixture, root: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT task_id FROM subtasks WHERE parent_task_id = ? AND title = 'exiting-worker'",
+    )
+    .bind(root)
+    .fetch_optional(&fx.pool)
+    .await
+    .expect("exiting child")
+}
+
 /// R-01: the root Task is bound through the orchestrator (`Created -> Queued -> Running`),
 /// one Attempt is opened, and the goal is submitted exactly once.
 #[tokio::test]
@@ -853,24 +872,15 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
     ));
     let observed = async {
         loop {
-            let root: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM tasks WHERE id LIKE 'run.%' ORDER BY updated_at DESC LIMIT 1",
-            )
-            .fetch_optional(&fx.pool)
-            .await
-            .expect("root task");
-            let Some(root) = root else {
+            let Some(root) = root_id(&fx).await else {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             };
-            let exited: Option<String> = sqlx::query_scalar(
-                "SELECT task_id FROM subtasks WHERE parent_task_id = ? AND title = 'exiting-worker'",
-            )
-            .bind(&root)
-            .fetch_optional(&fx.pool)
-            .await
-            .expect("exiting child");
-            if let Some(exited) = exited {
+            let Some(exited) = exited_child(&fx, &root).await else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            };
+            if status(&fx, &exited).await == TaskStatus::Failed {
                 break (root, exited);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -882,13 +892,6 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
         observed = observed => observed,
         () = deadline => panic!("the exited worker was not observed while the other worker hung"),
     };
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while status(&fx, &exited).await != TaskStatus::Failed {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the exited worker reaches a failed terminal state");
     assert_eq!(
         scalar_of(
             &fx,
