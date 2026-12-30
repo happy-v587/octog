@@ -754,7 +754,6 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
                         "finish_reason": "tool_calls"
                     }]
                 })
-                .to_string()
             ),
         ),
         Reply::Sse(vec![text("dispatched")]),
