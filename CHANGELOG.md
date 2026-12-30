@@ -10,6 +10,13 @@ read-only reconciliation, the Supervisor, and the isolated-session run readiness
 
 ## [Unreleased]
 
+### Removed
+
+- 移除 CI 的 `pr-snapshot` job 与 `tools/pr-snapshot/scripts/pr_snapshot.py`：该 job 上传的 diff artifact 在仓库与 CI 内没有
+  任何消费者，`web-ai-review` skill 使用自己目录内的同名脚本在本地取快照。
+- 移除 `CODEOWNERS` 中指向 `reference/` 的规则，并修正 `AGENTS.md` 与 `tools/archcheck` 文档头对 `reference/` 与
+  `docs/MIGRATION.md` 的过期引用；这两个路径在仓库更名为 octog 时已随上游迁移移除，历史版本节保持原样。
+
 ### Changed
 
 - **配置文件统一为严格 YAML**（RFC 0269 §4b 实施期修订）。破坏性变更：操作者设置文件与

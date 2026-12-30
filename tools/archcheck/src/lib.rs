@@ -13,9 +13,9 @@
 //! 2. `contracts/` purity: no path or type from a driver crate, and no dependency outside the
 //!    allowlist (§4.6).
 //! 3. The storage driver appears only in `adapters/storage/` (§3.2 item 5).
-//! 4. Phase 0 dependency scope: the dependencies of every product crate manifest under `crates/`
-//!    stay within the allowlist in §16.
-//! 5. The root `Cargo.toml` must `exclude` `reference/`.
+//! 4. Phase scope: the dependencies of every product crate manifest stay within the allowlist of
+//!    the phase declared in `[workspace.metadata.octog]` (§15.2, §16).
+//! 5. `reference/` must not appear in workspace `members`.
 //! 6. Supervisor isolation (RFC 0269 §11, rules R1–R4): `crates/octog-supervisor` depends only on
 //!    its own allow-list and never on octog, a storage driver or a protocol SDK, and no
 //!    other product crate depends on it.
@@ -51,9 +51,8 @@
 //! phase is covered without editing this checker, and a crate directory without `src/` aborts the
 //! run instead of being skipped. `tools/` is tooling, not a product crate, and is never scanned.
 //!
-//! `reference/` is an external snapshot that is not compiled, so it is skipped implicitly: the
-//! scanner only walks the root package's `src/` (when the root manifest declares `[package]`,
-//! RFC 0291) and `crates/*/src`.
+//! The scanner only walks the root package's `src/` (when the root manifest declares `[package]`,
+//! RFC 0291) and `crates/*/src`; no other directory is scanned.
 //!
 //! `tests/fixtures/` holds the regression corpus; `FIXTURES.md` records where each expectation
 //! comes from and which review finding it pins down.

@@ -108,7 +108,7 @@ Phase goals and deliverables follow spec §16, and the dependency allowlist is d
 **Boundary rules (scan scope)**
 
 - Scans the root package (when the root `Cargo.toml` declares `[package]`) and every product crate under `crates/` that declares a `Cargo.toml`, discovered by directory; crate names are not hardcoded, so new product crates are included automatically.
-- Does not scan `tools/`, `reference/`, or `target/`: `tools/` contains tool crates, and `reference/` is a read-only snapshot.
+- Does not scan `tools/` or `target/`: `tools/` contains tool crates. The gate also rejects `reference/` appearing in workspace members; that directory is not part of this repository.
 - A product crate (including the root package) missing `src/` fails immediately instead of degrading to “0 files scanned”; if there is neither a root package nor any product crate under `crates/`, it also fails.
 
 **What is checked**

@@ -21,6 +21,3 @@
 # /src/contracts/ @owner
 # /src/adapters/ @owner
 /crates/ @AlexStocks
-
-# Read-only snapshot of an external implementation; rules in reference/README.md.
-/reference/ @AlexStocks
