@@ -328,7 +328,12 @@ isolated launch environment, so it can prove them absent. Such a proof is a reco
   record when any no longer holds. For claude: `settingSources: []`,
   `settings.disableAllHooks: true`, `strictMcpConfig: true`, no direct MCP mounts, no child
   `CLAUDE_CONFIG_DIR`, a working directory without `.codex/`, `.mcp.json`, `.claude/` or
-  `.agents/`. For codex: no direct MCP mounts and the same project-directory check. Both: no
+  `.agents/`. For codex: no direct MCP mounts and the same project-directory check, applied
+  to the working directory and to the git root above it (found by walking up for a `.git`
+  entry; no git process is spawned). Verified against `@openai/codex@0.177.3`, the app-server
+  `codex-acp@2.14.1` embeds: `config/read` for a subdirectory of a repository lists the
+  repository's `.codex/` as a project layer, lists both it and the subdirectory's own when the
+  subdirectory has one, and lists no project layer at all without a git root. Both: no
   OS-level managed policy file (`NoManagedPolicy`: `/etc/claude-code/managed-settings.json`,
   `/Library/Application Support/ClaudeCode/managed-settings.json`,
   `%PROGRAMDATA%\ClaudeCode\managed-settings.json`, `/etc/codex/managed_config.toml`,
@@ -347,7 +352,13 @@ isolated launch environment, so it can prove them absent. Such a proof is a reco
   mounts none, and the embedded app-server reads the project `.codex/config.toml` layer. Codex
   has no control that ignores a populated project layer, so a sentinel planted there would be
   loaded; the project location is therefore `ByConstruction(NoProjectBridgeConfig)`: the
-  launch refuses a cwd that carries a project `.codex/config.toml`. Consequently every codex
+  launch refuses a cwd that carries a project `.codex/config.toml`, or that sits inside a
+  repository whose root carries one. The project layer is additionally gated by codex's
+  project trust: the app-server reports the layer with a `disabledReason` unless
+  `CODEX_HOME/config.toml` lists the repository under `[projects.<path>]` as trusted. octog's
+  `CODEX_HOME` is the per-session profile whose `config.toml` holds only the comment and the
+  gateway block octog writes (`CodexConfigMinimal`), so it never carries a trust entry; the
+  admission check does not rely on that gate and refuses the layout regardless. Consequently every codex
   `mcp` location is covered by construction, `planted` is empty for it, and the codex `mcp`
   proof has no observational component. It is weaker than claude's, whose project layers
   are observed; the construction preconditions are checked on the actual `SessionOptions` at

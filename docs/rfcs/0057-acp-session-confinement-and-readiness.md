@@ -238,7 +238,10 @@ turn 内的能力面变化。若 bridge 会在会话中动态发现或增减能�
   即将使用的启动输入重新核验每一个 `checked()` 前提，任一不再成立即拒绝记录。claude：`settingSources: []`、
   `settings.disableAllHooks: true`、`strictMcpConfig: true`、无直接 MCP 挂载、子进程未设置
   `CLAUDE_CONFIG_DIR`、工作目录中没有 `.codex/`、`.mcp.json`、`.claude/`、`.agents/`。codex：无直接 MCP
-  挂载，以及同一项目目录检查。两者共同：不存在操作系统层 managed policy 文件（`NoManagedPolicy`：
+  挂载，以及同一项目目录检查——作用于工作目录及其上方的 git 根目录（向上查找 `.git` 条目，
+  不启动 git 进程）。按 `codex-acp@2.14.1` 内嵌的 `@openai/codex@0.177.3` 实测：仓库子目录的
+  `config/read` 会把仓库根的 `.codex/` 列为项目层，子目录自身也有 `.codex/` 时两层都列，
+  没有 git 根时不列任何项目层。两者共同：不存在操作系统层 managed policy 文件（`NoManagedPolicy`：
   `/etc/claude-code/managed-settings.json`、`/Library/Application Support/ClaudeCode/managed-settings.json`、
   `%PROGRAMDATA%\ClaudeCode\managed-settings.json`、`/etc/codex/managed_config.toml`、
   `/Library/Application Support/Codex/managed_config.toml`、`%PROGRAMDATA%\Codex\managed_config.toml`）；
@@ -252,7 +255,11 @@ turn 内的能力面变化。若 bridge 会在会话中动态发现或增减能�
   `codex-acp@2.14.1` 在请求未挂载任何服务器时原样转发本地配置的 `mcp_servers`，而内嵌的 app-server
   会读取项目 `.codex/config.toml` 层。Codex 没有任何会忽略非空项目层的控制项，因此植入该层的哨兵会被
   加载；项目位置因而是 `ByConstruction(NoProjectBridgeConfig)`：启动会拒绝带有项目 `.codex/config.toml`
-  的工作目录。由此 codex 的每一个 `mcp` 位置都由构造覆盖，其 `planted` 为空，codex 的 `mcp` 证明没有
+  的工作目录，以及位于其根目录带有该文件的仓库内的工作目录。项目层还受 codex 的项目信任门控：
+  除非 `CODEX_HOME/config.toml` 在 `[projects.<path>]` 下把该仓库列为 trusted，app-server 会对该层
+  报告 `disabledReason`。octog 的 `CODEX_HOME` 是每会话新建的 profile，其 `config.toml` 只含 octog 写入的
+  注释与网关块（`CodexConfigMinimal`），永远不会带 trust 条目；准入检查并不依赖这道门，无论信任与否
+  都拒绝该布局。由此 codex 的每一个 `mcp` 位置都由构造覆盖，其 `planted` 为空，codex 的 `mcp` 证明没有
   观察成分，弱于项目层可被观察的 claude；构造前提在准入时按本次会话的实际 `SessionOptions` 检查。
 - Claude 的 plugin 同样是 `construction_only`。按 pinned SDK（`@anthropic-ai/claude-agent-sdk@0.3.341`）
   实测：项目 `.claude/plugins/` marketplace 根目录与项目 `enabledPlugins` 条目本身什么都不加载，除非 profile

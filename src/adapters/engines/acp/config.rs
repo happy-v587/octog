@@ -155,6 +155,11 @@ pub enum IsolationPrecondition {
     /// Guaranteed by `isolate` and the `is_http_url`-checked gateway block.
     CodexConfigMinimal,
     /// The working directory holds no project-level bridge configuration.
+    /// For codex the project layer is the working directory's `.codex/` plus
+    /// the `.codex/` of the git root above it (verified against
+    /// `@openai/codex@0.177.3`, the app-server `codex-acp@2.14.1` embeds:
+    /// `config/read` lists both for a subdirectory of a repository, and no
+    /// project layer at all without a git root), so both are inspected.
     NoProjectBridgeConfig,
     /// The host provisions no OS-level managed policy for the bridge. octog
     /// cannot remove such a policy, so an `Empty` MCP claim is refused on
@@ -481,6 +486,20 @@ pub struct AcpEngineConfig {
     vendor: Option<String>,
 }
 
+/// The root of the git repository containing `dir`, found by walking up
+/// for a `.git` entry (a directory, or the file a worktree carries). No
+/// git process is spawned: admission inspects paths only. `None` when
+/// `dir` is not inside a repository.
+fn git_root(dir: &Path) -> Option<&Path> {
+    let mut current = dir;
+    loop {
+        if current.join(".git").exists() {
+            return Some(current);
+        }
+        current = current.parent()?;
+    }
+}
+
 impl AcpEngineConfig {
     /// Builds a configuration for `command`, with profiles under `data_dir`.
     pub fn new(command: impl Into<String>, data_dir: impl Into<PathBuf>) -> Self {
@@ -795,11 +814,18 @@ impl AcpEngineConfig {
                         .all(|(_, path)| !path.exists())
                 }
                 IsolationPrecondition::NoProjectBridgeConfig => {
+                    let codex = engine_id == preset::CODEX.engine_id;
+                    let project_roots: Vec<&Path> = match git_root(workdir) {
+                        Some(root) if codex => vec![workdir, root],
+                        _ => vec![workdir],
+                    };
                     workdir.is_absolute()
-                        && !workdir.join(".codex").exists()
-                        && !workdir.join(".mcp.json").exists()
-                        && !workdir.join(".claude").exists()
-                        && !workdir.join(".agents").exists()
+                        && project_roots.iter().all(|root| {
+                            !root.join(".codex").exists()
+                                && !root.join(".mcp.json").exists()
+                                && !root.join(".claude").exists()
+                                && !root.join(".agents").exists()
+                        })
                 }
             };
             if !holds {

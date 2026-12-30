@@ -807,6 +807,86 @@ async fn planted_mcp_and_plugin_sentinels_are_not_loaded_under_the_isolated_prof
     }
 }
 
+/// Codex's project layer is the working directory's `.codex/` plus the one
+/// at the git root above it (verified against `@openai/codex@0.177.3`:
+/// `config/read` lists `repo/.codex` for `cwd = repo/sub`, lists both when
+/// the subdirectory has its own, and lists no project layer without a git
+/// root). Admission must therefore refuse a root-level `.codex/config.toml`
+/// for a subdirectory workdir, a `.git` file (a worktree) must count as a
+/// root, and the same layout without git must still pass, since codex
+/// would not load it. No bundle or provider call: the check inspects paths.
+#[test]
+fn project_bridge_config_at_the_git_root_is_refused_for_a_subdirectory_workdir() {
+    let launch = AcpEngineConfig::new("node", Path::new(env!("CARGO_MANIFEST_DIR")));
+    let options_in = |workdir: &Path, mode: PermissionMode| SessionOptions {
+        role: SessionRole::Brain,
+        permission_mode: mode,
+        workdir: workdir.to_str().unwrap().to_owned(),
+        ..SessionOptions::default()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(repo.join(".codex")).unwrap();
+    std::fs::write(
+        repo.join(".codex/config.toml"),
+        "[mcp_servers.x]\ncommand = \"x\"\n",
+    )
+    .unwrap();
+    // Without a git root codex finds no project layer here: admitted.
+    launch
+        .verify_isolation_preconditions(
+            preset::CODEX.engine_id,
+            &options_in(&sub, PermissionMode::ReadOnly),
+            &CODEX_ISOLATION,
+        )
+        .unwrap();
+    // A worktree-style `.git` file at `repo` makes `repo/.codex` the project
+    // layer: refused, although the workdir itself has no `.codex/config.toml`.
+    std::fs::write(repo.join(".git"), "gitdir: elsewhere\n").unwrap();
+    assert!(
+        launch
+            .verify_isolation_preconditions(
+                preset::CODEX.engine_id,
+                &options_in(&sub, PermissionMode::ReadOnly),
+                &CODEX_ISOLATION
+            )
+            .is_err(),
+        "a root-level .codex/config.toml must refuse a subdirectory workdir"
+    );
+    // A `.git` directory is the ordinary repository root: same refusal.
+    std::fs::remove_file(repo.join(".git")).unwrap();
+    std::fs::create_dir(repo.join(".git")).unwrap();
+    assert!(
+        launch
+            .verify_isolation_preconditions(
+                preset::CODEX.engine_id,
+                &options_in(&sub, PermissionMode::ReadOnly),
+                &CODEX_ISOLATION
+            )
+            .is_err()
+    );
+    // Claude has no git-root project discovery; its project layers are the
+    // workdir's own, which is clean here, so the root-level codex config does
+    // not refuse it.
+    launch
+        .verify_isolation_preconditions(
+            preset::CLAUDE_CODE.engine_id,
+            &options_in(&sub, PermissionMode::Default),
+            &CLAUDE_ISOLATION,
+        )
+        .unwrap();
+    // With the root project layer gone the subdirectory is admitted again.
+    std::fs::remove_dir_all(repo.join(".codex")).unwrap();
+    launch
+        .verify_isolation_preconditions(
+            preset::CODEX.engine_id,
+            &options_in(&sub, PermissionMode::ReadOnly),
+            &CODEX_ISOLATION,
+        )
+        .unwrap();
+}
+
 /// The launch octog performs is the one the record describes: the profile
 /// the evidence names is the profile of the pin, and the session metadata
 /// carries every isolation setting of that profile. Needs the cached bundle
