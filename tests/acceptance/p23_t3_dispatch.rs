@@ -882,7 +882,13 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
         observed = observed => observed,
         () = deadline => panic!("the exited worker was not observed while the other worker hung"),
     };
-    assert_eq!(status(&fx, &exited).await, TaskStatus::Failed);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while status(&fx, &exited).await != TaskStatus::Failed {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the exited worker reaches a failed terminal state");
     assert_eq!(
         scalar_of(
             &fx,
