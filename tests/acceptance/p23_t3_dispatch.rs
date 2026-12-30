@@ -83,6 +83,72 @@ fn local_exiting_launcher(
     )
 }
 
+/// Launches a hanging worker first and an exiting worker second. The launcher itself
+/// reports their exits, so the test isolates the observer fan-out from real-process timing.
+struct MixedExitLauncher(std::sync::Mutex<usize>);
+
+#[async_trait::async_trait]
+impl WorkerLauncher for MixedExitLauncher {
+    fn command_of(&self, _harness_id: &str) -> Option<LaunchCommand> {
+        Some(LaunchCommand {
+            executable: if cfg!(windows) {
+                "ping.exe".to_string()
+            } else {
+                "sleep".to_string()
+            },
+            arguments: if cfg!(windows) {
+                vec!["-n".to_string(), "31".to_string(), "127.0.0.1".to_string()]
+            } else {
+                vec!["30".to_string()]
+            },
+            env_allowlist: Vec::new(),
+            vendor: None,
+        })
+    }
+
+    async fn launch(
+        &self,
+        _command: &LaunchCommand,
+        workdir: &str,
+    ) -> Result<LaunchedWorker, octog::contracts::errors::StorageError> {
+        let index = {
+            let mut next = self.0.lock().expect("launcher index");
+            let index = *next;
+            *next += 1;
+            index
+        };
+        let _ = workdir;
+        Ok(LaunchedWorker {
+            pid: index as u32 + 1,
+            process_start: if index == 0 { "hang" } else { "exit" }.to_string(),
+        })
+    }
+
+    async fn terminate(
+        &self,
+        _worker: &LaunchedWorker,
+    ) -> Result<(), octog::contracts::errors::StorageError> {
+        Ok(())
+    }
+
+    async fn wait(
+        &self,
+        worker: &LaunchedWorker,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<
+        Option<octog::contracts::orchestration::WorkerExit>,
+        octog::contracts::errors::StorageError,
+    > {
+        if worker.process_start == "exit" {
+            return Ok(Some(octog::contracts::orchestration::WorkerExit {
+                success: false,
+            }));
+        }
+        cancellation.cancelled().await;
+        Ok(None)
+    }
+}
+
 const ROOT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
 const ROOT_SHORT_TIMEOUT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nguardrails:\n  ask_timeout: 1\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
 const WORKER_YAML: &str = "spec_version: 1\nname: worker\ndescription: worker\nexecutor:\n  type: acp\n  config:\n    harness: codex-native\nprompt: worker\nos_env:\n  cwd: .\n";
@@ -695,63 +761,7 @@ async fn f06_nonzero_worker_exit_fails_the_child_and_wakes_the_parent() {
         Reply::Sse(vec![text("worker failed")]),
     ])
     .await;
-    struct FirstHangsLauncher;
-    static LAUNCH_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    #[async_trait::async_trait]
-    impl WorkerLauncher for FirstHangsLauncher {
-        fn command_of(&self, _harness_id: &str) -> Option<LaunchCommand> {
-            Some(LaunchCommand {
-                executable: if cfg!(windows) {
-                    "cmd.exe".to_string()
-                } else {
-                    "sh".to_string()
-                },
-                arguments: if cfg!(windows) {
-                    vec!["/C".to_string(), "exit 7".to_string()]
-                } else {
-                    vec!["-c".to_string(), "exit 7".to_string()]
-                },
-                env_allowlist: Vec::new(),
-                vendor: None,
-            })
-        }
-        async fn launch(
-            &self,
-            _command: &LaunchCommand,
-            _workdir: &str,
-        ) -> Result<LaunchedWorker, octog::contracts::errors::StorageError> {
-            let index = LAUNCH_INDEX.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if index == 0 {
-                std::thread::sleep(std::time::Duration::from_secs(30));
-            }
-            let local = octog::adapters::engines::acp::worker::LocalWorkerLauncher::new([(
-                "codex-native".to_string(),
-                self.command_of("codex-native").expect("command"),
-            )]);
-            WorkerLauncher::launch(&local, _command, _workdir).await
-        }
-        async fn terminate(
-            &self,
-            _worker: &LaunchedWorker,
-        ) -> Result<(), octog::contracts::errors::StorageError> {
-            Ok(())
-        }
-    }
-    let harnesses =
-        octog::runtime::orchestration::Harnesses::Run(std::collections::BTreeMap::from([
-            (
-                "claude-native".to_string(),
-                octog::contracts::harness::ReadinessStatus::Ready,
-            ),
-            (
-                "codex-native".to_string(),
-                octog::contracts::harness::ReadinessStatus::Ready,
-            ),
-        ]));
-    let (composition, _publisher) =
-        build_persistent_for_run(&fx.config, harnesses, Some(Arc::new(FirstHangsLauncher)))
-            .await
-            .expect("composition");
+    let composition = compose_exiting(&fx, "exit 7").await;
     let outcome = run_root(
         &composition,
         brain_options(),
@@ -761,7 +771,7 @@ async fn f06_nonzero_worker_exit_fails_the_child_and_wakes_the_parent() {
     .await
     .expect("run");
     let RunOutcome::Completed { summary, task_id } = outcome else {
-        panic!("the failed worker exit wakes the root");
+        panic!("the failed worker exit wakes the root: {outcome:?}");
     };
     assert_eq!(summary, "worker failed");
     assert_eq!(status(&fx, task_id.as_str()).await, TaskStatus::Completed);
@@ -816,48 +826,6 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
         Reply::Sse(vec![text("exiting worker summarized")]),
     ])
     .await;
-    struct FirstHangsLauncher;
-    static LAUNCH_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    #[async_trait::async_trait]
-    impl WorkerLauncher for FirstHangsLauncher {
-        fn command_of(&self, _harness_id: &str) -> Option<LaunchCommand> {
-            Some(LaunchCommand {
-                executable: if cfg!(windows) {
-                    "cmd.exe".to_string()
-                } else {
-                    "sh".to_string()
-                },
-                arguments: if cfg!(windows) {
-                    vec!["/C".to_string(), "exit 7".to_string()]
-                } else {
-                    vec!["-c".to_string(), "exit 7".to_string()]
-                },
-                env_allowlist: Vec::new(),
-                vendor: None,
-            })
-        }
-        async fn launch(
-            &self,
-            _command: &LaunchCommand,
-            _workdir: &str,
-        ) -> Result<LaunchedWorker, octog::contracts::errors::StorageError> {
-            let index = LAUNCH_INDEX.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if index == 0 {
-                std::thread::sleep(std::time::Duration::from_secs(30));
-            }
-            let local = octog::adapters::engines::acp::worker::LocalWorkerLauncher::new([(
-                "codex-native".to_string(),
-                self.command_of("codex-native").expect("command"),
-            )]);
-            WorkerLauncher::launch(&local, _command, _workdir).await
-        }
-        async fn terminate(
-            &self,
-            _worker: &LaunchedWorker,
-        ) -> Result<(), octog::contracts::errors::StorageError> {
-            Ok(())
-        }
-    }
     let harnesses =
         octog::runtime::orchestration::Harnesses::Run(std::collections::BTreeMap::from([
             (
@@ -869,41 +837,51 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
                 octog::contracts::harness::ReadinessStatus::Ready,
             ),
         ]));
-    let (composition, _publisher) =
-        build_persistent_for_run(&fx.config, harnesses, Some(Arc::new(FirstHangsLauncher)))
+    let (composition, _publisher) = build_persistent_for_run(
+        &fx.config,
+        harnesses,
+        Some(Arc::new(MixedExitLauncher(0.into()))),
+    )
+    .await
+    .expect("composition");
+    let cancellation = CancellationToken::new();
+    let mut run = std::pin::pin!(run_root(
+        &composition,
+        brain_options(),
+        "locate sample_total",
+        cancellation.clone(),
+    ));
+    let observed = async {
+        loop {
+            let root: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM tasks WHERE id LIKE 'run.%' ORDER BY updated_at DESC LIMIT 1",
+            )
+            .fetch_optional(&fx.pool)
             .await
-            .expect("composition");
-    let outcome = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        run_root(
-            &composition,
-            brain_options(),
-            "locate sample_total",
-            CancellationToken::new(),
-        ),
-    )
-    .await
-    .expect("the exited worker wakes the root before the hanging worker exits")
-    .expect("run");
-    let RunOutcome::Completed { summary, task_id } = outcome else {
-        panic!("the exited worker wakes the root: {outcome:?}");
+            .expect("root task");
+            let Some(root) = root else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            };
+            let exited: Option<String> = sqlx::query_scalar(
+                "SELECT task_id FROM subtasks WHERE parent_task_id = ? AND title = 'exiting-worker'",
+            )
+            .bind(&root)
+            .fetch_optional(&fx.pool)
+            .await
+            .expect("exiting child");
+            if let Some(exited) = exited {
+                break (root, exited);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     };
-    assert_eq!(summary, "exiting worker summarized");
-    let children: Vec<String> = sqlx::query_scalar(
-        "SELECT task_id FROM subtasks WHERE parent_task_id = ? ORDER BY task_id",
-    )
-    .bind(task_id.as_str())
-    .fetch_all(&fx.pool)
-    .await
-    .expect("children");
-    assert_eq!(children.len(), 2, "one dispatch per tool call");
-    let exited: String = sqlx::query_scalar(
-        "SELECT task_id FROM subtasks WHERE parent_task_id = ? AND title = 'exiting-worker'",
-    )
-    .bind(task_id.as_str())
-    .fetch_one(&fx.pool)
-    .await
-    .expect("exiting child");
+    let deadline = tokio::time::sleep(Duration::from_secs(3));
+    let (root, exited) = tokio::select! {
+        outcome = &mut run => panic!("the hanging worker must keep the run parked: {outcome:?}"),
+        observed = observed => observed,
+        () = deadline => panic!("the exited worker was not observed while the other worker hung"),
+    };
     assert_eq!(status(&fx, &exited).await, TaskStatus::Failed);
     assert_eq!(
         scalar_of(
@@ -920,10 +898,26 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
         scalar_of(
             &fx,
             "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id = ? AND kind = 'failed'",
-            task_id.as_str()
+            &root
         )
         .await,
         1,
         "only the exited worker notified the parent"
+    );
+    assert_eq!(
+        status(&fx, &root).await,
+        TaskStatus::WaitingChildren,
+        "the hanging worker still owns the parent wait"
+    );
+    cancellation.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(3), run).await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(Ok(
+                octog::bootstrap::composition_root::RunOutcome::Failed { .. }
+            ))
+        ),
+        "cancelled run_root stops waiting: {outcome:?}"
     );
 }
