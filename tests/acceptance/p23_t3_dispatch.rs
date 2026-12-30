@@ -737,3 +737,98 @@ async fn f06_nonzero_worker_exit_fails_the_child_and_wakes_the_parent() {
         "the parent receives a failed inbox entry"
     );
 }
+
+/// F-07: one hanging worker must not stop another exited worker from being fenced.
+#[tokio::test]
+async fn f07_exited_worker_completes_while_another_worker_hangs() {
+    let fx = fixture(vec![
+        Reply::Sse(vec![
+            tool_call(
+                "c1",
+                tool_names::SESSION_SEND,
+                r#"{"agent":"worker","title":"hanging-worker","message":"look","purpose":"explore"}"#,
+            ),
+            tool_call(
+                "c2",
+                tool_names::SESSION_SEND,
+                r#"{"agent":"worker","title":"exiting-worker","message":"look","purpose":"explore"}"#,
+            ),
+        ]),
+        Reply::Sse(vec![text("dispatched")]),
+        Reply::Sse(vec![text("exiting worker summarized")]),
+    ])
+    .await;
+    let composition = compose_exiting(&fx, "exit 7").await;
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        run_root(
+            &composition,
+            brain_options(),
+            "locate sample_total",
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("the exited worker wakes the root before the hanging worker exits")
+    .expect("run");
+    let RunOutcome::Completed { summary, task_id } = outcome else {
+        panic!("the exited worker wakes the root: {outcome:?}");
+    };
+    assert_eq!(summary, "exiting worker summarized");
+    let children: Vec<String> = sqlx::query_scalar(
+        "SELECT task_id FROM subtasks WHERE parent_task_id = ? ORDER BY task_id",
+    )
+    .bind(task_id.as_str())
+    .fetch_all(&fx.pool)
+    .await
+    .expect("children");
+    assert_eq!(children.len(), 2, "one dispatch per tool call");
+    let exited: String = sqlx::query_scalar(
+        "SELECT task_id FROM subtasks WHERE parent_task_id = ? AND title = 'exiting-worker'",
+    )
+    .bind(task_id.as_str())
+    .fetch_one(&fx.pool)
+    .await
+    .expect("exiting child");
+    let hanging: String = sqlx::query_scalar(
+        "SELECT task_id FROM subtasks WHERE parent_task_id = ? AND title = 'hanging-worker'",
+    )
+    .bind(task_id.as_str())
+    .fetch_one(&fx.pool)
+    .await
+    .expect("hanging child");
+    assert_eq!(status(&fx, &exited).await, TaskStatus::Failed);
+    assert_eq!(status(&fx, &hanging).await, TaskStatus::Running);
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM operations o JOIN dispatches d ON d.operation_id = o.id
+             WHERE d.child_task_id = ? AND o.status = 'Failed'",
+            &exited
+        )
+        .await,
+        1,
+        "the exited worker is fenced before the hanging worker completes"
+    );
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM operations o JOIN dispatches d ON d.operation_id = o.id
+             WHERE d.child_task_id = ? AND o.status = 'Executing'",
+            &hanging
+        )
+        .await,
+        1,
+        "the hanging worker remains live"
+    );
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id = ? AND kind = 'failed'",
+            task_id.as_str()
+        )
+        .await,
+        1,
+        "only the exited worker notified the parent"
+    );
+}

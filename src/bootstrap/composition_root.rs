@@ -1348,23 +1348,25 @@ pub async fn run_root(
     // is checked only while waiting, so an already-started fenced completion always settles.
     let workers = Arc::new(workers);
     let observer_cancellation = cancellation.child_token();
-    let _observer = {
-        let orchestration = Arc::clone(&orchestration);
-        let workers = Arc::clone(&workers);
-        let observer_cancellation = observer_cancellation.clone();
-        tokio::spawn(async move {
-            for (child_task_id, worker) in workers.iter() {
+    let _observers: Vec<_> = workers
+        .iter()
+        .map(|(child_task_id, worker)| {
+            let orchestration = Arc::clone(&orchestration);
+            let child_task_id = child_task_id.clone();
+            let worker = worker.clone();
+            let observer_cancellation = observer_cancellation.clone();
+            tokio::spawn(async move {
                 if let Ok(Some(exit)) = orchestration
-                    .wait_for_worker(worker, observer_cancellation.clone())
+                    .wait_for_worker(&worker, observer_cancellation)
                     .await
                 {
                     let _ = orchestration
-                        .complete_child(child_task_id, None, !exit.success)
+                        .complete_child(&child_task_id, None, !exit.success)
                         .await;
                 }
-            }
+            })
         })
-    };
+        .collect();
     let status = orchestration
         .await_wake(&root, cancellation.clone())
         .await?;
