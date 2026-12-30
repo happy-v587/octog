@@ -4,13 +4,12 @@
 //! Supplementary Phase 5 acceptance for the rows of the slice contract that the
 //! closeout matrix did not cover (#97, verification-only).
 //!
-//! Every test here asserts the behaviour the contract row names. Where the
-//! production code has no path that could exhibit the behaviour, the test pins
-//! the observable gap (for example: an offloaded entry is reported but no
-//! reference carries it, and no rotation handoff exists) so that the closing
-//! comment can record FAIL against a named test rather than against an
-//! absence. No test in this file may be satisfied by changing production code
-//! from inside this slice.
+//! Each test asserts the behaviour one contract row names, against the current
+//! production code. Rows whose behaviour does not exist are either recorded
+//! NOT_RUN in the #97 closing comment (no test can observe a missing API) or
+//! pinned by a `#[ignore]` test whose body demonstrates the gap, so the suite
+//! stays green and the row is recorded FAIL. No test in this file may be
+//! satisfied by changing production code from inside this slice.
 
 use std::sync::Arc;
 
@@ -64,7 +63,6 @@ fn five_slots_are_independent_and_overflow_is_per_slot() {
         retrieval: 25,
     });
     let mut entries = Vec::new();
-    let mut expected_included = 0_usize;
     for (slot, budget) in [
         (ContextSlot::Identity, 10_usize),
         (ContextSlot::CoreMemory, 20),
@@ -73,7 +71,6 @@ fn five_slots_are_independent_and_overflow_is_per_slot() {
         (ContextSlot::Retrieval, 25),
     ] {
         entries.push(entry(slot, "fill", budget));
-        expected_included += 1;
     }
     for slot in [
         ContextSlot::Identity,
@@ -85,7 +82,7 @@ fn five_slots_are_independent_and_overflow_is_per_slot() {
         entries.push(entry(slot, "overflow", 1));
     }
     let (included, references) = manager.assemble(entries);
-    assert_eq!(included.len(), expected_included, "one fill per slot fits");
+    assert_eq!(included.len(), 5, "one fill per slot fits");
     assert_eq!(references.len(), 5, "one overflow per slot is offloaded");
     assert!(
         references
@@ -93,6 +90,25 @@ fn five_slots_are_independent_and_overflow_is_per_slot() {
             .all(|reference| reference.summary == "overflow"),
         "only the overflow entries leave the budget"
     );
+
+    // Discriminating case: two Identity entries of 6 against an Identity budget of
+    // 10 while every other slot has room. Per-slot accounting offloads the second;
+    // a single global pool with the same total would include both.
+    let (included, references) = manager.assemble(vec![
+        entry(ContextSlot::Identity, "identity-a", 6),
+        entry(ContextSlot::Identity, "identity-b", 6),
+    ]);
+    assert_eq!(
+        included.len(),
+        1,
+        "the Identity slot is full after the first entry"
+    );
+    assert_eq!(
+        references.len(),
+        1,
+        "the second Identity entry is offloaded"
+    );
+    assert_eq!(references[0].summary, "identity-b");
 }
 
 // A-06 (Q-5SLOT b): the defaults equal the spec section 13 reference values.
@@ -116,33 +132,12 @@ fn rotation_fires_on_the_five_slot_total_or_the_model_window() {
     assert!(!manager.should_rotate(6_999, 128_000), "below both");
 }
 
-// A-01 / A-02 (#53 item 4): a rotation decision must carry confirmed Memory and
-// task state forward. There is no handoff path to exercise: `should_rotate` is a
-// boolean and `assemble` has no notion of a rotation. The body asserts the gap;
-// it is `#[ignore]` so the suite stays green and the row is recorded FAIL in #97.
-#[test]
-#[ignore = "#97 A-01/A-02: no rotation handoff exists; recorded FAIL, not a pass"]
-fn rotation_decision_has_no_handoff_that_could_carry_memory_or_task_state() {
-    let manager = RuntimeContextManager::new(ContextBudget::default());
-    let confirmed_memory = entry(ContextSlot::CoreMemory, "memory:confirmed-fact", 10);
-    let task_state = entry(ContextSlot::DynamicScope, "task:T-1", 10);
-    let (included, offloaded) = manager.assemble(vec![confirmed_memory, task_state]);
-    assert!(included.len() == 2 && offloaded.is_empty(), "both fit");
-    let rotate = manager.should_rotate(7_000, 128_000);
-    assert!(rotate, "a rotation is due");
-    // The only observable "rotation" surface is the boolean; nothing consumes
-    // `included`, so the test can only assert that no API carries state across.
-    let again = manager.assemble(Vec::new());
-    assert!(
-        again.0.is_empty() && again.1.is_empty(),
-        "a fresh assemble has no memory of the previous context: no handoff exists"
-    );
-}
-
 // A-03 (#53 item 6): a confirmed Memory written through the Memory Port is
-// searchable and can be placed in the CoreMemory slot by the caller.
+// searchable through the derived index. The "feeds the CoreMemory slot" half of
+// the row has no code path: nothing in production turns a Memory record into a
+// ContextEntry, so that arrow is recorded NOT_RUN in #97 and is not asserted here.
 #[tokio::test]
-async fn confirmed_memory_written_through_the_port_feeds_the_core_memory_slot() {
+async fn confirmed_memory_written_through_the_port_is_searchable() {
     let temp = TempDir::new().expect("temporary directory");
     let manager = open_manager(&temp, Vec::new()).await;
     let record = manager
@@ -162,26 +157,13 @@ async fn confirmed_memory_written_through_the_port_feeds_the_core_memory_slot() 
     let hits = manager.search("derived index", 5).await.expect("search");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, "core-fact");
-
-    let context = RuntimeContextManager::new(ContextBudget::default());
-    let (included, offloaded) =
-        context.assemble(vec![entry(ContextSlot::CoreMemory, &record.body, 10)]);
-    assert_eq!(
-        included.len(),
-        1,
-        "the confirmed memory fits the Core Memory slot"
-    );
-    assert!(offloaded.is_empty());
+    assert_eq!(hits[0].title, "Core fact");
 }
 
-// A-04 (#53 item 5, "entering Context" half): a record denied by DLP must not be
-// placeable into a Context slot. The Memory Manager rejects persistence; the
-// Context Manager has no DLP hook, so a raw string can be placed directly. This
-// pins that the "entering Context" half is not enforced; `#[ignore]` so the
-// persistence half is not misread as a PASS for the whole row.
+// A-04 (#53 item 5, persistence half): a DLP hit is rejected before persistence.
+// This half is enforced today and is a real PASS.
 #[tokio::test]
-#[ignore = "#97 A-04: DLP is not enforced on the Context path; recorded FAIL"]
-async fn dlp_denied_memory_cannot_be_persisted_but_a_raw_string_can_enter_context() {
+async fn dlp_denied_memory_is_not_persisted() {
     let temp = TempDir::new().expect("temporary directory");
     let manager = open_manager(&temp, vec!["secret-token".to_string()]).await;
     let denied = manager
@@ -193,26 +175,36 @@ async fn dlp_denied_memory_cannot_be_persisted_but_a_raw_string_can_enter_contex
         .await;
     assert!(
         matches!(denied, Err(MemoryError::DlpDenied { .. })),
-        "persistence half: the DLP pattern denies the write"
+        "the DLP pattern denies the write"
     );
+    let hits = manager.search("secret-token", 5).await.expect("search");
+    assert!(
+        hits.is_empty(),
+        "a denied write leaves nothing in the derived index"
+    );
+}
 
+// A-04 (#53 item 5, "entering Context" half): `RuntimeContextManager::assemble`
+// has no DLP gate; a raw string the Memory Manager would deny is placed into a
+// Context slot unchanged. This pins "no gate inside assemble"; the row is
+// recorded FAIL in #97. `#[ignore]` so it is not misread as a pass.
+#[test]
+#[ignore = "#97 A-04: no DLP gate on the Context path; recorded FAIL"]
+fn a_dlp_denied_string_enters_a_context_slot_unchanged() {
     let context = RuntimeContextManager::new(ContextBudget::default());
     let (included, _) = context.assemble(vec![entry(
         ContextSlot::CoreMemory,
         "use secret-token for prod",
         10,
     )]);
-    assert_eq!(
-        included.len(),
-        1,
-        "context half: no DLP gate exists between a string and a Context slot"
-    );
+    assert_eq!(included.len(), 1);
+    assert_eq!(included[0].content, "use secret-token for prod");
 }
 
-// A-05 (#53 goal "history compression", spec section 13): WorkingHistory over
-// budget must be compressed. The budget only drops overflow entries; the
-// offloaded entry leaves a non-resolvable reference. The body asserts the gap;
-// `#[ignore]` so the row is recorded FAIL in #97.
+// A-05 (history compression): WorkingHistory over budget must be compressed.
+// The budget only drops overflow entries and leaves a per-call positional
+// reference with a 160-character prefix. The body demonstrates the gap; the row
+// is recorded FAIL in #97. `#[ignore]` so it is not misread as a pass.
 #[test]
 #[ignore = "#97 A-05: history compression is not implemented; recorded FAIL"]
 fn working_history_overflow_is_dropped_not_compressed() {
@@ -231,15 +223,21 @@ fn working_history_overflow_is_dropped_not_compressed() {
         2,
         "the other two are offloaded, not compressed"
     );
-    assert!(
-        references
-            .iter()
-            .all(|reference| reference.summary.starts_with("turn-")),
-        "the summary is a prefix of the raw content; no compression replaces it"
-    );
-    assert_eq!(
-        references[0].artifact_id, "artifact-0",
-        "the reference id is per-call positional, not stable across calls"
-    );
+    assert_eq!(references[0].summary, "turn-2");
+    assert_eq!(references[1].summary, "turn-3");
+    assert_eq!(references[0].artifact_id, "artifact-0");
     assert_eq!(references[1].artifact_id, "artifact-1");
+
+    // The id is positional per call: a second assemble that offloads a different
+    // entry reuses "artifact-0" for it, so the id cannot resolve across calls.
+    let (_, again) = manager.assemble(vec![
+        entry(ContextSlot::WorkingHistory, "other-turn-1", 6),
+        entry(ContextSlot::WorkingHistory, "other-turn-2", 6),
+    ]);
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].summary, "other-turn-2");
+    assert_eq!(
+        again[0].artifact_id, "artifact-0",
+        "the id is reused across calls for a different entry"
+    );
 }
