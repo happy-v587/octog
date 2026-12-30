@@ -783,11 +783,23 @@ where
             CancelOrigin::Management(request) => request.timestamp_millis,
             _ => (self.clock)(),
         };
-        let dispatch = self.subtasks.latest_dispatch(task_id).await?;
-        let worker = if dispatch.is_some() {
-            self.stops.evidence(task_id).await?
+        // A `Queued` Task holds no resource lock and runs no worker: the FSM
+        // only leaves it for `Running` or `Cancelled`. Its latest dispatch
+        // row (and the evidence of the process that once served it) is
+        // history, so there is nothing to stop and nothing to fence. Reading
+        // that row as an active worker produced `Unconfirmed` and then a
+        // `Queued -> NeedsHumanCheck` write the FSM rejects, which left a
+        // resumed child impossible to cancel (#112 review).
+        let (dispatch, worker) = if task.status == TaskStatus::Queued {
+            (None, None)
         } else {
-            None
+            let dispatch = self.subtasks.latest_dispatch(task_id).await?;
+            let worker = if dispatch.is_some() {
+                self.stops.evidence(task_id).await?
+            } else {
+                None
+            };
+            (dispatch, worker)
         };
         let verdict = match (&dispatch, &worker) {
             (None, _) => StopVerdict::Confirmed,

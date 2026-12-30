@@ -932,8 +932,8 @@ async fn rejected_dispatch_after_fence_change_preserves_child_and_allows_retry()
 }
 
 #[tokio::test]
-async fn rejected_dispatch_after_completion_does_not_report_tool_success() {
-    use octog::runtime::orchestration::{TaskAddress, ToolRefusal};
+async fn tool_cancel_succeeds_when_the_dispatch_finishes_before_a_confirmed_stop() {
+    use octog::runtime::orchestration::TaskAddress;
 
     let (h, probing, stopped) = parked_parent_with_worker(false).await;
     let parent = identity("parent", "first");
@@ -960,14 +960,13 @@ async fn rejected_dispatch_after_completion_does_not_report_tool_success() {
     })
     .await
     .expect("cancellation must reach and finish the stop check");
-    assert!(
-        matches!(
-            result,
-            Err(ToolRefusal::Storage(StorageError::Conflict { .. }))
-        ),
-        "{result:?}"
-    );
-    assert_no_child_cancellation(&h).await;
+    // #112 review: the dispatch finished while its process was still alive,
+    // and the probe confirmed the tree is gone. The tool used to get
+    // `Conflict` and leave the child `Running` with a closed Attempt.
+    let result = result.expect("a confirmed stop completes the cancellation");
+    assert_eq!(result.outcome, "cancelled");
+    assert_eq!(status(&h, "parent-a").await, TaskStatus::Cancelled);
+    assert!(h.worktree.removed.load(Ordering::Relaxed));
     assert_eq!(dispatch_state(&h).await, ("Succeeded".into(), true, 1));
 }
 
@@ -1369,6 +1368,74 @@ async fn cancel_timeout_after_redispatch_has_its_own_notice() {
     assert!(!h.worktree.removed.load(Ordering::Relaxed));
 }
 
+/// Regression for the #112 review: a resumed child whose latest dispatch
+/// finished and that was never re-dispatched has no worker to stop, yet the
+/// raw latest row used to be read as one. The verdict fell to `Unconfirmed`
+/// and the `Queued -> NeedsHumanCheck` write has no FSM edge, so the
+/// operator got `PreconditionFailed` instead of a cancellation.
+#[tokio::test]
+async fn cancel_confirms_a_requeued_child_whose_only_dispatch_finished() {
+    let h = launch_harness().await;
+    let child = TaskId::new("parent-a");
+    let repo = SqliteSubTaskRepository::new(h.pool.clone());
+    let manager = h.orchestrator.task_manager();
+    let operation = reserve_worker(&h, 1, 42, 1001).await;
+    assert_eq!(
+        repo.complete_dispatch(&operation, 1, OperationOutcome::Succeeded, 1002)
+            .await
+            .unwrap(),
+        FencedWrite::Committed
+    );
+    requeue_worker(&h).await;
+    assert_eq!(status(&h, "parent-a").await, TaskStatus::Queued);
+    // No second reservation: this is the window the existing tests skip.
+    let outcome = manager.cancel(&child, 1012).await.unwrap();
+    assert_eq!(outcome.status, TaskStatus::Cancelled);
+    let events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_events WHERE task_id='parent-a' AND kind='task.cancelled'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 1, "the confirmed cancellation is recorded once");
+}
+
+/// Regression for the #112 review, second row: the dispatch finished, the
+/// worker evidence still names it, and the process is still alive during
+/// the stop check. The probe confirms the stop, and the commit fence used
+/// to refuse the `Cancelled` write because the Operation was no longer
+/// `Executing`, leaving the child `Running` with a closed Attempt and a
+/// tree the launcher had just terminated.
+#[tokio::test]
+async fn cancel_commits_a_confirmed_stop_after_the_dispatch_finished() {
+    let (h, probing, stopped) = running_parent_with_worker(false).await;
+    let repo = SqliteSubTaskRepository::new(h.pool.clone());
+    assert_eq!(
+        repo.complete_dispatch(
+            &initial_operation(&h).await,
+            1,
+            OperationOutcome::Succeeded,
+            1009
+        )
+        .await
+        .unwrap(),
+        FencedWrite::Committed
+    );
+    let child = TaskId::new("parent-a");
+    let manager = h.orchestrator.task_manager();
+    let release = async {
+        probing.notified().await;
+        stopped.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(manager.cancel(&child, 1010), release)
+    })
+    .await
+    .expect("stop check timed out");
+    assert_eq!(result.unwrap().status, TaskStatus::Cancelled);
+    assert_eq!(status(&h, "parent-a").await, TaskStatus::Cancelled);
+}
+
 async fn assert_replaced_dispatch_is_untouched(stays_alive: bool) {
     let (h, probing, stopped) = running_parent_with_worker(stays_alive).await;
     let repo = SqliteSubTaskRepository::new(h.pool.clone());
@@ -1601,12 +1668,12 @@ async fn cancel_stop_checks_the_original_descendant_even_if_the_snapshot_changes
     assert!(!h.worktree.removed.load(Ordering::Relaxed));
 }
 
-/// A confirmed stop authorizes `Cancelled`, but the dispatch row is fenced separately. When the
-/// dispatch was already finished by another completion, the caller must not be told the
-/// cancellation fully succeeded, and the Task must stay in its previous, retryable state.
+/// A confirmed stop authorizes `Cancelled`, and the dispatch row is fenced separately. A
+/// dispatch that another completion already finished has a closed Attempt and nothing left to
+/// fence, so the `Cancelled` write commits instead of being fenced out (#112 review: the Task
+/// used to stay `Running` after its process tree was confirmed gone).
 #[tokio::test]
-async fn regression_fenced_out_dispatch_completion_is_reported() {
-    use octog::contracts::errors::StorageError;
+async fn confirmed_cancel_commits_after_the_dispatch_was_finished() {
     use octog::contracts::orchestration::SubTaskRepository;
     use octog::contracts::ports::OperationOutcome;
 
@@ -1627,20 +1694,12 @@ async fn regression_fenced_out_dispatch_completion_is_reported() {
         .unwrap();
     let before = h.tasks.get(&child).await.unwrap();
     let manager = h.orchestrator.task_manager();
-    let error = manager.cancel(&child, 1010).await.unwrap_err();
-    assert!(
-        matches!(
-            error,
-            octog::contracts::errors::TaskError::Storage(StorageError::Conflict { .. })
-        ),
-        "{error:?}"
-    );
-    // A fenced-out dispatch completion rolls the Task transition back: the Task is unchanged
-    // and the Operation keeps the state the fence saw.
-    assert_eq!(h.tasks.get(&child).await.unwrap(), before);
+    let task = manager.cancel(&child, 1010).await.unwrap();
+    assert_eq!(task.status, TaskStatus::Cancelled);
+    assert_ne!(h.tasks.get(&child).await.unwrap(), before);
     assert_eq!(
         persisted_cancel_state(&h).await,
-        (TaskStatus::Running, 0, "Succeeded".to_string())
+        (TaskStatus::Cancelled, 0, "Succeeded".to_string())
     );
 }
 

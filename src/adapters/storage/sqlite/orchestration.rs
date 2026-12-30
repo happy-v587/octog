@@ -180,6 +180,28 @@ impl SqliteSubTaskRepository {
             if !accept_unknown {
                 return Ok(FencedWrite::Rejected);
             }
+            // A dispatch that already finished with a terminal outcome and
+            // closed its Attempt has nothing left to complete. A confirmed
+            // cancellation of a Task whose latest dispatch is such a row
+            // reaches this close under the Task's own transition; treating
+            // it as fenced out would roll the `Cancelled` write back and
+            // leave the Task alive after its stop was confirmed (#112
+            // review). Idempotent only when the Attempt is closed: a
+            // terminal Operation with an open Attempt is an invariant break
+            // and still refuses.
+            let settled = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM operations o
+                 WHERE o.id = ? AND o.status NOT IN ('Executing', 'Unknown')
+                   AND NOT EXISTS(SELECT 1 FROM attempts a
+                                  WHERE a.id = 'attempt-' || o.id AND a.ended_at IS NULL))",
+            )
+            .bind(operation_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            if settled {
+                return Ok(FencedWrite::Committed);
+            }
             let closed = sqlx::query(
                 "UPDATE attempts SET ended_at = ? WHERE id = ? AND ended_at IS NULL
                  AND EXISTS (SELECT 1 FROM operations WHERE id = ?
@@ -851,14 +873,34 @@ pub(super) async fn cancellation_matches_in(
     .await
     .map_err(map_row)?;
     let Some(dispatch) = observed else {
-        return Ok(current.is_none());
+        // "No dispatch to fence against" means no *active* one: a dispatch
+        // whose Operation finished has no worker, and the cancellation
+        // took the never-dispatched path on that basis. A dispatch that is
+        // `Executing` or `Unknown` — created concurrently, or left open by a
+        // crash between reservation and the evidence write — must still
+        // refuse the commit. A missing Operation row is unknown and refuses.
+        let active = current
+            .is_some_and(|(_, _, status)| matches!(status.as_str(), "Executing" | "Unknown"));
+        return Ok(!active);
     };
     let Some((operation, token, status)) = current else {
         return Ok(false);
     };
+    // The Operation may have finished while its process was still alive:
+    // `complete_dispatch` closes the Attempt but never the process. A
+    // `Cancelled` commit is reached only after the stop probe confirmed the
+    // tree is gone, so a terminal Operation does not refute it; a
+    // `NeedsHumanCheck` commit (unconfirmed stop) still requires an active
+    // Operation, since nothing else proves the dispatch is current.
+    let operation_current = matches!(status.as_str(), "Executing" | "Unknown")
+        || (target == TaskStatus::Cancelled
+            && dispatch
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.operation_id == dispatch.operation_id));
     if operation != dispatch.operation_id.as_str()
         || u64::try_from(token).ok() != Some(dispatch.fencing_token)
-        || !matches!(status.as_str(), "Executing" | "Unknown")
+        || !operation_current
         || worker_evidence_in(tx, child).await? != dispatch.worker
     {
         return Ok(false);
