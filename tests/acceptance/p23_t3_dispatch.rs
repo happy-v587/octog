@@ -83,7 +83,7 @@ fn local_exiting_launcher(
     )
 }
 
-/// Launches a hanging worker first and an exiting worker second. The launcher itself
+/// Launches the dictionary-first hanging child and an exiting worker second. The launcher itself
 /// reports their exits, so the test isolates the observer fan-out from real-process timing.
 struct MixedExitLauncher(std::sync::Mutex<usize>);
 
@@ -814,7 +814,7 @@ async fn f07_exited_worker_completes_while_another_worker_hangs() {
                 serde_json::json!({
                     "choices": [{
                         "delta": { "tool_calls": [
-                            {"index":0,"id":"c1","function":{"name":tool_names::SESSION_SEND,"arguments":r#"{"agent":"worker","title":"hanging-worker","message":"look","purpose":"explore"}"#}},
+                            {"index":0,"id":"c1","function":{"name":tool_names::SESSION_SEND,"arguments":r#"{"agent":"worker","title":"a-hanging-worker","message":"look","purpose":"explore"}"#}},
                             {"index":1,"id":"c2","function":{"name":tool_names::SESSION_SEND,"arguments":r#"{"agent":"worker","title":"exiting-worker","message":"look","purpose":"explore"}"#}},
                         ]},
                         "finish_reason": "tool_calls"
