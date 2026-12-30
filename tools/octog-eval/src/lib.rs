@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dataset;
+pub mod e2e;
 pub mod grader;
 pub mod jcs;
 pub mod report;

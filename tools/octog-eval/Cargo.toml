@@ -17,6 +17,18 @@ path = "src/lib.rs"
 name = "octog-eval"
 path = "src/main.rs"
 
+# Real-binary end-to-end target (Issue #66). It is a separate binary, not a `cargo test`
+# target, so it never enters the offline `cargo test --locked --workspace` gate: that gate
+# only compiles these binaries, and the end-to-end run is its own command.
+[[bin]]
+name = "octog-e2e"
+path = "src/bin/octog-e2e.rs"
+
+# The fake ACP executable the end-to-end target launches in place of the pinned bridges.
+[[bin]]
+name = "octog-e2e-fake-acp"
+path = "src/bin/fake_acp.rs"
+
 # Tooling-only dependencies (RFC 0015 D6): they never enter the product crates, so the
 # dependency allowlist in spec section 15.2 / 16 (which governs the root `octog` package and
 # every crate under `crates/`) stays intact. Versions reuse the workspace pins.
@@ -25,7 +37,8 @@ octog = { path = "../.." }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-uuid = { version = "1.29", features = ["v4"] }
-
-[dev-dependencies]
+# Temporary roots of the real-binary end-to-end target (Issue #66). The crate already pinned
+# this version as a dev-dependency; the target is library code, so the pin moves here. The
+# lockfile does not change.
 tempfile.workspace = true
+uuid = { version = "1.29", features = ["v4"] }
