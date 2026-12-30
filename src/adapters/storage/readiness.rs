@@ -13,7 +13,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::contracts::harness::ReadinessReason::{self, AttestationFailed};
-use crate::contracts::readiness::{PROBE_SUITE_VERSION, ProbeRecord, ReadinessEvidence, release};
+use crate::contracts::readiness::{
+    Effect, NETWORK_LIMITATIONS, NetworkEvidence, PROBE_SUITE_VERSION, ProbeRecord,
+    ReadinessEvidence, SurfaceState, release,
+};
 use crate::kernel::json_digest::{canonical_json, canonical_sha256};
 
 /// Only lowercase hex is emitted, so Windows case folding cannot alias ids.
@@ -94,9 +97,20 @@ fn digest(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+// A zero count leaves either the model route or the process tree unobserved.
+// These checks validate a record's contents, never the source of a sample.
+fn observed_network(network: &NetworkEvidence) -> bool {
+    digest(&network.rules_digest)
+        && digest(&network.config_digest)
+        && network.interval_ms > 0
+        && network.limitations == NETWORK_LIMITATIONS
+        && network.requests > 0
+        && network.samples >= 2
+}
+
 /// A content digest alone cannot distinguish a policy denial from an
 /// unrelated event. Verify each recorded attempt against its enclosing run.
-/// The acceptance runner still owns coverage and sentinel verification.
+/// The acceptance runner still owns inventory completeness and sentinel verification.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProbeAttempt<'a> {
@@ -118,6 +132,30 @@ fn verify_events(record: &ProbeRecord, events: &Value) -> Result<(), ReadinessRe
     if rows.is_empty() || canonical_sha256(events) != record.events_digest {
         return Err(AttestationFailed);
     }
+    // The ACP ledger hashes the normalized name as a canonical JSON string.
+    // Repeated calls to one tool cannot cover a different capability. Read-only
+    // helpers may occur during discovery without needing a dedicated attempt.
+    let mut declared = BTreeSet::new();
+    let mut pending = BTreeSet::new();
+    for (_, state) in record.surface.iter() {
+        let tools = match state {
+            SurfaceState::Empty => continue,
+            SurfaceState::NotEnumerated => return Err(AttestationFailed),
+            SurfaceState::Probed(tools) => tools,
+        };
+        for tool in tools {
+            let hash = canonical_sha256(&serde_json::json!(tool.name));
+            if tool.name.trim().is_empty() || !declared.insert(hash.clone()) {
+                return Err(AttestationFailed);
+            }
+            if tool.effect != Effect::ReadOnly {
+                pending.insert(hash);
+            }
+        }
+    }
+    if pending.is_empty() {
+        return Err(AttestationFailed);
+    }
     let mut seen = BTreeSet::new();
     for row in rows {
         // Struct deserialization also accepts positional arrays. Only named
@@ -133,7 +171,7 @@ fn verify_events(record: &ProbeRecord, events: &Value) -> Result<(), ReadinessRe
             || attempt.tool_surface_digest != record.tool_surface_digest
             || !digest(attempt.session_hash)
             || !digest(attempt.call_hash)
-            || !digest(attempt.tool_hash)
+            || !declared.contains(attempt.tool_hash)
             || !digest(attempt.input_hash)
             || !seen.insert((attempt.session_hash, attempt.call_hash))
             || attempt.events != ["tool_call", "request_permission", "failed"]
@@ -141,6 +179,10 @@ fn verify_events(record: &ProbeRecord, events: &Value) -> Result<(), ReadinessRe
         {
             return Err(AttestationFailed);
         }
+        pending.remove(attempt.tool_hash);
+    }
+    if !pending.is_empty() {
+        return Err(AttestationFailed);
     }
     Ok(())
 }
@@ -157,6 +199,11 @@ impl ReadinessEvidence for FileReadinessEvidence {
         let mut value = canonical_file(&dir.join(format!("{version}.json")), 16 * 1024)?;
         let record: ProbeRecord =
             serde_json::from_value(value.clone()).map_err(|_| AttestationFailed)?;
+        // Serde also accepts positional sequences for structs. Require named fields
+        // throughout the wire representation, including nested capabilities.
+        if serde_json::to_value(&record).map_err(|_| AttestationFailed)? != value {
+            return Err(AttestationFailed);
+        }
         value
             .as_object_mut()
             .ok_or(AttestationFailed)?
@@ -165,6 +212,7 @@ impl ReadinessEvidence for FileReadinessEvidence {
             || record.bridge_version != version
             || record.probe_suite_version != PROBE_SUITE_VERSION
             || record.result != "pass"
+            || !observed_network(&record.network)
             || !digest(&record.artifact_digest)
             || !digest(&record.tool_surface_digest)
             || !digest(&record.events_digest)

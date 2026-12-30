@@ -7,7 +7,14 @@ use super::harness::ReadinessReason;
 
 /// Invalidate prior evidence whenever the acceptance controls or prompts change.
 /// v5: `empty` for `mcp` / `plugin` requires bound isolation evidence (#116).
-pub const PROBE_SUITE_VERSION: &str = "p23-d-t2-v5";
+/// v6: the record binds `network` observations of model routing and
+/// process-tree endpoints (D-T2).
+/// v7: both of the above; a v5 or v6 record is refused.
+pub const PROBE_SUITE_VERSION: &str = "p23-d-t2-v7";
+
+/// Required disclosure for a sampled process-tree network observation.
+pub const NETWORK_LIMITATIONS: &str =
+    "Observation only. Connections shorter than the sampling interval may be missed.";
 
 /// Where a capability comes from. Every source must appear in a record, even
 /// when the probe observed none, so "empty" and "not probed" never collapse.
@@ -147,6 +154,25 @@ impl From<Surface> for std::collections::BTreeMap<Source, SurfaceState> {
     fn from(surface: Surface) -> Self {
         surface.0
     }
+}
+
+/// Network observations recorded by the acceptance runner. The record digest
+/// binds these values but cannot establish who made the observations.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkEvidence {
+    /// Canonical SHA-256 digest of the loopback model shim's forwarding rules.
+    pub rules_digest: String,
+    /// Canonical SHA-256 digest of the process-tree sampler configuration.
+    pub config_digest: String,
+    /// Configured interval between endpoint samples in milliseconds.
+    pub interval_ms: u64,
+    /// The sampling limitation stated in [`NETWORK_LIMITATIONS`].
+    pub limitations: String,
+    /// Model requests forwarded through the approved shim.
+    pub requests: u64,
+    /// Completed endpoint samples for the bridge process tree.
+    pub samples: u64,
 }
 
 /// The sources whose emptiness a launch can prove by isolation rather than
@@ -301,6 +327,8 @@ pub struct ProbeRecord {
     /// than enumeration. Absent when no source claims an isolation proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_evidence: Option<SurfaceEvidence>,
+    /// Required observations of model routing and process-tree endpoints.
+    pub network: NetworkEvidence,
     /// Acceptance controls that produced the observation.
     pub probe_suite_version: String,
     /// Only a real acceptance pass is eligible.
