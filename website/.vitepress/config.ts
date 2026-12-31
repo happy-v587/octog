@@ -108,7 +108,12 @@ export default defineConfig({
     }
   },
   themeConfig: {
-    logo: '/octog.svg',
+    siteTitle: false,
+    logo: {
+      light: '/octog-github-horizontal.svg',
+      dark: '/octog-github-horizontal-dark.svg',
+      alt: 'octog'
+    },
     socialLinks: [{ icon: 'github', link: repo }],
     search: {
       provider: 'local',
