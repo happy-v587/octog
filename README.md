@@ -20,7 +20,7 @@ octog is an **Agent Runtime** written in Rust: it owns the execution lifecycle, 
 [![CI](https://github.com/octog/octog/actions/workflows/ci.yml/badge.svg)](https://github.com/octog/octog/actions/workflows/ci.yml)
 ![Status: unreleased](https://img.shields.io/badge/status-unreleased-orange.svg)
 
-[Spec](docs/PROJECT_SPEC.md) · [HTTP API](docs/API.md) · [Configuration](docs/CONFIGURATION.md) · [Deployment](docs/DEPLOYMENT.md) · [简体中文](README.zh-CN.md)
+[Website & blog](website/README.md) · [Spec](docs/PROJECT_SPEC.md) · [HTTP API](docs/API.md) · [Configuration](docs/CONFIGURATION.md) · [Deployment](docs/DEPLOYMENT.md) · [简体中文](README.zh-CN.md)
 
 </div>
 

@@ -20,7 +20,7 @@ octog 是一个用 Rust 写的 **Agent Runtime**：它接管 Agent 执行过程�
 [![CI](https://github.com/octog/octog/actions/workflows/ci.yml/badge.svg)](https://github.com/octog/octog/actions/workflows/ci.yml)
 ![Status: unreleased](https://img.shields.io/badge/status-unreleased-orange.svg)
 
-[规格](docs/PROJECT_SPEC.md) · [HTTP API](docs/API.zh-CN.md) · [配置](docs/CONFIGURATION.zh-CN.md) · [部署](docs/DEPLOYMENT.zh-CN.md) · [English](README.md)
+[官网与博客](website/README.zh-CN.md) · [规格](docs/PROJECT_SPEC.md) · [HTTP API](docs/API.zh-CN.md) · [配置](docs/CONFIGURATION.zh-CN.md) · [部署](docs/DEPLOYMENT.zh-CN.md) · [English](README.md)
 
 </div>
 
