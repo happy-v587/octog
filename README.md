@@ -7,8 +7,6 @@
 
 <div align="center">
 
-# octog
-
 ### YAML is all your agents need.
 
 **Configuration over code. Skills over hardcoding. Agents over frameworks.**

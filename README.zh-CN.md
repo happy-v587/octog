@@ -1,6 +1,11 @@
-<div align="center">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pic/octog-dark.svg">
+    <img src="docs/assets/pic/octog-light.svg" alt="octog" width="340">
+  </picture>
+</p>
 
-# octog
+<div align="center">
 
 ### YAML is all your agents need.
 
