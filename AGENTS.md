@@ -171,6 +171,17 @@ Test-isolation check (spec §3.3 TI-1 / TI-2 rules, run by the CI `test-isolatio
 cargo run --locked --quiet -p octog-archcheck --bin octog-test-isolation
 ```
 
+Real-binary end-to-end target (Issue #66; run by the CI `real-binary-e2e` job on Ubuntu; macOS is the local verification platform, Windows is `NOT_RUN`):
+
+```
+cargo run --locked --quiet -p octog-eval --bin octog-e2e -- run
+cargo run --locked --quiet -p octog-eval --bin octog-e2e -- isolation-check
+cargo run --locked --quiet -p octog-eval --bin octog-e2e -- red --mutant reclaim-tree
+cargo run --locked --quiet -p octog-eval --bin octog-e2e -- red --mutant lease-drop
+```
+
+`octog-e2e` is a separate binary of the dev-only tool crate, not a `cargo test` target: it is independent of the offline `cargo test --locked --workspace` gate, which only compiles it. It builds the real `octog` binary from the workspace, runs it inside a temporary root with a cleared environment, and asserts the lifecycle stages of the #66 acceptance matrix (startup, configuration boundaries, storage initialization, the data-directory lease, abnormal exit, restart after a crash, one governed turn, and the reclaim of the agent process tree). The ACP backend is an independently built fake executable (`octog-e2e-fake-acp`); no real bridge, model provider or MCP server is involved, so a green run proves nothing about a real harness. `isolation-check` copies the target's sources below `tests/` of a disposable root and scans them with `octog-test-isolation` (positive and negative control). `red` breaks one lifecycle behaviour in a disposable Git worktree and requires the matching assertion to fail for that behaviour and pass after the restore. `run --case <id>` selects one case and `run --timeout <secs>` bounds each run of the binary. Every subcommand (`run`, `isolation-check`, `red`) prints the substitution statement (real `octog` binary, fake ACP executable, admission evidence staged as fixtures) at the head of its summary, and `run` repeats it in the evidence of every case, so no result is reported without it.
+
 Isolation plugin controls (RFC 0057, #116; run by the CI `test` matrix entry after `cargo test`). They need `node` and the pinned Claude SDK, the exact version `claude-agent-acp@0.117.1` depends on, installed into a throwaway `node_modules`; no provider credentials:
 
 ```

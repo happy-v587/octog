@@ -220,3 +220,59 @@ jobs:
             exit 1
           fi
           cargo run --locked --quiet -p octog-archcheck --bin octog-test-isolation
+
+  # Real-binary end-to-end target (Issue #66): its own binaries in the dev-only tool crate,
+  # run against the real `octog` binary and an independently built fake ACP executable. It is
+  # independent of the offline `cargo test` gate, which only compiles these binaries. The
+  # commands are recorded in AGENTS.md "Acceptance commands"; the Linux coverage of the matrix
+  # is delegated to this job.
+  real-binary-e2e:
+    name: real-binary-e2e
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Verify the workspace exists
+        run: |
+          if [ ! -f Cargo.toml ] || ! grep -q '^\[package\]' Cargo.toml; then
+            echo "::error::Cargo workspace is missing; Phase 0 is delivered and CI must not skip cargo checks."
+            exit 1
+          fi
+          if [ ! -f tools/octog-eval/Cargo.toml ]; then
+            echo "::error::tools/octog-eval is missing; the real-binary end-to-end target must not be skipped."
+            exit 1
+          fi
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Restore Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-real-binary-e2e-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-real-binary-e2e-cargo-
+
+      # The target owns its isolation self-check and its red baseline; each command is the
+      # one recorded in AGENTS.md.
+      - name: Run the real-binary end-to-end cases
+        run: cargo run --locked --quiet -p octog-eval --bin octog-e2e -- run
+
+      - name: Run the target's isolation self-check
+        run: cargo run --locked --quiet -p octog-eval --bin octog-e2e -- isolation-check
+
+      - name: Run the red baseline of the target
+        run: |
+          cargo run --locked --quiet -p octog-eval --bin octog-e2e -- red --mutant reclaim-tree
+          cargo run --locked --quiet -p octog-eval --bin octog-e2e -- red --mutant lease-drop
