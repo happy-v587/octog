@@ -1,0 +1,67 @@
+# Windows process identity prototype (octog/octog#67)
+
+A proof of concept for two questions about a Windows worker whose supervisor restarts:
+
+1. **Process identity.** Is the PID in a stored record still the process that was started?
+2. **Process tree stop confirmation.** Have the worker and every one of its descendants exited?
+
+The prototype records what candidate mechanisms do in the scenarios of the #67 acceptance
+matrix. It does not decide what the product should do, and nothing here is production code.
+The design text, the sub-clause definitions and the results table are in
+`docs/rfcs/0000-windows-process-identity-and-stop-confirmation.en.md`.
+
+## Why this directory
+
+The prototype calls Win32 APIs (`CreateJobObjectW`, `AssignProcessToJobObject`,
+`QueryInformationJobObject`, `CreateToolhelp32Snapshot`, `GetProcessTimes`) through
+hand-written `unsafe extern "system"` declarations. The product forbids `unsafe`
+(AGENTS.md invariant 8) and `#![forbid(unsafe_code)]`. Keeping the prototype out of the
+product crates, the root workspace and the architecture gate scope means the mainline,
+the dependency allowlist, the phase value and `Cargo.lock` stay unchanged.
+
+- `Cargo.toml` declares an empty `[workspace]` table, so cargo treats this directory as its
+  own root and the root manifest does not list it.
+- There are no dependencies. The prototype does not add `windows-sys` or any other crate.
+- `target/` and the `evidence-*.txt` files written by `run` and `red` are ignored.
+
+## Commands
+
+Run from this directory on Windows. The repository's `rust-toolchain.toml` pins the
+toolchain because rustup walks up from the working directory.
+
+```
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo run --locked --quiet -- run [--scenario <name>]... [--evidence <file>]
+cargo run --locked --quiet -- red --mutant pid-only-identity [--evidence <file>]
+cargo run --locked --quiet -- red --mutant assume-stopped [--evidence <file>]
+```
+
+On other platforms the binary prints `NOT_RUN` and exits.
+
+`run` executes every scenario, or the named ones, and prints one `RESULT`, `NOTE`, `ASSERT`
+or `ENV` line per observation, followed by `SUMMARY passed=<n> failed=<n>`. The exit code
+is `0` only when every assertion passed. `red` copies the prototype into a disposable
+directory, changes one statement, builds the copy, and requires the named assertion to fail
+in the copy and to pass in the unmodified binary. The copy is deleted afterwards.
+
+## Roles
+
+The binary runs every role itself through subcommands: `worker`, `child`, `grandchild`,
+`node` (a node of a deep tree), `job-holder` (keeps a second handle on a named job),
+`crash-subject` (a supervisor that exits without cleanup) and `resume` (a supervisor that
+starts from a record file). Roles receive a cleared environment and communicate through
+files in one scenario directory under the temp directory. Every role exits by itself after
+at most sixty seconds.
+
+## Safety rule
+
+The supervisor only terminates PIDs it recorded from ready files or from a parent-chain
+walk that started at a recorded PID, and it terminates through a handle it opened after
+checking that the process still runs. It never terminates processes by name.
+
+## What this prototype cannot show
+
+A green run shows the recorded behaviour on the machine that ran it. It does not show
+that any mechanism is safe for production, and it does not justify a change to invariant 8,
+the dependency allowlist or the phase value.
