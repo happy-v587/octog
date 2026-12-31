@@ -17,7 +17,9 @@
 //!
 //! The ACP backend is an independently built fake executable. The run path stages the
 //! admission inputs of that fake bridge inside each temporary root (see
-//! `src/e2e/admission.rs`); no real bridge, model provider or MCP server is involved. Every
+//! `src/e2e/admission.rs`); the fake starts the brain tool relay octog mounts on
+//! `session/new` and speaks MCP with that relay only, and no real bridge, model provider or
+//! external MCP server is involved. Every
 //! subcommand prints this substitution statement at the head of its summary, and `run`
 //! repeats it in the evidence of every case.
 
