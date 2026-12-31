@@ -1,0 +1,167 @@
+---
+title: "RFC 0000 draft: Windows process identity and process tree stop confirmation"
+description: "A prototype outside the product measures, separately, process identity after a supervisor restart and stop confirmation of a whole process tree on Windows. It records only what the candidate mechanisms do in each scenario."
+---
+
+English | [简体中文](0000-windows-process-identity-and-stop-confirmation.md)
+
+- Proposal Name: `windows_process_identity`
+- Start Date: 2026-12-31
+- RFC PR: [octog/octog#0000](https://github.com/octog/octog/pull/0000)
+- Tracking Issue: [octog/octog#67](https://github.com/octog/octog/issues/67)
+
+# Summary and motivation
+
+octog has no place on Windows that can confirm a live worker has stopped: AGENTS.md records that "a Windows confirmed stop of a live worker has no process start-time source". The product reclaims a process tree with `taskkill /PID <pid> /T /F`, which walks the tree by parent relationship; spec §5.2 already notes that the tree becomes unreachable when the root exits first. A second problem hides on the same path: after a supervisor restart the record holds only a numeric PID, and Windows reuses PIDs. Separating the two problems is what makes it possible to judge what each mechanism proves.
+
+This draft proposes no production change. It defines two independently acceptable sub-clauses, gives the judgment rule for each, and uses a prototype outside the product to record what the candidate mechanisms actually do, scenario by scenario. The #67 contract excludes the following explicitly: no change to `taskkill` semantics, no introduction of `process-wrap`, `windows` or `windows-sys`, no revision of invariant 8, no change to the phase value or the dependency allowlist. What the prototype records cannot prove that any candidate is fit for production, and cannot prove that invariant 8 should change.
+
+# The two sub-clauses
+
+**Sub-clause one, process identity (against PID reuse).** After a supervisor restart, is the PID in the record still the process that was started? The judgment rule:
+
+- proven: at launch, the PID and an identity source that is not the PID are recorded; after the restart the identity source is read again and compares equal.
+- unknown: the process cannot be opened, the identity source cannot be read, or there is no record to compare with.
+- The prototype also records a third observable state, mismatch: the PID still opens, but the identity source differs from the record, so the number now belongs to another process. The contract defines only the labels proven and unknown; mismatch is a state the prototype observed, and which label it maps to is left to a human decision (see "Unresolved questions").
+
+**Sub-clause two, process tree stop confirmation.** Have the worker and every one of its descendants exited? The judgment rule:
+
+- proven: the enumeration is complete and every process in it is confirmed to have exited.
+- unknown: a breakaway occurred, the root exited before the enumeration, job creation or association failed, termination failed, or processes are still alive when the grace period ends. The prototype keeps a separate reason for each and does not merge them.
+
+The two sub-clauses are independent. Sub-clause one answers "which process does the record name"; sub-clause two answers "have these processes all exited". A Job Object answers only the second question (see below).
+
+# Candidate mechanisms
+
+Identity sources for sub-clause one, each measured on its own:
+
+| Identity source | Recorded at launch | Read after the restart | Notes |
+| --- | --- | --- | --- |
+| Process creation time | Creation time from `GetProcessTimes` | `OpenProcess(pid)`, read again, compare | Needs no handle held by the supervisor; relies on the PID not having been reused between the two reads. After a reuse the read returns the other process's creation time and the comparison is a mismatch |
+| A named object the worker created | Object name | `OpenEventW` | Proves only that some process still holds the object; it cannot bind the PID to a process. The object disappears when the worker exits unless another process duplicated the handle |
+| A process handle held by the supervisor | The handle itself | None (no handle exists after a restart) | While the supervisor lives, the handle always names the same process object and is the only source that does not depend on the PID. After a restart there is no handle and the result is unknown(no-record) |
+
+Stop mechanisms for sub-clause two, each measured on its own:
+
+| Mechanism | Action | Enumeration source | Known boundary |
+| --- | --- | --- | --- |
+| Job Object with `KILL_ON_JOB_CLOSE` | `TerminateJobObject`, or closing the last handle | `QueryInformationJobObject(JobObjectBasicProcessIdList)` | A child created with `CREATE_BREAKAWAY_FROM_JOB` is not in the job; the job exists only while the process that created it still holds a handle |
+| Enumerate by parent relationship, terminate one by one | One process-table snapshot, closure over parent PIDs from the root PID, then `OpenProcess` and `TerminateProcess` for each PID | Process-table snapshot | The snapshot is one point in time; processes spawned afterwards are not in it. PID reuse pulls unrelated processes into the closure |
+| The existing `taskkill /T /F` | Starts `taskkill.exe /PID <pid> /T /F` | Walked by `taskkill` itself | When the root has already exited, `taskkill` cannot find the PID and does not touch orphaned descendants |
+
+The prototype also has a `request-only` control that issues no termination at all. It exists to trigger grace expiry and cancellation deterministically. It is not a candidate mechanism.
+
+# What a Job Object solves and what it does not
+
+A Job Object solves sub-clause two. The job member list is a complete enumeration that does not depend on parent relationships: after the worker exits, its descendants are still in the list, so "the root died first" no longer makes the tree unreachable. `KILL_ON_JOB_CLOSE` turns "the supervisor disappeared" into a kernel action: when the last handle closes, every process in the job is terminated.
+
+A Job Object does not solve sub-clause one. After a supervisor restart, all the supervisor has is still the PID in the record, and the job object itself no longer exists once its creating process is gone and no other holder remains, so `OpenJobObject` fails. The prototype measures this with two scenarios: without a second holder the job disappears with the supervisor; when another process holds a handle, the job survives and the restarted supervisor can open it by name and terminate it. The second case needs a process that keeps living outside the supervisor, which conflicts with the premise of "the supervisor restarted". The prototype records the behaviour and proposes no design.
+
+Typical drift example: from "a Job Object proves the whole tree stopped" to "it also solves identity after a restart". The prototype keeps the two on separate RESULT lines.
+
+# Mapping to Phase 23 crash reconciliation
+
+[RFC 0006 §2.4](0006-phase23-declarative-agent-orchestration.en.md) states that when a worker has crashed and its process is still alive or its stop cannot be confirmed, the locks, tickets, worktree and dispatch records are kept, the operation stays `Unknown`, and nothing is redispatched; the completion condition for cancelling a parent Task is that the old worker's process tree is confirmed stopped.
+
+The two sub-clauses map onto that rule directly. The default is to add no state:
+
+| Sub-clause one | Sub-clause two | Existing handling |
+| --- | --- | --- |
+| proven | proven | The old Attempt is terminal and the tree is confirmed stopped; the existing redispatch path after human confirmation may be used |
+| proven | unknown | The process is still the original one but the tree is not confirmed stopped: keep locks, tickets, worktree and dispatch records; the operation stays `Unknown` |
+| unknown | proven | The record no longer names a process (it exited, its PID was reused, or there is no comparable record). If sub-clause two proved that every process in the tree exited, that stop fact holds; the identity itself stays unknown and is not upgraded to proven |
+| unknown | unknown | Keep everything; the operation stays `Unknown` |
+
+The prototype has no authority to release locks, tickets, worktrees or dispatch records, and it changes no state machine. The table maps two results onto existing rules and adds no state, event or configuration.
+
+# The prototype
+
+The prototype lives in `prototypes/windows-process-identity/`. It is written in Rust, has no dependencies, and carries its own `Cargo.toml` with an empty `[workspace]` table. It is not placed in a product crate or under the root `tests/` directory: test targets under `tests/` belong to the root product package octog, while the prototype has to call Win32 APIs that the product does not expose (`CreateJobObjectW`, `AssignProcessToJobObject`, `QueryInformationJobObject`, `CreateToolhelp32Snapshot`, `GetProcessTimes`), which is only possible through hand-written `unsafe extern "system"` declarations. The product crates declare `#![forbid(unsafe_code)]`, and invariant 8 says "this repository forbids unsafe". Keeping the prototype outside the product and the workspace leaves the mainline, the dependency allowlist, the phase value and the root `Cargo.lock` untouched. The prototype does not add `windows-sys` or any other crate.
+
+The prototype binary runs each of its roles as a subcommand of itself: `worker`, `child`, `grandchild`, `node` for a deep tree, `job-holder` which holds a job handle, `crash-subject` which exits without cleanup, and `resume` which starts from a record file alone. Roles communicate through files in one scenario directory, receive a cleared environment, and live for at most sixty seconds each. The supervisor terminates only PIDs it recorded from ready files or from the parent-chain enumeration, and it opens a handle before terminating. It never terminates a process by name.
+
+Every scenario prints three kinds of lines: `RESULT` (matrix row, scenario, clause, outcome, reason), `NOTE` (a measured value) and `ASSERT` (PASS or FAIL, one per assertion). Results use only PASS / FAIL / BLOCKED / NOT_RUN.
+
+The red baseline (A-07) is `red --mutant`: it copies the prototype into a disposable directory, changes one statement, builds the copy and runs one scenario, requiring the named assertion to fail; it then runs the unmodified binary on the same scenario and requires a pass; finally it deletes the copy. The assertions are unchanged and the failure comes from behaviour, not from compilation or import errors. The two mutants are `pid-only-identity` (the identity comparison is always equal) and `assume-stopped` (the stop is declared without observing liveness).
+
+The prototype cannot prove: that any candidate mechanism is fit for production; that invariant 8, the dependency allowlist or the phase value should change; behaviour on a Windows version it has not run on.
+
+# Scenarios and the acceptance matrix
+
+`cargo run --locked --quiet -- run` runs every scenario; `run --scenario <name>` runs the named ones.
+
+| Matrix row | Scenario | Clause | Observable assertions |
+| --- | --- | --- | --- |
+| A-01 | `a01-tree-stop`: the worker creates a child, the child a grandchild; the tree is stopped with the job, the enumeration and `taskkill` in turn | one, two | `identity.handle-proven`, `identity.creation-time-proven`, `identity.named-object-held`; `stop.proven`, `stop.confirmed-three`, `stop.no-survivor` |
+| A-02 | `a02-child-exits-first` (three mechanisms); `a02-exited-handle-open` (job, enumeration); `a02-grace-boundary-exited`, `a02-grace-boundary-alive`, `a02-grace-before-boundary-real`, `a02-grace-past-boundary-real` | one, two | `child.exited-before-stop`, `worker.exited-with-handle-open`, `identity.handle-proven`, `stop.not-proven`; boundary: `stop.defined-at-boundary`, `stop.grace-expired-at-boundary`, `stop.proven-before-boundary`, `stop.grace-expired-past-boundary`; `stop.claim-matches-survivors` in every scenario |
+| A-03 | `a03-no-child`, `a03-no-handle`, `a03-grace-unset`, `a03-grace-zero` | one, two | `tree.has-no-child`, `handle.closed`, `identity.handle-has-no-record`, `identity.creation-time-proven-without-handle`, `stop.defined`, `stop.reclaim-leaves-nothing` |
+| A-04 | `a04-breakaway-denied`, `a04-breakaway-allowed`, `a04-job-create-failed`, `a04-job-assign-failed`, `a04-kill-failed`, `a04-reasons-distinct` | two | `breakaway.denied-by-job`, `breakaway.escaped-job`, `stop.unknown-when-descendant-escaped`, `job.failed`, `stop.failure-reports-tree-as-running`, `stop.terminate-failed`, `errors.four-distinct`; `stop.reclaim-leaves-nothing` in every scenario |
+| A-05 | Repository-side checks | — | `git status --porcelain=v2` and the architecture gate |
+| A-07 | `a07-pid-reuse`, plus `red --mutant pid-only-identity` and `red --mutant assume-stopped` | one, two | `identity.creation-time-not-proven-on-pid-reuse`, `identity.resumed-not-proven-on-pid-reuse`; red: `red.injected-run-fails-on-assertion`, `red.restored-run-passes`, `red.copy-deleted` |
+| A-09 | `a09-restart-identity`, `a09-crash-no-holder`, `a09-crash-with-holder`, `a09-handle-close`, `a09-cancel-during-stop`, `a09-grace-expiry` | one, two | `identity.resumed-creation-time-proven`, `identity.resumed-handle-has-no-record`, `subject.crashed`, `stop.kill-on-job-close-fires-on-crash`, `stop.resumed-cannot-open-job`, `worker.alive-while-holder-keeps-job-open`, `stop.resumed-controls-original-job`, `stop.kill-on-job-close-fires-on-close`, `stop.cancelled-without-claim`, `stop.grace-expired` |
+| A-10 | `a10-deep-tree`: depth 3 with 3 branches per level, 40 processes, three mechanisms | two | `tree.has-40-processes`, `stop.proven`, `stop.within-upper-bound` (30 seconds) |
+
+The grace boundary convention: within one observation, liveness is evaluated before the deadline. When the deadline falls exactly on that observation, a tree that has fully exited is proven and a tree with a live process is unknown(grace-expired). `a02-grace-boundary-exited` uses a clock fixed on the boundary; its outcome depends on whether the process has already exited when `TerminateJobObject` returns, and the prototype records which one it observed.
+
+# Measured results
+
+Every row below is NOT_RUN for the same reason: it waits for push authorization and will then be run by the PR's Windows job. Once that job has run, this table is filled in row by row from the evidence files; a row that was not executed, or that only looked at an exit code, must not be recorded as PASS.
+
+| Matrix row | Status | Reason |
+| --- | --- | --- |
+| A-01 | NOT_RUN | Waiting for push authorization; to be run by the PR's Windows job |
+| A-02 | NOT_RUN | Waiting for push authorization; to be run by the PR's Windows job |
+| A-03 | NOT_RUN | Waiting for push authorization; to be run by the PR's Windows job |
+| A-04 | NOT_RUN | Waiting for push authorization; to be run by the PR's Windows job |
+| A-05 | NOT_RUN | Repository-side checks run locally (macOS) after the delivery commit; the result goes into the PR body |
+| A-06 | N/A | No configuration is added |
+| A-07 | NOT_RUN | Waiting for push authorization; to be run by the PR's Windows job |
+| A-08 | NOT_RUN | Manifests, lockfile, toolchain and workspace are checked locally (macOS) after the delivery commit; the result goes into the PR body |
+| A-09 | NOT_RUN | Waiting for push authorization; to be run by the PR's Windows job |
+| A-10 | NOT_RUN | Waiting for push authorization; to be run by the PR's Windows job |
+| A-11 | N/A | There is no write path |
+| A-12 | N/A | No authorization surface is touched |
+| Non-Windows platforms | N/A | The prototype calls Win32 APIs only; on macOS and Linux the binary prints `NOT_RUN` and exits |
+
+# The Windows job
+
+The contract authorizes one new Windows job under `.github/workflows`. The job `windows-process-identity` is appended at the end of the existing `ci.yml`, uses `runs-on: windows-latest`, and runs automatically on `pull_request` without manual dispatch. It reuses the checkout, pinned toolchain and cache steps of the existing jobs. Its steps are: check out; verify that the prototype directory exists (a missing directory fails the job); install 1.95.0 with rustfmt and clippy; restore the cache; run `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings` in the prototype directory; run `cargo run --locked --quiet -- run --evidence evidence-run.txt`; run the two `red --mutant` commands; print the evidence files to the log and upload them as the artifact `windows-process-identity-evidence`. It changes no existing job.
+
+`.github/workflows/AGENTS.md` says that CI automates only commands recorded in AGENTS.md, and the contract forbids changing AGENTS.md. Where the two conflict, this task follows the contract: the job runs the prototype's own commands, those commands are recorded in this RFC and in `prototypes/windows-process-identity/README.md`, and the PR body states this. Whether to record the commands in AGENTS.md is left to the maintainer.
+
+The environment is a GitHub-hosted Windows runner (Windows Server), not Windows 11. The contract's Environment field names Windows 11 and PowerShell; no row of evidence in this draft depends on Windows 11, and the prototype does not call Win32 through PowerShell scripts. If a scenario later needs Windows 11, that row must say so.
+
+# Drawbacks
+
+- The prototype contains `unsafe`, which conflicts with the wording "this repository forbids unsafe" even though it sits outside the product crates. Whether this placement is acceptable needs a human decision.
+- One Windows CI job is added; every PR builds and runs the prototype and uses runner time.
+- The results hold only on the Windows version that ran them. The hosted runner's version follows GitHub's updates, so runs at different times may land on different Windows Server versions.
+- The red baseline shows that the prototype's own assertions can be broken, not anything about product code.
+
+# Rationale and alternatives
+
+- **Placing the prototype under the root `tests/` directory**: those targets belong to the root product package octog, which would bring `unsafe` and Win32 declarations into the product package and require a change to the root manifest. Not adopted.
+- **Adding a crate such as `windows-sys`**: it would save the hand-written declarations, but any new dependency requires a synchronized change to the phase value, the allowlist and the spec, which the contract excludes. The prototype has no dependencies.
+- **Treating a Job Object as an identity source**: a job handle is available only while the process that created it lives; after a restart there is no handle, so it cannot serve as evidence for sub-clause one. The prototype keeps it in sub-clause two.
+- **Source injection rather than a runtime switch**: `red` changes one statement instead of flipping a runtime flag, so the copy differs from the real code in exactly one place and the assertions face the changed behaviour itself.
+- **The cost of not doing this**: stop confirmation on Windows keeps a single path, `taskkill`; orphaned descendants stay unreachable when the root dies first, and identity keeps no comparable record.
+
+# Prior art
+
+- Spec §5.2 already records the trade-off between Job Objects and `taskkill`, and states that `taskkill` cannot cover the case where the root exits first.
+- The Unix prototype in RFC 0127 confirms stops through a process group and treats "a successfully sent signal does not prove a stop" as an acceptance premise; this draft keeps that principle and only changes the object of confirmation to Windows processes and jobs.
+- The crash recovery semantics in RFC 0006 §2.4 are the basis for mapping the two sub-clauses.
+
+# Unresolved questions
+
+- **Whether `unsafe` in the prototype is allowed.** Invariant 8 reads "this repository forbids unsafe", while the contract reads the prohibition as covering product crates. Whether the prototype may be committed in its current form needs the maintainer's decision.
+- **How to handle the conflict between the CI rule and "do not change AGENTS.md".** This draft follows the contract and says so in the PR body; whether to record the commands is the maintainer's decision.
+- **How mismatch maps.** It is definite evidence that the record is stale, not that nothing can be decided. Whether to fold it into unknown or to keep it separate needs to be decided together with the Phase 23 reconciliation semantics.
+- **Whether to open a follow-up change that revises invariant 8 and the dependency allowlist.** This draft does not answer it.
+- **A job can be reopened after a supervisor restart when a second holder exists.** Whether that is an acceptable deployment shape is not answered here.
+
+# Future possibilities
+
+- If the maintainer allows a prototype with `unsafe` outside the product crates into the repository, stop confirmation on Windows can get its own RFC based on the measured results of this draft.
+- If a Job Object enters production, the job's naming, ownership and handling after a restart must be defined together with its link to Phase 23 crash reconciliation.
+- If an identity source from sub-clause one is used in production, the record format needs to carry the creation time and the comparison must be enforced after every supervisor restart.
