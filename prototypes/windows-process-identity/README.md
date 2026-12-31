@@ -122,9 +122,19 @@ the dependency allowlist or the phase value.
 
 ## Results and known limitations
 
-The measured results are recorded in the RFC. On the fourth Windows run (head `14fa269`,
-[job log](https://github.com/octog/octog/actions/runs/52934636357/job/163885624505)) 124 of
-126 assertions passed. Two limitations of the prototype follow from that run:
+The measured results are recorded in the RFC. On the frozen prototype code (head `af12df3`)
+the `windows process identity prototype` job ran three times ([first](https://github.com/octog/octog/actions/runs/52943127335/job/163914028110),
+[second](https://github.com/octog/octog/actions/runs/52943127335/job/163917926412),
+[third](https://github.com/octog/octog/actions/runs/52943127335/job/163919489281)): in each run
+126 of 126 assertions passed and both red baselines passed with 3 of 3 assertions each, and
+the `RESULT` lines have the same outcome in all three. The evidence files differ only in
+the PIDs inside reason fields, the timings and the temporary directory names; one reason
+label varies without changing the outcome (`a02-exited-handle-open-enumerate`). Each
+evidence file starts with the `ENV` lines described above, so a reader can tell which
+operating system, PowerShell version and binary produced it. Two limitations of the
+prototype follow from the fourth run (head `14fa269`,
+[job log](https://github.com/octog/octog/actions/runs/52934636357/job/163885624505)), which
+was measured before the safety fix `7014d76` and is kept as a historical record:
 
 - A parent-chain walk from a root whose PID was used before by another process pulls in
   processes outside the tree (`a10-deep-tree-job`: 169 pids for a 40-process tree). The
