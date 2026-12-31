@@ -1556,11 +1556,7 @@ pub fn run(args: &[String]) -> i32 {
         return 2;
     }
     let mut ev = Evidence::open(evidence_path.as_deref());
-    for key in ["RUNNER_OS", "RUNNER_NAME", "OS"] {
-        if let Ok(value) = std::env::var(key) {
-            ev.header(key, &value);
-        }
-    }
+    crate::report::write_environment(&mut ev);
     ev.header("prototype", "windows-process-identity (octog/octog#67)");
     for (name, scenario) in SCENARIOS {
         if !selected.is_empty() && !selected.contains(name) {

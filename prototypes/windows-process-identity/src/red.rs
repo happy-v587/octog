@@ -101,6 +101,7 @@ pub fn run(args: &[String]) -> i32 {
         std::env::temp_dir().join(format!("octog-poc-red-{}-{unique}", std::process::id()));
     let guard = CopyGuard(copy_dir.clone());
     let mut ev = Evidence::open(evidence_path.as_deref());
+    crate::report::write_environment(&mut ev);
 
     let source_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut copied = 0;
