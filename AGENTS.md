@@ -194,6 +194,16 @@ cargo test --locked -p octog --test acceptance the_sentinel_marker_detects_a_sta
 
 `the_planted_plugin_is_loaded_when_registered` is the positive and negative control for the plugin isolation proof: it must load the fixture under a registered profile and must load nothing under the isolated launch inputs. When the pinned bridge or SDK version changes, re-verify the plugin registration behaviour and update the version above together with the preset.
 
+For website changes, run the static site checks in `website/` using Node.js 22 and npm.
+The second build checks the project path used by GitHub Pages. These are independent
+of the Rust acceptance gates.
+
+```sh
+npm ci
+npm run docs:build
+OCTOG_SITE_BASE=/octog/ npm run docs:build
+```
+
 Confirm new commands are reproducible locally before adding them to this file and CI.
 
 CI also has a fail-closed `Verify sqlx offline metadata` check: when the root package or any manifest under `crates/` has a `sqlx` dependency, `.sqlx/` matching `SQLX_OFFLINE=true` must be committed; Phase 4 has already introduced `sqlx`, so this check must actually pass and must not take the not-applicable branch. It is an additional CI gate, not a local acceptance command.
