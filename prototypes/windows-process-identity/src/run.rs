@@ -179,6 +179,9 @@ fn a01_tree_stop(h: &mut Harness, ev: &mut Evidence) {
         for line in &detail.not_owned {
             ev.note("A-01", &scenario, "not-owned", line);
         }
+        for line in &detail.walked {
+            ev.note("A-01", &scenario, "walked", line);
+        }
         ev.assert(
             &scenario,
             "stop.proven",
@@ -244,6 +247,9 @@ fn a02_child_exits_first(h: &mut Harness, ev: &mut Evidence) {
         }
         for line in &detail.not_owned {
             ev.note("A-01", &scenario, "not-owned", line);
+        }
+        for line in &detail.walked {
+            ev.note("A-01", &scenario, "walked", line);
         }
         if mechanism == Mechanism::Job {
             ev.assert(
@@ -691,6 +697,9 @@ fn a04_breakaway_allowed(h: &mut Harness, ev: &mut Evidence) {
     }
     for line in &detail.not_owned {
         ev.note("A-04", scenario, "not-owned", line);
+    }
+    for line in &detail.walked {
+        ev.note("A-04", scenario, "walked", line);
     }
     ev.assert(
         scenario,
@@ -1508,6 +1517,9 @@ fn a10_deep_tree(h: &mut Harness, ev: &mut Evidence) {
         }
         for line in &detail.not_owned {
             ev.note("A-10", &scenario, "not-owned", line);
+        }
+        for line in &detail.walked {
+            ev.note("A-10", &scenario, "walked", line);
         }
         ev.assert(
             &scenario,

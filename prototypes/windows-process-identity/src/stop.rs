@@ -174,6 +174,12 @@ pub struct StopDetail {
     /// Diagnostic lines for processes the parent-chain walk attributed to the tree but
     /// which the prototype did not start and record. They are never terminated.
     pub not_owned: Vec<String>,
+    /// Diagnostic lines for every PID the parent-chain walk touched under the `taskkill`
+    /// mechanism, which ends processes by walking the parent chain itself and cannot be
+    /// limited to recorded processes. Each line records the image name, the creation
+    /// time, whether the process was created before the root and whether the prototype
+    /// started and recorded it. They change no decision.
+    pub walked: Vec<String>,
 }
 
 /// Processes whose parent chain reaches `root`, from one snapshot of the process table.
@@ -263,6 +269,36 @@ pub fn stop_tree(input: &StopInput<'_>) -> (StopOutcome, StopDetail) {
             };
             detail.outside_job.push(format!(
                 "pid={pid} image={image} creation={created:?} root-creation={root_creation:?} created-before-root={before_root:?} state={}",
+                crate::identity::process_state(*pid).label()
+            ));
+        }
+    }
+    if input.mechanism == Mechanism::Taskkill {
+        let table = win::process_table().unwrap_or_default();
+        let root_creation = input
+            .creation
+            .get(&input.root_pid)
+            .or_else(|| input.owned.get(&input.root_pid))
+            .copied();
+        let mut seen = BTreeSet::new();
+        for pid in detail.enumerated.iter().chain(input.expected.iter()) {
+            if !seen.insert(*pid) {
+                continue;
+            }
+            let image = table
+                .iter()
+                .find(|p| p.pid == *pid)
+                .map_or("?".to_string(), |p| p.image.clone());
+            let created = win::open_process(*pid, win::PROCESS_QUERY_LIMITED_INFORMATION)
+                .ok()
+                .and_then(|process| win::creation_time(process.raw()).ok());
+            let before_root = match (created, root_creation) {
+                (Some(created), Some(root)) => Some(created < root),
+                _ => None,
+            };
+            detail.walked.push(format!(
+                "pid={pid} image={image} creation={created:?} root-creation={root_creation:?} created-before-root={before_root:?} recorded={} state={}",
+                input.owned.contains_key(pid),
                 crate::identity::process_state(*pid).label()
             ));
         }

@@ -83,6 +83,12 @@ mechanism is the product's own command and walks the parent chain itself, so the
 cannot limit what it ends. That mechanism is measured because the product uses it; run the
 prototype on a disposable machine.
 
+For that mechanism the `taskkill` scenarios add one `walked` NOTE line for every PID the
+parent-chain walk touched. The line is written before `taskkill` is started and records the
+image name, the creation time, whether the process was created before the root of the tree
+(`created-before-root`), and whether the prototype started and recorded it (`recorded`). It
+is diagnostic output only: it changes no decision and no assertion.
+
 ## How `a07-pid-reuse` constructs PID reuse
 
 The scenario does not wait for Windows to hand a freed PID number to a new process; that
