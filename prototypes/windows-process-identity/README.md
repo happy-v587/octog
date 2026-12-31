@@ -122,19 +122,29 @@ the dependency allowlist or the phase value.
 
 ## Results and known limitations
 
-The measured results are recorded in the RFC. On the frozen prototype code (head `af12df3`)
-the `windows process identity prototype` job ran three times ([first](https://github.com/octog/octog/actions/runs/52943127335/job/163914028110),
-[second](https://github.com/octog/octog/actions/runs/52943127335/job/163917926412),
-[third](https://github.com/octog/octog/actions/runs/52943127335/job/163919489281)): in each run
-126 of 126 assertions passed and both red baselines passed with 3 of 3 assertions each, and
-the `RESULT` lines have the same outcome in all three. The evidence files differ only in
-the PIDs inside reason fields, the timings and the temporary directory names; one reason
-label varies without changing the outcome (`a02-exited-handle-open-enumerate`). Each
-evidence file starts with the `ENV` lines described above, so a reader can tell which
-operating system, PowerShell version and binary produced it. Two limitations of the
-prototype follow from the fourth run (head `14fa269`,
+The measured results are recorded in the RFC. On the frozen prototype code (head `af12df3`
+and the documentation-only commit `64eb37a`) the `windows process identity prototype` job
+ran five times: [1](https://github.com/octog/octog/actions/runs/52943127335/job/163914028110),
+[2](https://github.com/octog/octog/actions/runs/52943127335/job/163917926412) and
+[3](https://github.com/octog/octog/actions/runs/52943127335/job/163919489281) passed with
+126 of 126 assertions and both red baselines at 3 of 3; [4](https://github.com/octog/octog/actions/runs/52945826186/job/163923043478)
+and [5](https://github.com/octog/octog/actions/runs/52945826186/job/163927336056) passed
+124 of 126. Runs 1 to 3 agree on every `RESULT` line and differ only in the PIDs inside
+reason fields, the timings and the temporary directory names. In runs 4 and 5 one scenario
+of `a10-deep-tree` fails each, through a different mechanism: in run 4 the `taskkill`
+mechanism's parent-chain walk touches 41 pids and one process outside the 40 recorded ones
+is still alive when the grace period ends; in run 5 the job mechanism's walk touches 41
+pids and the process outside the job is `vctip.exe`, created before the root. The red
+baselines do not execute in a run whose `run` step exits non-zero. The `A-10` row is
+therefore not stable: it depends on which PID numbers the runner used before the run. One
+reason label also varies without changing the outcome (`a02-exited-handle-open-enumerate`).
+Each evidence file starts with the `ENV` lines described above, so a reader can tell which
+operating system, PowerShell version and binary produced it.
+
+The parent-chain boundary above was first recorded in a run before the safety fix
+`7014d76` (head `14fa269`,
 [job log](https://github.com/octog/octog/actions/runs/52934636357/job/163885624505)), which
-was measured before the safety fix `7014d76` and is kept as a historical record:
+is kept as a historical record. Two limitations of the prototype follow from it:
 
 - A parent-chain walk from a root whose PID was used before by another process pulls in
   processes outside the tree (`a10-deep-tree-job`: 169 pids for a 40-process tree). The
