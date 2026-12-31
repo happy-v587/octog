@@ -80,9 +80,13 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 
 原型二进制以子命令方式运行自己的各个角色：`worker`、`child`、`grandchild`、深层树的 `node`、持有 Job 句柄的 `job-holder`、不做清理直接退出的 `crash-subject`，以及只凭记录文件启动的 `resume`。角色之间通过一个场景目录中的文件通信，环境变量清空，每个角色最多存活六十秒。supervisor 只结束自己启动并记录过的进程，结束时先打开句柄核对创建时间与记录一致，不按名称结束任何进程；父链枚举的结果只用于判定。
 
-每个场景输出三类行：`RESULT`（矩阵行、场景、子句、结果、原因）、`NOTE`（测量值）和 `ASSERT`（逐条 PASS 或 FAIL）。结果只使用 PASS / FAIL / BLOCKED / NOT_RUN。
+每个场景输出三类行：`RESULT`（矩阵行、场景、子句、结果、原因）、`NOTE`（测量值）和 `ASSERT`（逐条 PASS 或 FAIL）。第一个场景之前，`ENV` 行记录证据的产生环境：runner 变量（`RUNNER_OS`、`RUNNER_NAME`、`OS`）、`CI`（仅当 `GITHUB_ACTIONS` 为 `true` 时为 `true`）、操作系统的产品名、版本号和构建号（`OS_PRODUCT`、`OS_VERSION`、`OS_BUILD`）、`POWERSHELL_VERSION`，以及对运行的原型二进制用 `Get-FileHash` 计算的 `BINARY_SHA256`。这些信息来自一次 Windows PowerShell 调用；读不到的项写为 `unavailable`，不会省略。结果只使用 PASS / FAIL / BLOCKED / NOT_RUN。
 
 红色基线（A-07）由 `red --mutant` 完成：把原型复制到一次性目录，只改一条语句，构建副本并运行一个场景，要求指定断言失败；再用未修改的二进制运行同一场景，要求通过；最后删除副本。断言不变，失败来自行为而不是编译或导入错误。两个变体是 `pid-only-identity`（身份比较恒为一致）和 `assume-stopped`（不观察存活就直接判定已停止）。
+
+**`a07-pid-reuse` 如何构造 PID 复用。** 场景不会等待 Windows 把一个已释放的 PID 号分配给新进程：这件事无法从用户态请求，等待也没有上界。它分四步构造出这种复用发生之后的状态。（1）supervisor 启动 worker 进程树，记录 worker 的 PID 和创建时间。（2）让 worker 退出，supervisor 等到 worker 的句柄变为已触发；这个句柄一直由 supervisor 持有，所以 worker 的进程对象和它的 PID 号仍然存在。（3）supervisor 启动一个诱饵进程（生存期为二十秒的 `grandchild` 角色），并从场景目录读出诱饵的 PID。（4）复制一份记录，把其中的 PID 换成诱饵的 PID，创建时间和事件名仍是 worker 的。随后各身份来源对这份记录做判定：创建时间比较在记录中的 PID（也就是诱饵）上打开句柄，读到的创建时间与记录值不同，返回 `mismatch`；仅用 PID 的判定在这个号下找到一个存活进程，返回 `proven`；worker 的命名事件已不存在。接着 `resume` 角色在新进程里从磁盘读入改写后的记录，同样报告 `mismatch`。
+
+这是一种模拟，不是系统层面真实发生的复用：诱饵的 PID 号不是 Windows 为此分配的，诱饵也不是树中任何进程的后代。它能证明的是：对“记录里的 PID 现在指向另一个创建得更晚的进程”这一状态，各身份来源给出预期答案，并且去掉创建时间比较后红色基线会失败。它不能证明：Windows 复用 PID 号的频率、一个释放的号多久不被使用，以及复用的号被分给创建时间早于记录值的进程时各机制的表现。场景的任何一步都不依赖诱饵拿到哪个号；断言 `identity.decoy-is-not-the-recorded-process` 只检查诱饵的 PID 已设置且与 worker 的不同。
 
 原型不能证明：任何候选机制可以进入生产；invariant 8、依赖允许表或 phase 值应当修改；在未运行过的 Windows 版本上的行为。
 
@@ -141,7 +145,7 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 
 `.github/workflows/AGENTS.md` 规定 CI 只自动化 AGENTS.md 已登记的命令，而 v1 合同禁止修改 AGENTS.md。负责人在同一补充决定中授权在根 `AGENTS.md` 的验收命令部分增加一条登记，写明原型的命令和 `windows-process-identity` 作业，做法与 #66 登记 `real-binary-e2e` 相同；除这一条登记外 AGENTS.md 不变，`.github/workflows/AGENTS.md` 无需同步修改。
 
-运行环境是 GitHub 托管的 Windows runner（Windows Server），不是 Windows 11。合同的 Environment 字段写的是 Windows 11 和 PowerShell；本草案没有一行证据依赖 Windows 11，原型也不通过 PowerShell 脚本调用 Win32 接口。若日后有场景需要 Windows 11，该行须单独写明。
+运行环境是 GitHub 托管的 Windows runner（Windows Server），不是 Windows 11。合同的 Environment 字段写的是 Windows 11 和 PowerShell；本草案没有一行证据依赖 Windows 11，原型也不通过 PowerShell 脚本调用 Win32 接口。PowerShell 只用于一件事：读取操作系统版本、它自身的版本和原型二进制的哈希，写入 `ENV` 行。若日后有场景需要 Windows 11，该行须单独写明。
 
 # Drawbacks
 

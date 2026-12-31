@@ -47,6 +47,17 @@ is `0` only when every assertion passed. `red` copies the prototype into a dispo
 directory, changes one statement, builds the copy, and requires the named assertion to fail
 in the copy and to pass in the unmodified binary. The copy is deleted afterwards.
 
+The `ENV` lines come first in every evidence file and say what produced it: `RUNNER_OS`,
+`RUNNER_NAME` and `OS` when they are set; `CI`, which is `true` only when `GITHUB_ACTIONS`
+is `true` (`CI_DETECTED_BY` names that variable); `OS_PRODUCT`, `OS_VERSION` and `OS_BUILD`;
+`POWERSHELL_VERSION`; and `BINARY_SHA256`, the SHA-256 of the prototype binary that ran.
+The binary is `std::env::current_exe()`, so `run` and the restored run of `red` hash the
+unmodified binary and the mutant copy is not hashed. The last five values come from one
+Windows PowerShell call, started by its absolute path under `SystemRoot` with a cleared
+environment; PowerShell receives the binary path in `OCTOG_PROTOTYPE_EXE` and hashes it with
+`Get-FileHash`. A value that cannot be read is written as `unavailable`, and collecting these
+lines adds no assertion and changes no exit code.
+
 ## Roles
 
 The binary runs every role itself through subcommands: `worker`, `child`, `grandchild`,
@@ -71,6 +82,37 @@ or by the enumeration mechanism. One exception is unavoidable: the `taskkill /T 
 mechanism is the product's own command and walks the parent chain itself, so the prototype
 cannot limit what it ends. That mechanism is measured because the product uses it; run the
 prototype on a disposable machine.
+
+## How `a07-pid-reuse` constructs PID reuse
+
+The scenario does not wait for Windows to hand a freed PID number to a new process; that
+cannot be requested from user mode and the wait has no upper bound. It builds the state that
+follows such a reuse in four steps:
+
+1. The supervisor starts the worker tree and records the worker's PID and creation time.
+2. The worker is told to exit and the supervisor waits until the worker's handle is
+   signaled. The supervisor keeps that handle open, so the worker's process object and its
+   PID number still exist.
+3. The supervisor starts a decoy, a `grandchild` role with a lifetime of twenty seconds, and
+   reads the decoy's PID from the scenario directory.
+4. It copies the record and replaces the PID with the decoy's; the creation time and the
+   event name are still the worker's.
+
+The identity sources then judge that record. The creation-time comparison opens a handle on
+the record's PID (the decoy), reads a creation time that differs from the recorded one and
+returns `mismatch`. The PID-only judgment finds a live process under that number and returns
+`proven`. The worker's named event no longer exists. The `resume` role then reads the
+rewritten record from disk in a new process and reports `mismatch` again.
+
+This is a simulation, not a reuse performed by the system: Windows did not assign the decoy's
+number, and the decoy is not a descendant of any process in the tree. It shows that each
+identity source gives the expected answer for the state "the PID in the record now names a
+different process that was created later", and that the red baseline fails when the
+creation-time comparison is removed. It does not show how often Windows reuses a PID number,
+how long a freed number stays unused, or how a mechanism behaves when the reused number was
+given to a process with an earlier creation time than the recorded one. No step depends on
+which number the decoy receives; `identity.decoy-is-not-the-recorded-process` checks only
+that the decoy's PID is set and differs from the worker's.
 
 ## What this prototype cannot show
 
