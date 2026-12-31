@@ -31,7 +31,7 @@ use std::time::Duration;
 /// them. A reader must not be able to see a `PASS` without seeing what was substituted.
 pub const SUBSTITUTION_STATEMENT: [&str; 4] = [
     "the binary under test is the real octog built from this workspace",
-    "the ACP backend is the independently built fake executable octog-e2e-fake-acp; no real bridge, model provider or MCP server is involved",
+    "the ACP backend is the independently built fake executable octog-e2e-fake-acp, which starts the brain tool relay octog mounts on session/new and speaks MCP with that relay only; no real bridge, model provider or external MCP server is involved",
     "the admission evidence of the run path (npm cache packages, readiness record, API keys) is staged by the runner as fixtures",
     "a passing result therefore proves the lifecycle against the fake executable, not the behaviour of a real harness",
 ];

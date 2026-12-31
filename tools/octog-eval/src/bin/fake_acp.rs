@@ -17,15 +17,23 @@
 //! - `hold-pipes`: answers the handshake, spawns a grandchild that inherits the pipes and
 //!   ignores stdin EOF, so only a signal to the whole process tree reclaims it.
 //!
-//! Every process writes its pid below `<control>/pids/`, so the runner can prove that no
-//! process of the fake survives the octog binary. Every line received is appended to
-//! `<control>/wire.log` as evidence; it contains no credentials (the fake never reads any).
+//! Like a real bridge, the fake starts every stdio server of the `mcpServers` entry of
+//! `session/new` (octog/octog#107 v1.2: octog mounts its brain tools there) and performs the
+//! MCP client handshake with each one over its stdin and stdout: `initialize`, then
+//! `tools/list`. octog admits the brain session only once that handshake reached `tools/list`,
+//! so a bridge that skipped it would be refused before any prompt. The transcript of the
+//! handshake is appended to `<control>/relay.log`; it holds no token (the relay adds it).
+//!
+//! Every process writes its pid below `<control>/pids/`, including each started server, so
+//! the runner can prove that no process of the fake survives the octog binary. Every line
+//! received is appended to `<control>/wire.log` as evidence; it contains no credentials (the
+//! fake never reads any).
 
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, Write};
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use octog_eval::e2e::admission::FAKE_BRIDGE_TOOL;
@@ -182,6 +190,7 @@ fn serve(control: &std::path::Path, scenario: &str, hold: bool) -> ExitCode {
             launch_digest = digest.to_string();
         }
         for message in answer(
+            control,
             &message,
             artifact_digest.as_deref(),
             &launch_digest,
@@ -209,6 +218,7 @@ fn serve(control: &std::path::Path, scenario: &str, hold: bool) -> ExitCode {
 /// The responses to one client message: nothing for notifications, one response for a
 /// request, or a text chunk followed by the terminal response for a prompt.
 fn answer(
+    control: &Path,
     message: &Value,
     artifact_digest: Option<&str>,
     launch_digest: &str,
@@ -238,6 +248,7 @@ fn answer(
         "auth/status" => vec![request(json!({"state": "authenticated"}))],
         "session/new" => {
             *sessions += 1;
+            start_servers(control, params.get("mcpServers"));
             vec![request(
                 json!({"sessionId": format!("fake-session-{sessions}")}),
             )]
@@ -268,6 +279,189 @@ fn answer(
         })],
     };
     Some(responses)
+}
+
+/// Starts every stdio server of the `mcpServers` array of `session/new` and performs the
+/// MCP client handshake with each one, as a real bridge does with the servers octog mounts.
+///
+/// Each entry is `{name, command, args, env}`. The server is started with a cleared
+/// environment plus the listed variables, its pid joins the ledger, and a thread of its own
+/// runs the handshake: `initialize`, then `tools/list` once `initialize` was answered. The
+/// outcome is appended to `<control>/relay.log`. A server that cannot be started or that
+/// answers nothing is recorded and skipped: octog then refuses the session, which is the
+/// behaviour under test when a bridge cannot reach its mounted tools.
+fn start_servers(control: &Path, servers: Option<&Value>) {
+    let Some(servers) = servers.and_then(Value::as_array) else {
+        return;
+    };
+    for server in servers {
+        let spec = ServerSpec::parse(server);
+        let name = server.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(spec) = spec else {
+            relay_log(control, &format!("{name}: not a stdio server entry"));
+            continue;
+        };
+        let mut command = Command::new(&spec.command);
+        command
+            .args(&spec.args)
+            .env_clear()
+            .envs(spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        match command.spawn() {
+            Ok(child) => {
+                record_pid(control, child.id());
+                let control = control.to_path_buf();
+                let name = name.to_owned();
+                std::thread::spawn(move || handshake(control, name, child));
+            }
+            Err(error) => relay_log(control, &format!("{name}: not started: {error}")),
+        }
+    }
+}
+
+/// One stdio server entry of `mcpServers`.
+struct ServerSpec {
+    command: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+impl ServerSpec {
+    /// Parses `{command, args, env}`; an entry without a string `command` is not stdio.
+    fn parse(server: &Value) -> Option<Self> {
+        let string = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
+        let command = string(server.get("command"))?;
+        let args = server
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|args| {
+                args.iter()
+                    .filter_map(|arg| arg.as_str())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let env = server
+            .get("env")
+            .and_then(Value::as_array)
+            .map(|pairs| {
+                pairs
+                    .iter()
+                    .filter_map(|pair| {
+                        Some((
+                            string(pair.get("name"))?,
+                            string(pair.get("value")).unwrap_or_default(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self { command, args, env })
+    }
+}
+
+/// Runs the MCP client handshake with one started server and records what it answered.
+///
+/// The server's stdin stays open for the life of this process: a real bridge keeps its
+/// mounted servers running for the whole session. The thread ends when this process does.
+fn handshake(control: PathBuf, name: String, mut child: Child) {
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return;
+    };
+    let mut stdout = BufReader::new(stdout);
+    let initialized = exchange(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "octog-e2e-fake-acp", "version": "0"}
+        }),
+    );
+    // `tools/list` follows a successful `initialize`, as the MCP handshake requires.
+    let listed = initialized
+        .as_ref()
+        .filter(|answer| answer.get("result").is_some())
+        .and_then(|_| exchange(&mut stdin, &mut stdout, 2, "tools/list", json!({})));
+    let line = match (&initialized, &listed) {
+        (Some(answer), _) if answer.get("result").is_none() => {
+            format!("{name}: initialize refused: {}", truncate_value(answer))
+        }
+        (None, _) => format!("{name}: initialize was not answered"),
+        (_, Some(answer)) if answer.get("result").is_none() => {
+            format!("{name}: tools/list refused: {}", truncate_value(answer))
+        }
+        (_, Some(answer)) => {
+            let tools = answer
+                .pointer("/result/tools")
+                .and_then(Value::as_array)
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            format!("{name}: tools/list answered [{tools}]")
+        }
+        (_, None) => format!("{name}: tools/list was not answered"),
+    };
+    relay_log(&control, &line);
+    // Hold the pipes open; the session ends with this process.
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+/// Sends one JSON-RPC request to the server and waits for the response with the same id.
+///
+/// Returns `None` when the server closed its stdout. Lines that are not the awaited response
+/// are skipped. A server that stays silent keeps this thread waiting; octog refuses the
+/// session on its own mount budget, which needs no transcript here.
+fn exchange(
+    stdin: &mut std::process::ChildStdin,
+    stdout: &mut BufReader<std::process::ChildStdout>,
+    id: u8,
+    method: &str,
+    params: Value,
+) -> Option<Value> {
+    let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    writeln!(stdin, "{request}").ok()?;
+    stdin.flush().ok()?;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if stdout.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if let Ok(answer) = serde_json::from_str::<Value>(&line)
+            && answer.get("id").and_then(Value::as_u64) == Some(u64::from(id))
+        {
+            return Some(answer);
+        }
+    }
+}
+
+/// Appends one line to the relay transcript of the control directory.
+fn relay_log(control: &Path, line: &str) {
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(control.join("relay.log"))
+    {
+        let _ = writeln!(log, "{line}");
+    }
+}
+
+/// A bounded spelling of one JSON value, for the transcript.
+fn truncate_value(value: &Value) -> String {
+    let text = value.to_string();
+    text.chars().take(200).collect()
 }
 
 /// The capability manifest octog admits for the brain (octog/octog#115): every bridge

@@ -12,6 +12,10 @@
 //!
 //! - two shell shims named `npx` and `node` that `exec` the fake ACP executable;
 //! - an npm cache holding the two pinned packages as plain fixtures;
+//! - the brain tool mount: `octog run` serializes its relay (`octog mcp serve`) into the
+//!   `mcpServers` entry of `session/new` and admits the brain only once the bridge started it
+//!   and the handshake reached `tools/list` (octog/octog#107 v1.2), so the fake starts every
+//!   entry like a real bridge and records the outcome below `<control>/relay.log`;
 //! - a readiness record generated with the product's own digest functions, attesting only the
 //!   fake bridge of this case; its `network` section holds fixture values, because no model
 //!   shim and no sampler run in a case.
@@ -138,7 +142,8 @@ impl Admission {
         })
     }
 
-    /// Every pid the fake ACP executable recorded below the control directory.
+    /// Every pid the fake ACP executable recorded below the control directory: its own
+    /// processes and every stdio server it started.
     pub fn pids(&self) -> Vec<u32> {
         let Ok(entries) = std::fs::read_dir(self.control.join("pids")) else {
             return Vec::new();
@@ -154,11 +159,19 @@ impl Admission {
         std::fs::read_to_string(self.control.join("wire.log")).unwrap_or_default()
     }
 
+    /// What the fake bridge observed when it started the stdio servers octog mounted on
+    /// `session/new` (the brain tool relay, octog/octog#107 v1.2) and ran the MCP handshake
+    /// with each: one line per server, holding no token.
+    pub fn relay_log(&self) -> String {
+        std::fs::read_to_string(self.control.join("relay.log")).unwrap_or_default()
+    }
+
     /// Kills every recorded fake-bridge process that is still alive and waits (up to
     /// `REAP_GRACE`) for them to be gone.
     ///
-    /// Both the bridge and its pipe-holding grandchild record their pid, so the recorded pids
-    /// are the whole fake tree. The kill is best effort and never fails the caller.
+    /// The bridge, its pipe-holding grandchild and every server it started record their pid,
+    /// so the recorded pids are the whole fake tree. The kill is best effort and never fails
+    /// the caller.
     fn reclaim(&self) {
         let pids: Vec<u32> = self
             .pids()

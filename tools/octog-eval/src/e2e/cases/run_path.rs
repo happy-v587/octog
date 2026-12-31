@@ -7,7 +7,10 @@
 //!
 //! The admission inputs of the fake bridge are staged by [`crate::e2e::admission`]; two
 //! cases show that the binary enforces that admission when an input is missing, so the
-//! staged fixtures are what the gate checks, not a bypass of it.
+//! staged fixtures are what the gate checks, not a bypass of it. The brain session also
+//! carries octog's brain tool mount (octog/octog#107 v1.2): the binary admits the brain only
+//! once the bridge started the relay it serialized into `session/new` and the MCP handshake
+//! with it reached `tools/list`, so the fake bridge performs that handshake like a real one.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -216,6 +219,14 @@ fn complete_turn(context: &Context, scenarios: Scenarios) -> Result<Vec<String>,
             &truncate(&wire),
         )?;
     }
+    // The turn ran, so the binary admitted the mount; the transcript proves the bridge did
+    // its part of the contract instead of the binary waiving it.
+    let relay = staged.admission.relay_log();
+    check(
+        relay.contains("tools/list answered [sys_"),
+        "the bridge did not complete the MCP handshake with the brain tool mount",
+        &truncate(&relay),
+    )?;
     let profiles = count_entries(&staged.root.tmp)?;
     check(
         profiles == 0,
@@ -233,6 +244,10 @@ fn complete_turn(context: &Context, scenarios: Scenarios) -> Result<Vec<String>,
             wire.lines().count()
         ),
         "no isolated agent profile below the temporary directory".to_string(),
+        format!(
+            "brain tool mount: the bridge started the relay octog serialized and the MCP handshake reached tools/list ({})",
+            truncate(&relay)
+        ),
     ];
     if scenarios.claude == Scenarios::HOLD_PIPES {
         evidence.push(format!(
