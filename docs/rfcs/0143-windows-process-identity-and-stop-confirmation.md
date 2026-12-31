@@ -78,7 +78,7 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 
 原型位于 `prototypes/windows-process-identity/`，用 Rust 写成，没有依赖，自带 `Cargo.toml`（含空的 `[workspace]` 表）。它不放在产品 crate 里，也不放在根目录 `tests/` 下：`tests/` 下的测试目标属于根产品包 octog，而原型需要调用 `CreateJobObjectW`、`AssignProcessToJobObject`、`QueryInformationJobObject`、`CreateToolhelp32Snapshot`、`GetProcessTimes` 等产品不暴露的 Win32 接口，只能通过手写的 `unsafe extern "system"` 声明完成。产品 crate 声明 `#![forbid(unsafe_code)]`，invariant 8 也写着“this repository forbids unsafe”。把原型放在产品和 workspace 之外，主线、依赖允许表、phase 值与根 `Cargo.lock` 都不受影响。原型不引入 `windows-sys` 或任何其他 crate。invariant 8 的原文是“this repository forbids unsafe”，与合同对产品 crate 的读法有冲突；负责人在 octog/octog#67 的补充决定（评论 8248475018）中授权在这个开发专用目录内使用最小的手写 Win32 `unsafe` 声明，产品 crate、`#![forbid(unsafe_code)]`、invariant 8 和依赖允许表保持不变。
 
-原型二进制以子命令方式运行自己的各个角色：`worker`、`child`、`grandchild`、深层树的 `node`、持有 Job 句柄的 `job-holder`、不做清理直接退出的 `crash-subject`，以及只凭记录文件启动的 `resume`。角色之间通过一个场景目录中的文件通信，环境变量清空，每个角色最多存活六十秒。supervisor 只结束自己从 ready 文件或父链枚举中记录过的 PID，并且先打开句柄再结束，不按名称结束任何进程。
+原型二进制以子命令方式运行自己的各个角色：`worker`、`child`、`grandchild`、深层树的 `node`、持有 Job 句柄的 `job-holder`、不做清理直接退出的 `crash-subject`，以及只凭记录文件启动的 `resume`。角色之间通过一个场景目录中的文件通信，环境变量清空，每个角色最多存活六十秒。supervisor 只结束自己启动并记录过的进程，结束时先打开句柄核对创建时间与记录一致，不按名称结束任何进程；父链枚举的结果只用于判定。
 
 每个场景输出三类行：`RESULT`（矩阵行、场景、子句、结果、原因）、`NOTE`（测量值）和 `ASSERT`（逐条 PASS 或 FAIL）。结果只使用 PASS / FAIL / BLOCKED / NOT_RUN。
 
@@ -133,7 +133,7 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 
 **`TerminateJobObject` 返回时进程不一定已经退出。** `a02-grace-boundary-exited` 在边界上的首次观测里 worker 仍然存活，结果为 unknown(grace-expired)。合同要求该场景结果确定，实测结果是确定的；是否需要单独一次确认观测留给后续决定。
 
-**应急回收的范围过大。** 原型的应急回收会结束父子遍历找到的每一个 PID，而不只是它记录过的 PID。在第 4 次运行的 `a10-deep-tree-job` 里，这意味着它尝试打开并结束上述树外进程。这次运行只发生在一次性的托管 runner 上，没有影响其他机器，但这是一个必须修正的脚手架缺陷：应急回收应当只作用于记录过的 PID。在该修正之前，不建议在本机运行原型。
+**原型只结束自己记录的进程。** 第 4 次运行时，原型的应急回收和“枚举后逐个结束”机制会结束父子遍历找到的每一个 PID，而不只是记录过的 PID，因此它们尝试打开并结束了上述树外进程；这次运行只发生在一次性的托管 runner 上。合并前已修正：两种路径现在只结束原型自己启动并记录的进程（worker、child、grandchild、深层树节点、持有者、崩溃主体、诱饵进程），结束前先打开句柄、读取创建时间并与记录时的值比较，不一致的 PID 视为已被复用而不去结束。按父子链遍历的结果只用于判定停止是否成立，不用于结束进程；遍历归入树中但原型没有启动过的进程记录在 `not-owned` 行里，不结束。这一修正不改变任何场景的判定规则和断言。一个例外无法避免：`taskkill /T /F` 是产品自己的命令，由它自己遍历父子链，原型无法限制它结束什么；测量它是为了记录产品现有机制的行为，因此原型只应在一次性环境里运行。
 
 # Windows 运行作业
 

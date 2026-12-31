@@ -24,7 +24,8 @@ pub struct Harness {
     pub exe: PathBuf,
     pub nonce: String,
     pub system_root: Option<OsString>,
-    recorded: BTreeSet<u32>,
+    /// Creation time of every process the prototype started and recorded.
+    recorded: BTreeMap<u32, u64>,
 }
 
 #[derive(Default)]
@@ -66,7 +67,7 @@ impl Harness {
                 .unwrap_or_else(|_| PathBuf::from("windows-process-identity.exe")),
             nonce: format!("{tag}-{unique}"),
             system_root: std::env::var_os("SystemRoot"),
-            recorded: BTreeSet::new(),
+            recorded: BTreeMap::new(),
         }
     }
 
@@ -101,9 +102,16 @@ impl Harness {
         roles::kv(&self.path(name))
     }
 
+    /// Records a PID the prototype started, with the creation time read at that moment.
+    /// A PID whose creation time cannot be read is not recorded and is never terminated.
     pub fn track(&mut self, pid: u32) {
-        if pid != 0 {
-            self.recorded.insert(pid);
+        if pid == 0 {
+            return;
+        }
+        if let Ok(process) = win::open_process(pid, win::PROCESS_QUERY_LIMITED_INFORMATION)
+            && let Ok(creation) = win::creation_time(process.raw())
+        {
+            self.recorded.insert(pid, creation);
         }
     }
 
@@ -288,6 +296,7 @@ impl Harness {
             job,
             expected,
             creation: &creation,
+            owned: &self.recorded,
             grace,
             clock,
             cancelled,
@@ -297,8 +306,9 @@ impl Harness {
         })
     }
 
-    pub fn reclaim(&self, root_pid: u32, expected: &BTreeSet<u32>) -> BTreeSet<u32> {
-        stop::reclaim(root_pid, expected)
+    /// Emergency reclaim of the recorded processes of a tree. See `stop::reclaim`.
+    pub fn reclaim(&self, expected: &BTreeSet<u32>) -> (BTreeSet<u32>, Vec<String>) {
+        stop::reclaim(expected, &self.recorded)
     }
 
     pub fn identity(&self, tree: &Tree) -> (IdentityOutcome, IdentityOutcome, Witness) {
@@ -405,7 +415,8 @@ impl Harness {
         self.wait_until_gone(&tree.expected, Duration::from_secs(5));
         for pid in &tree.expected {
             if identity::process_state(*pid).is_running() {
-                let _ = stop::terminate_recorded(*pid);
+                let _ = stop::open_owned(*pid, win::PROCESS_TERMINATE, &self.recorded)
+                    .map(|process| win::terminate(process.raw(), 1));
             }
         }
         if let Some(mut worker) = tree.worker {
@@ -456,14 +467,15 @@ impl Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        // Only PIDs recorded from ready files are touched. Termination goes through a
-        // handle opened after the liveness check, so a reused PID is never signalled.
+        // Only processes the prototype started and recorded are touched, and only while
+        // the creation time read through the handle still equals the recorded one.
         for tag in ["worker", "child", "grandchild", "node"] {
             self.write(&format!("stop.{tag}.flag"), "stop\n");
         }
-        for pid in &self.recorded {
+        for pid in self.recorded.keys() {
             if identity::process_state(*pid).is_running() {
-                let _ = stop::terminate_recorded(*pid);
+                let _ = stop::open_owned(*pid, win::PROCESS_TERMINATE, &self.recorded)
+                    .map(|process| win::terminate(process.raw(), 1));
             }
         }
         std::thread::sleep(Duration::from_millis(100));

@@ -110,7 +110,10 @@ fn assert_claim_matches_survivors(
         consistent,
         &outcome.reason(),
     );
-    let left = h.reclaim(tree.pid, &tree.expected);
+    let (left, skipped) = h.reclaim(&tree.expected);
+    for line in &skipped {
+        ev.note(row, scenario, "reclaim-skipped", line);
+    }
     ev.note(
         row,
         scenario,
@@ -172,6 +175,9 @@ fn a01_tree_stop(h: &mut Harness, ev: &mut Evidence) {
         );
         for line in &detail.outside_job {
             ev.note("A-01", &scenario, "outside-job", line);
+        }
+        for line in &detail.not_owned {
+            ev.note("A-01", &scenario, "not-owned", line);
         }
         ev.assert(
             &scenario,
@@ -235,6 +241,9 @@ fn a02_child_exits_first(h: &mut Harness, ev: &mut Evidence) {
         );
         for line in &detail.outside_job {
             ev.note("A-01", &scenario, "outside-job", line);
+        }
+        for line in &detail.not_owned {
+            ev.note("A-01", &scenario, "not-owned", line);
         }
         if mechanism == Mechanism::Job {
             ev.assert(
@@ -368,7 +377,10 @@ fn a02_grace_boundary(h: &mut Harness, ev: &mut Evidence) {
             defined,
             &outcome.reason(),
         );
-        let left = h.reclaim(tree.pid, &tree.expected);
+        let (left, skipped) = h.reclaim(&tree.expected);
+        for line in &skipped {
+            ev.note("A-02", scenario, "reclaim-skipped", line);
+        }
         ev.assert(
             scenario,
             "stop.reclaim-leaves-nothing",
@@ -676,6 +688,9 @@ fn a04_breakaway_allowed(h: &mut Harness, ev: &mut Evidence) {
     );
     for line in &detail.outside_job {
         ev.note("A-04", scenario, "outside-job", line);
+    }
+    for line in &detail.not_owned {
+        ev.note("A-04", scenario, "not-owned", line);
     }
     ev.assert(
         scenario,
@@ -1293,7 +1308,7 @@ fn crash_scenario(h: &mut Harness, ev: &mut Evidence, scenario: &str, with_holde
                 job.unwrap_or("?"),
             );
         }
-        let left = h.reclaim(record.pid, &expected);
+        let (left, _skipped) = h.reclaim(&expected);
         ev.assert(
             scenario,
             "stop.reclaim-leaves-nothing",
@@ -1491,6 +1506,9 @@ fn a10_deep_tree(h: &mut Harness, ev: &mut Evidence) {
         for line in &detail.outside_job {
             ev.note("A-10", &scenario, "outside-job", line);
         }
+        for line in &detail.not_owned {
+            ev.note("A-10", &scenario, "not-owned", line);
+        }
         ev.assert(
             &scenario,
             "stop.proven",
@@ -1503,7 +1521,7 @@ fn a10_deep_tree(h: &mut Harness, ev: &mut Evidence) {
             detail.elapsed_ms < 30_000,
             &detail.elapsed_ms.to_string(),
         );
-        let left = h.reclaim(root_pid, &expected);
+        let (left, _skipped) = h.reclaim(&expected);
         ev.assert(
             &scenario,
             "stop.reclaim-leaves-nothing",

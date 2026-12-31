@@ -147,6 +147,9 @@ pub struct StopInput<'a> {
     pub expected: &'a BTreeSet<u32>,
     /// Creation times captured before the stop, used to recognise a reused PID.
     pub creation: &'a BTreeMap<u32, u64>,
+    /// Creation times of every process the prototype started and recorded. Only these
+    /// processes are ever terminated, and only while the creation time still matches.
+    pub owned: &'a BTreeMap<u32, u64>,
     pub grace: Option<Duration>,
     pub clock: &'a dyn Clock,
     pub cancelled: &'a dyn Fn() -> bool,
@@ -168,6 +171,9 @@ pub struct StopDetail {
     /// Diagnostic lines, one per process the parent-chain walk found that is not in the
     /// job list. They record what the process is; they change no decision.
     pub outside_job: Vec<String>,
+    /// Diagnostic lines for processes the parent-chain walk attributed to the tree but
+    /// which the prototype did not start and record. They are never terminated.
+    pub not_owned: Vec<String>,
 }
 
 /// Processes whose parent chain reaches `root`, from one snapshot of the process table.
@@ -262,7 +268,7 @@ pub fn stop_tree(input: &StopInput<'_>) -> (StopOutcome, StopDetail) {
         }
     }
 
-    let issue = || -> Result<(), StopReason> {
+    let mut issue = || -> Result<(), StopReason> {
         match input.mechanism {
             Mechanism::Job => match input.job {
                 Some(Ok(job)) => win::terminate_job(job, 1).map_err(StopReason::JobTerminateFailed),
@@ -271,12 +277,20 @@ pub fn stop_tree(input: &StopInput<'_>) -> (StopOutcome, StopDetail) {
                 None => Err(StopReason::JobCreationFailed(0)),
             },
             Mechanism::Enumerate => {
+                // The walk only decides which processes count as the tree. A process is
+                // terminated only when the prototype started and recorded it and its
+                // creation time still matches; anything else is recorded and left alone.
                 for &pid in &detail.enumerated {
                     if pid == std::process::id() {
                         continue;
                     }
-                    let process = win::open_process(pid, input.kill_access)
-                        .map_err(|code| StopReason::TerminateFailed { pid, code })?;
+                    let process = match open_owned(pid, input.kill_access, input.owned) {
+                        Ok(process) => process,
+                        Err(why) => {
+                            detail.not_owned.push(format!("pid={pid} {why}"));
+                            continue;
+                        }
+                    };
                     if let Err(code) = win::terminate(process.raw(), 1) {
                         return Err(StopReason::TerminateFailed { pid, code });
                     }
@@ -365,18 +379,68 @@ pub fn stop_tree(input: &StopInput<'_>) -> (StopOutcome, StopDetail) {
 
 /// Kills what the scenario recorded, through handles opened first so that a reused PID is
 /// never terminated. Returns the processes that still run afterwards.
-pub fn reclaim(root_pid: u32, expected: &BTreeSet<u32>) -> BTreeSet<u32> {
-    let mut candidates = expected.clone();
-    candidates.extend(descendants(root_pid).unwrap_or_default());
+/// Why a process from a walk was not terminated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotOwned {
+    /// The prototype never started and recorded this PID.
+    Unrecorded,
+    /// The number now belongs to a different process.
+    Reused,
+    /// The process could not be opened or its creation time could not be read.
+    Unverifiable(u32),
+}
+
+impl fmt::Display for NotOwned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unrecorded => f.write_str("not-owned(unrecorded)"),
+            Self::Reused => f.write_str("not-owned(pid-reused)"),
+            Self::Unverifiable(code) => write!(f, "not-owned(unverifiable,{code})"),
+        }
+    }
+}
+
+/// Opens `pid` with `access` only if the prototype recorded it and the process still has
+/// the recorded creation time. The check and any later termination use the same handle.
+pub fn open_owned(
+    pid: u32,
+    access: u32,
+    owned: &BTreeMap<u32, u64>,
+) -> Result<OwnedHandle, NotOwned> {
+    let recorded = owned.get(&pid).ok_or(NotOwned::Unrecorded)?;
+    let process = win::open_process(
+        pid,
+        access | win::PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+    )
+    .map_err(NotOwned::Unverifiable)?;
+    let creation = win::creation_time(process.raw()).map_err(NotOwned::Unverifiable)?;
+    if creation != *recorded {
+        return Err(NotOwned::Reused);
+    }
+    Ok(process)
+}
+
+/// Emergency reclaim of the recorded processes in `candidates`. It terminates only what
+/// the prototype started and recorded and what still has the recorded creation time, and
+/// it never upgrades a stop result. Returns the recorded processes that still run and
+/// one line per process that was skipped.
+pub fn reclaim(
+    candidates: &BTreeSet<u32>,
+    owned: &BTreeMap<u32, u64>,
+) -> (BTreeSet<u32>, Vec<String>) {
     let me = std::process::id();
     let mut handles = Vec::new();
+    let mut skipped = Vec::new();
     for pid in candidates {
-        if pid == me {
+        if *pid == me || !owned.contains_key(pid) {
             continue;
         }
-        if let Ok(process) = win::open_process(pid, PROCESS_TERMINATE | SYNCHRONIZE) {
-            let _ = win::terminate(process.raw(), 1);
-            handles.push((pid, process));
+        match open_owned(*pid, PROCESS_TERMINATE, owned) {
+            Ok(process) => {
+                let _ = win::terminate(process.raw(), 1);
+                handles.push((*pid, process));
+            }
+            Err(why) => skipped.push(format!("pid={pid} {why}")),
         }
     }
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -392,13 +456,7 @@ pub fn reclaim(root_pid: u32, expected: &BTreeSet<u32>) -> BTreeSet<u32> {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-    alive
-}
-
-/// Opens one process and terminates it through the handle.
-pub fn terminate_recorded(pid: u32) -> Result<(), u32> {
-    let process = win::open_process(pid, PROCESS_TERMINATE | SYNCHRONIZE)?;
-    win::terminate(process.raw(), 1)
+    (alive, skipped)
 }
 
 /// Closes a handle borrowed from a `std::process::Child` so that a scenario can continue

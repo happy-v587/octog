@@ -58,9 +58,19 @@ at most sixty seconds.
 
 ## Safety rule
 
-The supervisor only terminates PIDs it recorded from ready files or from a parent-chain
-walk that started at a recorded PID, and it terminates through a handle it opened after
-checking that the process still runs. It never terminates processes by name.
+The prototype terminates only processes it started and recorded itself: the worker, child,
+grandchild, deep-tree nodes, job holder, crash subject and decoy. Before every termination
+it opens a handle, reads the creation time through that handle and compares it with the
+time recorded when the process was started, so a PID that has been reused is left alone.
+It never terminates processes by name.
+
+The result of a parent-chain walk is used only to decide whether a stop counts as proven
+or unknown. A process the walk attributes to the tree but which the prototype did not
+start is recorded in a `not-owned` line and is never terminated, by the emergency reclaim
+or by the enumeration mechanism. One exception is unavoidable: the `taskkill /T /F`
+mechanism is the product's own command and walks the parent chain itself, so the prototype
+cannot limit what it ends. That mechanism is measured because the product uses it; run the
+prototype on a disposable machine.
 
 ## What this prototype cannot show
 
@@ -78,5 +88,6 @@ The measured results are recorded in the RFC. On the fourth Windows run (head `1
   processes outside the tree (`a10-deep-tree-job`: 169 pids for a 40-process tree). The
   `outside-job` diagnostic lines record their image names and creation times. The stop
   result stays `unknown(breakaway)` under the existing rules.
-- The emergency reclaim terminates every PID that walk finds, not only recorded PIDs. Do
-  not run the prototype on a local machine until the reclaim is limited to recorded PIDs.
+- Earlier runs let the emergency reclaim and the enumeration mechanism terminate every
+  PID the walk found. They now terminate recorded processes only (creation time checked);
+  the `taskkill /T /F` mechanism cannot be limited in the same way, see "Safety rule".
