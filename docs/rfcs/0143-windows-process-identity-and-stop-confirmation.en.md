@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000 draft: Windows process identity and process tree stop confirmation"
+title: "RFC 0143 draft: Windows process identity and process tree stop confirmation"
 description: "A prototype outside the product measures, separately, process identity after a supervisor restart and stop confirmation of a whole process tree on Windows. It records only what the candidate mechanisms do in each scenario."
 ---
 
-English | [简体中文](0000-windows-process-identity-and-stop-confirmation.md)
+English | [简体中文](0143-windows-process-identity-and-stop-confirmation.md)
 
 - Proposal Name: `windows_process_identity`
 - Start Date: 2026-12-31
-- RFC PR: [octog/octog#0000](https://github.com/octog/octog/pull/0000)
+- RFC PR: [octog/octog#143](https://github.com/octog/octog/pull/143)
 - Tracking Issue: [octog/octog#67](https://github.com/octog/octog/issues/67)
 
 # Summary and motivation

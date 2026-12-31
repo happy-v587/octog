@@ -8,7 +8,7 @@ A proof of concept for two questions about a Windows worker whose supervisor res
 The prototype records what candidate mechanisms do in the scenarios of the #67 acceptance
 matrix. It does not decide what the product should do, and nothing here is production code.
 The design text, the sub-clause definitions and the results table are in
-`docs/rfcs/0000-windows-process-identity-and-stop-confirmation.en.md`.
+`docs/rfcs/0143-windows-process-identity-and-stop-confirmation.en.md`.
 
 ## Why this directory
 

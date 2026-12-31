@@ -281,7 +281,7 @@ jobs:
   # product workspace, and this job records what the candidate mechanisms do on a
   # GitHub-hosted Windows runner. It changes no product behaviour. The commands are the
   # prototype's own and are registered in AGENTS.md "Acceptance commands"; the design
-  # text is docs/rfcs/<NNNN>-windows-process-identity-and-stop-confirmation.en.md.
+  # text is docs/rfcs/0143-windows-process-identity-and-stop-confirmation.en.md.
   windows-process-identity:
     name: windows process identity prototype
     runs-on: windows-latest

@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000 草案：Windows 进程身份与进程树停止确认"
+title: "RFC 0143 草案：Windows 进程身份与进程树停止确认"
 description: "用产品之外的 Windows 原型，分别度量 supervisor 重启后的进程身份与整棵进程树的停止确认，只记录候选机制在各场景下的实际行为。"
 ---
 
-简体中文 | [English](0000-windows-process-identity-and-stop-confirmation.en.md)
+简体中文 | [English](0143-windows-process-identity-and-stop-confirmation.en.md)
 
 - Proposal Name: `windows_process_identity`
 - Start Date: 2026-12-31
-- RFC PR: [octog/octog#0000](https://github.com/octog/octog/pull/0000)
+- RFC PR: [octog/octog#143](https://github.com/octog/octog/pull/143)
 - Tracking Issue: [octog/octog#67](https://github.com/octog/octog/issues/67)
 
 # 摘要与动机
