@@ -14,10 +14,12 @@ The design text, the sub-clause definitions and the results table are in
 
 The prototype calls Win32 APIs (`CreateJobObjectW`, `AssignProcessToJobObject`,
 `QueryInformationJobObject`, `CreateToolhelp32Snapshot`, `GetProcessTimes`) through
-hand-written `unsafe extern "system"` declarations. The product forbids `unsafe`
-(AGENTS.md invariant 8) and `#![forbid(unsafe_code)]`. Keeping the prototype out of the
-product crates, the root workspace and the architecture gate scope means the mainline,
-the dependency allowlist, the phase value and `Cargo.lock` stay unchanged.
+hand-written `unsafe extern "system"` declarations in `src/win.rs`. The product forbids
+`unsafe` (AGENTS.md invariant 8) and `#![forbid(unsafe_code)]`. The owner authorized
+these declarations for this dev-only directory (octog/octog#67, comment 8248475018).
+Keeping the prototype out of the product crates, the root workspace and the architecture
+gate scope means the mainline, the dependency allowlist, the phase value and `Cargo.lock`
+stay unchanged. The commands below are registered in AGENTS.md "Acceptance commands".
 
 - `Cargo.toml` declares an empty `[workspace]` table, so cargo treats this directory as its
   own root and the root manifest does not list it.

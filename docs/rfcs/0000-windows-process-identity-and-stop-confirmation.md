@@ -76,7 +76,7 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 
 # 原型
 
-原型位于 `prototypes/windows-process-identity/`，用 Rust 写成，没有依赖，自带 `Cargo.toml`（含空的 `[workspace]` 表）。它不放在产品 crate 里，也不放在根目录 `tests/` 下：`tests/` 下的测试目标属于根产品包 octog，而原型需要调用 `CreateJobObjectW`、`AssignProcessToJobObject`、`QueryInformationJobObject`、`CreateToolhelp32Snapshot`、`GetProcessTimes` 等产品不暴露的 Win32 接口，只能通过手写的 `unsafe extern "system"` 声明完成。产品 crate 声明 `#![forbid(unsafe_code)]`，invariant 8 也写着“this repository forbids unsafe”。把原型放在产品和 workspace 之外，主线、依赖允许表、phase 值与根 `Cargo.lock` 都不受影响。原型不引入 `windows-sys` 或任何其他 crate。
+原型位于 `prototypes/windows-process-identity/`，用 Rust 写成，没有依赖，自带 `Cargo.toml`（含空的 `[workspace]` 表）。它不放在产品 crate 里，也不放在根目录 `tests/` 下：`tests/` 下的测试目标属于根产品包 octog，而原型需要调用 `CreateJobObjectW`、`AssignProcessToJobObject`、`QueryInformationJobObject`、`CreateToolhelp32Snapshot`、`GetProcessTimes` 等产品不暴露的 Win32 接口，只能通过手写的 `unsafe extern "system"` 声明完成。产品 crate 声明 `#![forbid(unsafe_code)]`，invariant 8 也写着“this repository forbids unsafe”。把原型放在产品和 workspace 之外，主线、依赖允许表、phase 值与根 `Cargo.lock` 都不受影响。原型不引入 `windows-sys` 或任何其他 crate。invariant 8 的原文是“this repository forbids unsafe”，与合同对产品 crate 的读法有冲突；负责人在 octog/octog#67 的补充决定（评论 8248475018）中授权在这个开发专用目录内使用最小的手写 Win32 `unsafe` 声明，产品 crate、`#![forbid(unsafe_code)]`、invariant 8 和依赖允许表保持不变。
 
 原型二进制以子命令方式运行自己的各个角色：`worker`、`child`、`grandchild`、深层树的 `node`、持有 Job 句柄的 `job-holder`、不做清理直接退出的 `crash-subject`，以及只凭记录文件启动的 `resume`。角色之间通过一个场景目录中的文件通信，环境变量清空，每个角色最多存活六十秒。supervisor 只结束自己从 ready 文件或父链枚举中记录过的 PID，并且先打开句柄再结束，不按名称结束任何进程。
 
@@ -127,13 +127,13 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 
 合同授权在 `.github/workflows` 下新增一个 Windows 作业。作业 `windows-process-identity` 追加在现有 `ci.yml` 末尾，`runs-on: windows-latest`，在 `pull_request` 上自动运行，不依赖手动触发。它沿用现有作业的检出、固定工具链和缓存写法，步骤依次为：检出；确认原型目录存在（缺失即失败）；安装 1.95.0 与 rustfmt、clippy；恢复缓存；在原型目录运行 `cargo fmt --check` 和 `cargo clippy --locked --all-targets -- -D warnings`；运行 `cargo run --locked --quiet -- run --evidence evidence-run.txt`；运行两条 `red --mutant`；把证据文件打印到日志并上传为名为 `windows-process-identity-evidence` 的构建产物。它不修改任何现有作业。
 
-`.github/workflows/AGENTS.md` 规定 CI 只自动化 AGENTS.md 已登记的命令，而本合同禁止修改 AGENTS.md。两者冲突时，本任务遵守合同：该作业运行的是原型自己的命令，命令登记在本 RFC 和 `prototypes/windows-process-identity/README.md`，PR 正文写明这一点。是否把这些命令登记进 AGENTS.md，留待维护者决定。
+`.github/workflows/AGENTS.md` 规定 CI 只自动化 AGENTS.md 已登记的命令，而 v1 合同禁止修改 AGENTS.md。负责人在同一补充决定中授权在根 `AGENTS.md` 的验收命令部分增加一条登记，写明原型的命令和 `windows-process-identity` 作业，做法与 #66 登记 `real-binary-e2e` 相同；除这一条登记外 AGENTS.md 不变，`.github/workflows/AGENTS.md` 无需同步修改。
 
 运行环境是 GitHub 托管的 Windows runner（Windows Server），不是 Windows 11。合同的 Environment 字段写的是 Windows 11 和 PowerShell；本草案没有一行证据依赖 Windows 11，原型也不通过 PowerShell 脚本调用 Win32 接口。若日后有场景需要 Windows 11，该行须单独写明。
 
 # Drawbacks
 
-- 原型含有 `unsafe`，与“仓库禁止 unsafe”的表述冲突，即使它位于产品 crate 之外。是否接受这种放置方式，需要人工决定。
+- 原型含有 `unsafe`，与“仓库禁止 unsafe”的表述冲突。负责人已授权它位于产品 crate 之外，但 invariant 8 的原文没有改，读者需要同时看 AGENTS.md 的登记才能知道这一处例外。
 - 新增一个 Windows CI 作业，每次 PR 都会构建并运行原型，占用 runner 时间。
 - 结果只在运行过它的 Windows 版本上成立；托管 runner 的版本随 GitHub 更新，不同时间的运行可能落在不同的 Windows Server 版本上。
 - 红色基线验证的是原型自己的断言能被破坏，不是产品代码的任何行为。
@@ -154,14 +154,13 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 
 # Unresolved questions
 
-- **原型中的 `unsafe` 是否允许。** invariant 8 的表述是“this repository forbids unsafe”，而合同把禁止范围读作产品 crate。两者冲突时原型能否以当前形式提交，需要维护者决定。
-- **CI 规矩与“禁止修改 AGENTS.md”的冲突如何处理。** 本草案按合同执行，并在 PR 正文说明；是否登记命令由维护者决定。
+- 原型中的 `unsafe` 是否允许，以及 CI 规矩与“禁止修改 AGENTS.md”的冲突如何处理：这两项已由 octog/octog#67 的补充决定（评论 8248475018）答复，见“原型”与“Windows 运行作业”两节。
 - **mismatch 如何映射。** 它是“记录已失效”的确定证据，而不是“无法判断”。把它并入 unknown 还是单列，需要结合 Phase 23 的对账语义决定。
 - **是否另开后续改动来修订 invariant 8 与依赖允许表。** 本草案不回答。
 - **有第二个句柄持有者时 Job 可以在 supervisor 重启后被重新打开。** 这是否是一个可接受的部署形态，本草案不回答。
 
 # Future possibilities
 
-- 若维护者决定允许产品 crate 之外的 `unsafe` 原型进入仓库，Windows 上的停止确认可以按本草案的实测结果另开 RFC。
+- 既然产品 crate 之外的 `unsafe` 原型已获授权进入仓库，Windows 上的停止确认可以按本草案的实测结果另开 RFC；是否推进由维护者决定。
 - 若 Job Object 进入生产，需要同时定义 Job 的命名、持有与重启后的处置，以及它与 Phase 23 崩溃对账的衔接。
 - 子句一的身份源若要在生产中使用，记录格式需要包含创建时间，并在 supervisor 重启后强制比较。

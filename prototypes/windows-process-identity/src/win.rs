@@ -4,10 +4,12 @@
 //! Hand-written Win32 declarations for the prototype.
 //!
 //! The prototype calls Job Object, process and snapshot APIs that the Rust standard library
-//! does not expose. The product forbids `unsafe` (AGENTS.md invariant 8), and this directory
-//! is outside the product crates, the root workspace and the architecture gate scope. The
-//! declarations below are the only `unsafe` code in the prototype; every wrapper is a safe
-//! function that checks the Win32 return value and reports `GetLastError`.
+//! does not expose. The product forbids `unsafe` (AGENTS.md invariant 8); the owner
+//! authorized these minimal, hand-written declarations for this dev-only directory, which
+//! is outside the product crates, the root workspace and the architecture gate scope
+//! (octog/octog#67, comment 8248475018). The declarations below are the only `unsafe`
+//! code in the prototype; every wrapper is a safe function that checks the Win32 return
+//! value and reports `GetLastError`.
 #![allow(unsafe_code)]
 #![allow(clippy::missing_safety_doc)]
 

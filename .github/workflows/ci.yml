@@ -280,10 +280,8 @@ jobs:
   # Windows process identity prototype (Issue #67). It is a proof of concept outside the
   # product workspace, and this job records what the candidate mechanisms do on a
   # GitHub-hosted Windows runner. It changes no product behaviour. The commands are the
-  # prototype's own; they are recorded in
-  # docs/rfcs/0000-windows-process-identity-and-stop-confirmation.en.md and in the
-  # prototype README. The #67 contract forbids editing AGENTS.md, so they are not listed
-  # there; this is stated in the PR body.
+  # prototype's own and are registered in AGENTS.md "Acceptance commands"; the design
+  # text is docs/rfcs/<NNNN>-windows-process-identity-and-stop-confirmation.en.md.
   windows-process-identity:
     name: windows process identity prototype
     runs-on: windows-latest

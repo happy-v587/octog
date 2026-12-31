@@ -76,7 +76,7 @@ The prototype has no authority to release locks, tickets, worktrees or dispatch 
 
 # The prototype
 
-The prototype lives in `prototypes/windows-process-identity/`. It is written in Rust, has no dependencies, and carries its own `Cargo.toml` with an empty `[workspace]` table. It is not placed in a product crate or under the root `tests/` directory: test targets under `tests/` belong to the root product package octog, while the prototype has to call Win32 APIs that the product does not expose (`CreateJobObjectW`, `AssignProcessToJobObject`, `QueryInformationJobObject`, `CreateToolhelp32Snapshot`, `GetProcessTimes`), which is only possible through hand-written `unsafe extern "system"` declarations. The product crates declare `#![forbid(unsafe_code)]`, and invariant 8 says "this repository forbids unsafe". Keeping the prototype outside the product and the workspace leaves the mainline, the dependency allowlist, the phase value and the root `Cargo.lock` untouched. The prototype does not add `windows-sys` or any other crate.
+The prototype lives in `prototypes/windows-process-identity/`. It is written in Rust, has no dependencies, and carries its own `Cargo.toml` with an empty `[workspace]` table. It is not placed in a product crate or under the root `tests/` directory: test targets under `tests/` belong to the root product package octog, while the prototype has to call Win32 APIs that the product does not expose (`CreateJobObjectW`, `AssignProcessToJobObject`, `QueryInformationJobObject`, `CreateToolhelp32Snapshot`, `GetProcessTimes`), which is only possible through hand-written `unsafe extern "system"` declarations. The product crates declare `#![forbid(unsafe_code)]`, and invariant 8 says "this repository forbids unsafe". Keeping the prototype outside the product and the workspace leaves the mainline, the dependency allowlist, the phase value and the root `Cargo.lock` untouched. The prototype does not add `windows-sys` or any other crate. Invariant 8 reads "this repository forbids unsafe", which conflicts with the contract's reading that covers product crates; the owner's follow-up decision on octog/octog#67 (comment 8248475018) authorizes minimal, hand-written Win32 `unsafe` declarations inside this dev-only directory, while product crates, `#![forbid(unsafe_code)]`, invariant 8 and the dependency allowlist stay unchanged.
 
 The prototype binary runs each of its roles as a subcommand of itself: `worker`, `child`, `grandchild`, `node` for a deep tree, `job-holder` which holds a job handle, `crash-subject` which exits without cleanup, and `resume` which starts from a record file alone. Roles communicate through files in one scenario directory, receive a cleared environment, and live for at most sixty seconds each. The supervisor terminates only PIDs it recorded from ready files or from the parent-chain enumeration, and it opens a handle before terminating. It never terminates a process by name.
 
@@ -127,13 +127,13 @@ Every row below is NOT_RUN for the same reason: it waits for push authorization 
 
 The contract authorizes one new Windows job under `.github/workflows`. The job `windows-process-identity` is appended at the end of the existing `ci.yml`, uses `runs-on: windows-latest`, and runs automatically on `pull_request` without manual dispatch. It reuses the checkout, pinned toolchain and cache steps of the existing jobs. Its steps are: check out; verify that the prototype directory exists (a missing directory fails the job); install 1.95.0 with rustfmt and clippy; restore the cache; run `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings` in the prototype directory; run `cargo run --locked --quiet -- run --evidence evidence-run.txt`; run the two `red --mutant` commands; print the evidence files to the log and upload them as the artifact `windows-process-identity-evidence`. It changes no existing job.
 
-`.github/workflows/AGENTS.md` says that CI automates only commands recorded in AGENTS.md, and the contract forbids changing AGENTS.md. Where the two conflict, this task follows the contract: the job runs the prototype's own commands, those commands are recorded in this RFC and in `prototypes/windows-process-identity/README.md`, and the PR body states this. Whether to record the commands in AGENTS.md is left to the maintainer.
+`.github/workflows/AGENTS.md` says that CI automates only commands recorded in AGENTS.md, and the v1 contract forbade changing AGENTS.md. In the same follow-up decision the owner authorized one registration in the "Acceptance commands" section of the root `AGENTS.md` that names the prototype's commands and the `windows-process-identity` job, the same way #66 registered `real-binary-e2e`. Apart from that registration AGENTS.md is unchanged, and `.github/workflows/AGENTS.md` needs no synchronized edit.
 
 The environment is a GitHub-hosted Windows runner (Windows Server), not Windows 11. The contract's Environment field names Windows 11 and PowerShell; no row of evidence in this draft depends on Windows 11, and the prototype does not call Win32 through PowerShell scripts. If a scenario later needs Windows 11, that row must say so.
 
 # Drawbacks
 
-- The prototype contains `unsafe`, which conflicts with the wording "this repository forbids unsafe" even though it sits outside the product crates. Whether this placement is acceptable needs a human decision.
+- The prototype contains `unsafe`, which conflicts with the wording "this repository forbids unsafe". The owner authorized it outside the product crates, but the text of invariant 8 is unchanged, so a reader needs the registration in AGENTS.md to see this one exception.
 - One Windows CI job is added; every PR builds and runs the prototype and uses runner time.
 - The results hold only on the Windows version that ran them. The hosted runner's version follows GitHub's updates, so runs at different times may land on different Windows Server versions.
 - The red baseline shows that the prototype's own assertions can be broken, not anything about product code.
@@ -154,14 +154,13 @@ The environment is a GitHub-hosted Windows runner (Windows Server), not Windows 
 
 # Unresolved questions
 
-- **Whether `unsafe` in the prototype is allowed.** Invariant 8 reads "this repository forbids unsafe", while the contract reads the prohibition as covering product crates. Whether the prototype may be committed in its current form needs the maintainer's decision.
-- **How to handle the conflict between the CI rule and "do not change AGENTS.md".** This draft follows the contract and says so in the PR body; whether to record the commands is the maintainer's decision.
+- Whether `unsafe` in the prototype is allowed, and how to handle the conflict between the CI rule and "do not change AGENTS.md": both were answered by the owner's follow-up decision on octog/octog#67 (comment 8248475018); see "The prototype" and "The Windows job".
 - **How mismatch maps.** It is definite evidence that the record is stale, not that nothing can be decided. Whether to fold it into unknown or to keep it separate needs to be decided together with the Phase 23 reconciliation semantics.
 - **Whether to open a follow-up change that revises invariant 8 and the dependency allowlist.** This draft does not answer it.
 - **A job can be reopened after a supervisor restart when a second holder exists.** Whether that is an acceptable deployment shape is not answered here.
 
 # Future possibilities
 
-- If the maintainer allows a prototype with `unsafe` outside the product crates into the repository, stop confirmation on Windows can get its own RFC based on the measured results of this draft.
+- Now that the `unsafe` prototype outside the product crates is authorized to live in the repository, stop confirmation on Windows can get its own RFC based on the measured results of this draft; whether to pursue it is the maintainer's call.
 - If a Job Object enters production, the job's naming, ownership and handling after a restart must be defined together with its link to Phase 23 crash reconciliation.
 - If an identity source from sub-clause one is used in production, the record format needs to carry the creation time and the comparison must be enforced after every supervisor restart.
