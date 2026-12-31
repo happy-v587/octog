@@ -105,7 +105,7 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 
 # 实测结果
 
-环境：GitHub 托管的 Windows runner（Windows Server，`windows-latest`），工具链 1.95.0，PR 的 `windows-process-identity` 作业。下表取自 head `14fa269` 的第 4 次 Windows 运行（[作业日志](https://github.com/octog/octog/actions/runs/52934636357/job/163885624505)，步骤 `Run the prototype scenarios`，产物 `windows-process-identity-evidence`）。该次运行 126 条断言中 124 条通过、2 条失败，失败都在 `a10-deep-tree-job`，见“观察结果”。前三次运行的数据不作为结果：第 1 次驱动进程提前结束，第 2 次和第 3 次受到原型脚手架缺陷影响，脚手架修正后重新测量。
+环境：GitHub 托管的 Windows runner（Windows Server，`windows-latest`），工具链 1.95.0，PR 的 `windows-process-identity` 作业。下表取自 head `14fa269` 的第 4 次 Windows 运行（[作业日志](https://github.com/octog/octog/actions/runs/52934636357/job/163885624505)，步骤 `Run the prototype scenarios`，产物 `windows-process-identity-evidence`）。该次运行 126 条断言中 124 条通过、2 条失败，失败都在 `a10-deep-tree-job`，见“观察结果”。同一原型代码在 head `ebece1c` 的第 5 次运行（[作业日志](https://github.com/octog/octog/actions/runs/52936093395/job/163890512829)）中 126 条断言全部通过，两条红色基线也已执行并通过。两次运行的差别只在 `a10-deep-tree-job`：它的结果取决于树根的 PID 是否恰好被复用，下表对受影响的行同时写出两次运行的结果。前三次运行的数据不作为结果：第 1 次驱动进程提前结束，第 2 次和第 3 次受到原型脚手架缺陷影响，脚手架修正后重新测量。
 
 | 矩阵行 | 结果 | 用例、命令与断言 | 证据位置 |
 | --- | --- | --- | --- |
@@ -115,10 +115,10 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 | A-04 | PASS | breakaway 尝试在未设 `BREAKAWAY_OK` 的 Job 上被拒（创建子进程失败，错误 5），设了之后子进程逃逸，结果 unknown(breakaway)。Job 创建失败为 job-creation-failed(3)，关联失败为 job-assign-failed(6)，结束失败为 terminate-failed(错误 5)，四种原因互不相同；每次失败后树都被报告为仍在运行，应急回收后无残留 | `RESULT row=A-04`，`ASSERT PASS scenario=a04-reasons-distinct errors.four-distinct` |
 | A-05 | PASS | 交付提交后 `git status --porcelain=v2` 只剩仓库原有的未跟踪文件；CI 的 `architecture` 作业通过；`src/**`、`crates/**`、`tools/archcheck/**`、根 manifest 与锁文件、规格均无改动 | CI `architecture` 作业；PR 正文的仓库侧证据 |
 | A-06 | N/A | 没有新增配置项 | — |
-| A-07 | NOT_RUN | 场景 `a07-pid-reuse` 通过：创建时间比较为 mismatch，仅用 PID 判定为 proven，重启后的 supervisor 读到 mismatch。红色基线 `red --mutant pid-only-identity` 与 `red --mutant assume-stopped` 尚未执行：作业在 `run` 步骤因 A-10 的断言失败而以非零退出，后续步骤不再运行 | `RESULT row=A-07`；作业日志中缺少 `Run the red baselines` 步骤 |
+| A-07 | PASS | 场景 `a07-pid-reuse`：创建时间比较为 mismatch，仅用 PID 判定为 proven，重启后的 supervisor 读到 mismatch。红色基线在第 5 次运行执行：`red --mutant pid-only-identity` 的副本在 `identity.creation-time-not-proven-on-pid-reuse` 和 `identity.resumed-not-proven-on-pid-reuse` 上失败，未修改的二进制通过，副本已删除；`red --mutant assume-stopped` 的副本在 `stop.unknown-when-descendant-escaped` 上失败，未修改的二进制通过，副本已删除。第 4 次运行中红色基线因 `run` 步骤非零退出而未执行 | `RESULT row=A-07`；第 5 次运行步骤 `Run the red baselines of the prototype` |
 | A-08 | PASS | 产品 manifest、根 `Cargo.lock`、工具链与 workspace 无改动；`cargo metadata` 只列出 `octog`、`octog-supervisor`、`octog-archcheck`、`octog-eval` | PR 正文的仓库侧证据 |
 | A-09 | PASS | 重启后：创建时间 proven，命名对象 held，句柄来源 unknown(no-record)；worker 退出后状态为 exited(0)。supervisor 崩溃且无第二个持有者：`KILL_ON_JOB_CLOSE` 触发，树全部结束，重启后无法再打开 Job（err(2)）。有第二个持有者（等待 Job 的时限 10 秒，实际打开）：崩溃 500 ms 后树仍存活，重启后的 supervisor 按创建时间认出原 worker，按名字打开 Job 并结束其中 3 个进程，无残留。句柄关闭：`KILL_ON_JOB_CLOSE` 触发。停止中取消：unknown(cancelled)，2 ms，不作任何停止声明。宽限期到期：unknown(grace-expired)，1000 ms | `RESULT row=A-09`，`NOTE row=A-09 ... holder-wait-ms`，`ASSERT PASS scenario=a09-*` |
-| A-10 | FAIL | 深度 3、每层 3 个分支，共 40 个进程。枚举：proven，17 ms，触及 40 个 pid。`taskkill`：proven，465 ms，触及 40 个 pid。Job：unknown(breakaway(pid=700))，宽限期 30 秒到期；按父子关系遍历触及 169 个 pid，其中 132 个记录在 Job 成员列表之外，129 个创建时间早于树根。`stop.proven` 与 `stop.within-upper-bound` 两条断言失败，见“观察结果” | `RESULT row=A-10`，`NOTE row=A-10 scenario=a10-deep-tree-job outside-job=...` |
+| A-10 | PASS（第 5 次运行）；FAIL（第 4 次运行） | 深度 3、每层 3 个分支，共 40 个进程。第 5 次运行：Job 为 proven，30 ms，触及 40 个 pid；126 条断言全部通过。第 4 次运行：枚举 proven，17 ms，触及 40 个 pid；`taskkill` proven，465 ms，触及 40 个 pid；Job 为 unknown(breakaway(pid=700))，宽限期 30 秒到期；按父子关系遍历触及 169 个 pid，其中 132 个记录在 Job 成员列表之外，129 个创建时间早于树根。`stop.proven` 与 `stop.within-upper-bound` 两条断言失败，见“观察结果” | `RESULT row=A-10`，`NOTE row=A-10 scenario=a10-deep-tree-job outside-job=...` |
 | A-11 | N/A | 没有写入路径 | — |
 | A-12 | N/A | 没有触及授权面 | — |
 | 非 Windows 平台 | N/A | 原型只调用 Win32 接口；在 macOS 与 Linux 上二进制打印 `NOT_RUN` 后退出 | — |
@@ -126,6 +126,8 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 ## 观察结果
 
 **按父子关系遍历会把树外进程误认为后代。** 在 `a10-deep-tree-job` 里，40 个进程的树按父 PID 求闭包时得到 169 个进程。诊断记录（每个 Job 外进程的映像名、创建时间、状态，以及树根的创建时间）显示：记录到的 132 个 Job 外进程全部不是原型进程，映像名包括 `svchost.exe`、`csrss.exe`、`cargo.exe`、`pwsh.exe`、`Runner.Worker.exe` 和驱动进程自身；它们的创建时间都早于这棵树的根进程。原因是根进程的 PID 恰好与某个早已退出的进程的 PID 相同，而那个进程留下的子进程仍把这个数字记作父 PID；闭包从这一个进程出发，又把它真正的后代全部拉了进来。Job 成员列表本身不受影响：第 2 次运行里同一测量在 17 秒内确认 40 个进程。原型按现有规则把这个结果记为 unknown(breakaway)，因为从 Job 的角度看，一个父链能到达根进程却不在 Job 里的进程，与真正 breakaway 出去的进程无法区分。
+
+同一测量在第 5 次运行里触及 40 个 pid 并在 30 ms 内确认停止，所以这个边界只在树根恰好复用了一个旧 PID 时触发，并不是每次都会出现。
 
 这是按父子链判定进程树的一个边界，正是子句一（进程身份）要解决的问题：一个数字 PID 不能说明进程属于哪棵树。`taskkill /T` 使用同一种父子关系，因此有同样的边界；本 RFC 没有测量 `taskkill` 在这种情况下的行为。后续改进（本 RFC 不实现）：遍历时读取每个进程的创建时间，排除创建时间早于根进程的进程。
 
