@@ -105,23 +105,33 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 
 # 实测结果
 
-以下各行均为 NOT_RUN，原因相同：等待推送授权后由 PR 的 Windows 作业运行。作业运行后，本表按证据文件逐行填写，未执行或只看退出码的行不得记 PASS。
+环境：GitHub 托管的 Windows runner（Windows Server，`windows-latest`），工具链 1.95.0，PR 的 `windows-process-identity` 作业。下表取自 head `14fa269` 的第 4 次 Windows 运行（[作业日志](https://github.com/octog/octog/actions/runs/52934636357/job/163885624505)，步骤 `Run the prototype scenarios`，产物 `windows-process-identity-evidence`）。该次运行 126 条断言中 124 条通过、2 条失败，失败都在 `a10-deep-tree-job`，见“观察结果”。前三次运行的数据不作为结果：第 1 次驱动进程提前结束，第 2 次和第 3 次受到原型脚手架缺陷影响，脚手架修正后重新测量。
 
-| 矩阵行 | 状态 | 原因 |
-| --- | --- | --- |
-| A-01 | NOT_RUN | 等待推送授权后由 PR 的 Windows 作业运行 |
-| A-02 | NOT_RUN | 等待推送授权后由 PR 的 Windows 作业运行 |
-| A-03 | NOT_RUN | 等待推送授权后由 PR 的 Windows 作业运行 |
-| A-04 | NOT_RUN | 等待推送授权后由 PR 的 Windows 作业运行 |
-| A-05 | NOT_RUN | 交付提交后在本地（macOS）运行仓库侧检查，结果记入 PR 正文 |
-| A-06 | N/A | 没有新增配置项 |
-| A-07 | NOT_RUN | 等待推送授权后由 PR 的 Windows 作业运行 |
-| A-08 | NOT_RUN | 交付提交后在本地（macOS）核对 manifest、锁文件、工具链与 workspace，结果记入 PR 正文 |
-| A-09 | NOT_RUN | 等待推送授权后由 PR 的 Windows 作业运行 |
-| A-10 | NOT_RUN | 等待推送授权后由 PR 的 Windows 作业运行 |
-| A-11 | N/A | 没有写入路径 |
-| A-12 | N/A | 没有触及授权面 |
-| 非 Windows 平台 | N/A | 原型只调用 Win32 接口；在 macOS 与 Linux 上二进制打印 `NOT_RUN` 后退出 |
+| 矩阵行 | 结果 | 用例、命令与断言 | 证据位置 |
+| --- | --- | --- | --- |
+| A-01 | PASS | `run --scenario a01-tree-stop`：Job、枚举、`taskkill` 三种机制下 `identity.handle-proven`、`identity.creation-time-proven`、`identity.named-object-held`、`stop.proven`、`stop.confirmed-three`、`stop.no-survivor` 全部通过。停止耗时 17 ms、13 ms、419 ms | 作业日志 `RESULT row=A-01`、`ASSERT PASS scenario=a01-*` |
+| A-02 | PASS | `a02-child-exits-first`：Job 为 proven（16 ms，Job 列表含孤儿孙进程）；枚举与 `taskkill` 为 unknown(enumeration-incomplete)，孤儿孙进程随后由应急回收结束。`a02-exited-handle-open`：句柄与按 PID 的创建时间都证实是原进程，状态 exited(0)；停止为 unknown(root-exited-before-enumeration) 或 unknown(terminate-failed)。宽限期边界：`a02-grace-boundary-exited` 实测为 unknown(grace-expired)，`a02-grace-boundary-alive` 为 unknown(grace-expired)，`a02-grace-before-boundary-real` 为 proven（302 ms），`a02-grace-past-boundary-real` 为 unknown(grace-expired)（504 ms）。合同要求每种情况结果确定：四个边界场景都给出了确定结果 | `RESULT row=A-02`，`ASSERT PASS scenario=a02-*` |
+| A-03 | PASS | `a03-no-child`：proven。`a03-no-handle`：句柄来源为 unknown(no-record)，按 PID 的创建时间为 proven，停止为 proven。`a03-grace-unset`：proven。`a03-grace-zero`：unknown(grace-expired)。均无 panic，应急回收后无残留 | `RESULT row=A-03`，`ASSERT PASS scenario=a03-*` |
+| A-04 | PASS | breakaway 尝试在未设 `BREAKAWAY_OK` 的 Job 上被拒（创建子进程失败，错误 5），设了之后子进程逃逸，结果 unknown(breakaway)。Job 创建失败为 job-creation-failed(3)，关联失败为 job-assign-failed(6)，结束失败为 terminate-failed(错误 5)，四种原因互不相同；每次失败后树都被报告为仍在运行，应急回收后无残留 | `RESULT row=A-04`，`ASSERT PASS scenario=a04-reasons-distinct errors.four-distinct` |
+| A-05 | PASS | 交付提交后 `git status --porcelain=v2` 只剩仓库原有的未跟踪文件；CI 的 `architecture` 作业通过；`src/**`、`crates/**`、`tools/archcheck/**`、根 manifest 与锁文件、规格均无改动 | CI `architecture` 作业；PR 正文的仓库侧证据 |
+| A-06 | N/A | 没有新增配置项 | — |
+| A-07 | NOT_RUN | 场景 `a07-pid-reuse` 通过：创建时间比较为 mismatch，仅用 PID 判定为 proven，重启后的 supervisor 读到 mismatch。红色基线 `red --mutant pid-only-identity` 与 `red --mutant assume-stopped` 尚未执行：作业在 `run` 步骤因 A-10 的断言失败而以非零退出，后续步骤不再运行 | `RESULT row=A-07`；作业日志中缺少 `Run the red baselines` 步骤 |
+| A-08 | PASS | 产品 manifest、根 `Cargo.lock`、工具链与 workspace 无改动；`cargo metadata` 只列出 `octog`、`octog-supervisor`、`octog-archcheck`、`octog-eval` | PR 正文的仓库侧证据 |
+| A-09 | PASS | 重启后：创建时间 proven，命名对象 held，句柄来源 unknown(no-record)；worker 退出后状态为 exited(0)。supervisor 崩溃且无第二个持有者：`KILL_ON_JOB_CLOSE` 触发，树全部结束，重启后无法再打开 Job（err(2)）。有第二个持有者（等待 Job 的时限 10 秒，实际打开）：崩溃 500 ms 后树仍存活，重启后的 supervisor 按创建时间认出原 worker，按名字打开 Job 并结束其中 3 个进程，无残留。句柄关闭：`KILL_ON_JOB_CLOSE` 触发。停止中取消：unknown(cancelled)，2 ms，不作任何停止声明。宽限期到期：unknown(grace-expired)，1000 ms | `RESULT row=A-09`，`NOTE row=A-09 ... holder-wait-ms`，`ASSERT PASS scenario=a09-*` |
+| A-10 | FAIL | 深度 3、每层 3 个分支，共 40 个进程。枚举：proven，17 ms，触及 40 个 pid。`taskkill`：proven，465 ms，触及 40 个 pid。Job：unknown(breakaway(pid=700))，宽限期 30 秒到期；按父子关系遍历触及 169 个 pid，其中 132 个记录在 Job 成员列表之外，129 个创建时间早于树根。`stop.proven` 与 `stop.within-upper-bound` 两条断言失败，见“观察结果” | `RESULT row=A-10`，`NOTE row=A-10 scenario=a10-deep-tree-job outside-job=...` |
+| A-11 | N/A | 没有写入路径 | — |
+| A-12 | N/A | 没有触及授权面 | — |
+| 非 Windows 平台 | N/A | 原型只调用 Win32 接口；在 macOS 与 Linux 上二进制打印 `NOT_RUN` 后退出 | — |
+
+## 观察结果
+
+**按父子关系遍历会把树外进程误认为后代。** 在 `a10-deep-tree-job` 里，40 个进程的树按父 PID 求闭包时得到 169 个进程。诊断记录（每个 Job 外进程的映像名、创建时间、状态，以及树根的创建时间）显示：记录到的 132 个 Job 外进程全部不是原型进程，映像名包括 `svchost.exe`、`csrss.exe`、`cargo.exe`、`pwsh.exe`、`Runner.Worker.exe` 和驱动进程自身；它们的创建时间都早于这棵树的根进程。原因是根进程的 PID 恰好与某个早已退出的进程的 PID 相同，而那个进程留下的子进程仍把这个数字记作父 PID；闭包从这一个进程出发，又把它真正的后代全部拉了进来。Job 成员列表本身不受影响：第 2 次运行里同一测量在 17 秒内确认 40 个进程。原型按现有规则把这个结果记为 unknown(breakaway)，因为从 Job 的角度看，一个父链能到达根进程却不在 Job 里的进程，与真正 breakaway 出去的进程无法区分。
+
+这是按父子链判定进程树的一个边界，正是子句一（进程身份）要解决的问题：一个数字 PID 不能说明进程属于哪棵树。`taskkill /T` 使用同一种父子关系，因此有同样的边界；本 RFC 没有测量 `taskkill` 在这种情况下的行为。后续改进（本 RFC 不实现）：遍历时读取每个进程的创建时间，排除创建时间早于根进程的进程。
+
+**`TerminateJobObject` 返回时进程不一定已经退出。** `a02-grace-boundary-exited` 在边界上的首次观测里 worker 仍然存活，结果为 unknown(grace-expired)。合同要求该场景结果确定，实测结果是确定的；是否需要单独一次确认观测留给后续决定。
+
+**应急回收的范围过大。** 原型的应急回收会结束父子遍历找到的每一个 PID，而不只是它记录过的 PID。在第 4 次运行的 `a10-deep-tree-job` 里，这意味着它尝试打开并结束上述树外进程。这次运行只发生在一次性的托管 runner 上，没有影响其他机器，但这是一个必须修正的脚手架缺陷：应急回收应当只作用于记录过的 PID。在该修正之前，不建议在本机运行原型。
 
 # Windows 运行作业
 

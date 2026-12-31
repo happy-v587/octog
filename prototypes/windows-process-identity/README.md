@@ -67,3 +67,16 @@ checking that the process still runs. It never terminates processes by name.
 A green run shows the recorded behaviour on the machine that ran it. It does not show
 that any mechanism is safe for production, and it does not justify a change to invariant 8,
 the dependency allowlist or the phase value.
+
+## Results and known limitations
+
+The measured results are recorded in the RFC. On the fourth Windows run (head `14fa269`,
+[job log](https://github.com/octog/octog/actions/runs/52934636357/job/163885624505)) 124 of
+126 assertions passed. Two limitations of the prototype follow from that run:
+
+- A parent-chain walk from a root whose PID was used before by another process pulls in
+  processes outside the tree (`a10-deep-tree-job`: 169 pids for a 40-process tree). The
+  `outside-job` diagnostic lines record their image names and creation times. The stop
+  result stays `unknown(breakaway)` under the existing rules.
+- The emergency reclaim terminates every PID that walk finds, not only recorded PIDs. Do
+  not run the prototype on a local machine until the reclaim is limited to recorded PIDs.

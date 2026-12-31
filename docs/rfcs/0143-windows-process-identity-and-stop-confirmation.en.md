@@ -105,23 +105,33 @@ The grace boundary convention: within one observation, liveness is evaluated bef
 
 # Measured results
 
-Every row below is NOT_RUN for the same reason: it waits for push authorization and will then be run by the PR's Windows job. Once that job has run, this table is filled in row by row from the evidence files; a row that was not executed, or that only looked at an exit code, must not be recorded as PASS.
+Environment: GitHub-hosted Windows runner (Windows Server, `windows-latest`), toolchain 1.95.0, the PR's `windows-process-identity` job. The table below is taken from the fourth Windows run, on head `14fa269` ([job log](https://github.com/octog/octog/actions/runs/52934636357/job/163885624505), step `Run the prototype scenarios`, artifact `windows-process-identity-evidence`). In that run 124 of 126 assertions passed and 2 failed, both in `a10-deep-tree-job`; see "Observations". The first three runs are not used as results: the driver ended early in the first, and the second and third were affected by prototype harness defects and were measured again after the harness was fixed.
 
-| Matrix row | Status | Reason |
-| --- | --- | --- |
-| A-01 | NOT_RUN | Waiting for push authorization; to be run by the PR's Windows job |
-| A-02 | NOT_RUN | Waiting for push authorization; to be run by the PR's Windows job |
-| A-03 | NOT_RUN | Waiting for push authorization; to be run by the PR's Windows job |
-| A-04 | NOT_RUN | Waiting for push authorization; to be run by the PR's Windows job |
-| A-05 | NOT_RUN | Repository-side checks run locally (macOS) after the delivery commit; the result goes into the PR body |
-| A-06 | N/A | No configuration is added |
-| A-07 | NOT_RUN | Waiting for push authorization; to be run by the PR's Windows job |
-| A-08 | NOT_RUN | Manifests, lockfile, toolchain and workspace are checked locally (macOS) after the delivery commit; the result goes into the PR body |
-| A-09 | NOT_RUN | Waiting for push authorization; to be run by the PR's Windows job |
-| A-10 | NOT_RUN | Waiting for push authorization; to be run by the PR's Windows job |
-| A-11 | N/A | There is no write path |
-| A-12 | N/A | No authorization surface is touched |
-| Non-Windows platforms | N/A | The prototype calls Win32 APIs only; on macOS and Linux the binary prints `NOT_RUN` and exits |
+| Matrix row | Status | Cases, commands and assertions | Evidence location |
+| --- | --- | --- | --- |
+| A-01 | PASS | `run --scenario a01-tree-stop`: with the job, the enumeration and `taskkill`, `identity.handle-proven`, `identity.creation-time-proven`, `identity.named-object-held`, `stop.proven`, `stop.confirmed-three` and `stop.no-survivor` all pass. Stop time 17 ms, 13 ms and 419 ms | Job log `RESULT row=A-01`, `ASSERT PASS scenario=a01-*` |
+| A-02 | PASS | `a02-child-exits-first`: proven with the job (16 ms, the job list contains the orphaned grandchild); unknown(enumeration-incomplete) with the enumeration and with `taskkill`, after which the emergency reclaim ends the orphan. `a02-exited-handle-open`: the handle and the creation time read by PID both prove the original process, state exited(0); the stop is unknown(root-exited-before-enumeration) or unknown(terminate-failed). Grace boundary: `a02-grace-boundary-exited` is observed as unknown(grace-expired), `a02-grace-boundary-alive` as unknown(grace-expired), `a02-grace-before-boundary-real` as proven (302 ms) and `a02-grace-past-boundary-real` as unknown(grace-expired) (504 ms). The contract asks for a defined result in each case: all four boundary scenarios give one | `RESULT row=A-02`, `ASSERT PASS scenario=a02-*` |
+| A-03 | PASS | `a03-no-child`: proven. `a03-no-handle`: the handle source is unknown(no-record), the creation time by PID is proven, the stop is proven. `a03-grace-unset`: proven. `a03-grace-zero`: unknown(grace-expired). No panic in any case; nothing left after the emergency reclaim | `RESULT row=A-03`, `ASSERT PASS scenario=a03-*` |
+| A-04 | PASS | A breakaway attempt is denied by a job without `BREAKAWAY_OK` (child creation fails with error 5); with the flag the child escapes and the result is unknown(breakaway). Job creation failure is job-creation-failed(3), association failure is job-assign-failed(6), termination failure is terminate-failed(error 5): four distinct reasons. After each failure the tree is reported as still running and the emergency reclaim leaves nothing | `RESULT row=A-04`, `ASSERT PASS scenario=a04-reasons-distinct errors.four-distinct` |
+| A-05 | PASS | After the delivery commits `git status --porcelain=v2` shows only a pre-existing untracked file; the CI `architecture` job passes; no change under `src/**`, `crates/**`, `tools/archcheck/**`, the root manifest and lockfile, or the spec | CI `architecture` job; repository-side evidence in the PR body |
+| A-06 | N/A | No configuration is added | — |
+| A-07 | NOT_RUN | The scenario `a07-pid-reuse` passes: the creation-time comparison is a mismatch, the PID-only judgment is proven, and the resumed supervisor reads a mismatch. The red baselines `red --mutant pid-only-identity` and `red --mutant assume-stopped` have not executed: the job's `run` step exits non-zero because of the A-10 assertions, so later steps do not run | `RESULT row=A-07`; the job log has no `Run the red baselines` step |
+| A-08 | PASS | No change to product manifests, the root `Cargo.lock`, the toolchain or the workspace; `cargo metadata` lists only `octog`, `octog-supervisor`, `octog-archcheck` and `octog-eval` | Repository-side evidence in the PR body |
+| A-09 | PASS | After a restart: creation time proven, named object held, handle source unknown(no-record); after the worker exits, state exited(0). Supervisor crash without a second holder: `KILL_ON_JOB_CLOSE` fires, the whole tree ends, and the restarted supervisor cannot reopen the job (err(2)). With a second holder (10 s wait for the job, which it opened): the tree is still alive 500 ms after the crash, the restarted supervisor recognises the original worker by creation time, opens the job by name and terminates its 3 processes, leaving nothing. Handle close: `KILL_ON_JOB_CLOSE` fires. Cancellation during stop: unknown(cancelled) in 2 ms with no stop claim. Grace expiry: unknown(grace-expired) at 1000 ms | `RESULT row=A-09`, `NOTE row=A-09 ... holder-wait-ms`, `ASSERT PASS scenario=a09-*` |
+| A-10 | FAIL | Depth 3 with 3 branches per level, 40 processes. Enumeration: proven in 17 ms, 40 pids touched. `taskkill`: proven in 465 ms, 40 pids touched. Job: unknown(breakaway(pid=700)) when the 30 s grace ends; the parent-chain walk touched 169 pids, 132 of which are recorded outside the job list and 129 of those were created before the root. `stop.proven` and `stop.within-upper-bound` fail; see "Observations" | `RESULT row=A-10`, `NOTE row=A-10 scenario=a10-deep-tree-job outside-job=...` |
+| A-11 | N/A | There is no write path | — |
+| A-12 | N/A | No authorization surface is touched | — |
+| Non-Windows platforms | N/A | The prototype calls Win32 APIs only; on macOS and Linux the binary prints `NOT_RUN` and exits | — |
+
+## Observations
+
+**A parent-chain walk mistakes processes outside the tree for descendants.** In `a10-deep-tree-job` the closure over parent PIDs for a 40-process tree returned 169 processes. The diagnostic record (image name, creation time and state of every process outside the job list, plus the root's creation time) shows that all 132 recorded processes outside the job are not prototype processes; their image names include `svchost.exe`, `csrss.exe`, `cargo.exe`, `pwsh.exe`, `Runner.Worker.exe` and the driver itself, and all were created before the root of this tree. The root's PID happened to equal the PID of a process that had exited long before, and a child that process left behind still records that number as its parent PID. From that one process the closure pulled in its real descendants as well. The job list itself is not affected: in the second run the same measurement confirmed 40 processes within 17 ms. The prototype records the result as unknown(breakaway) under the existing rules, because from the job's point of view a process whose parent chain reaches the root but which is not in the job cannot be told apart from a real breakaway.
+
+This is a boundary of deciding a process tree by parent chain, and it is exactly what sub-clause one (process identity) is about: a numeric PID does not say which tree a process belongs to. `taskkill /T` uses the same parent relationship and therefore has the same boundary; this RFC did not measure how `taskkill` behaves in that situation. A follow-up improvement, not implemented here: read each process's creation time during the walk and exclude processes created before the root.
+
+**`TerminateJobObject` returns before the processes have necessarily exited.** In `a02-grace-boundary-exited` the worker was still alive at the first observation on the boundary, and the result is unknown(grace-expired). The contract asks for a defined result in that scenario, and the observed result is defined; whether a separate confirmation observation is needed is left for a later decision.
+
+**The emergency reclaim reaches too far.** The prototype's emergency reclaim terminates every PID the parent-chain walk finds, not only the PIDs it recorded. In the fourth run's `a10-deep-tree-job` that means it tried to open and terminate the processes outside the tree described above. That run took place only on a disposable hosted runner and affected no other machine, but it is a harness defect that must be fixed: the reclaim must act on recorded PIDs only. Until that fix exists, the prototype should not be run on a local machine.
 
 # The Windows job
 
