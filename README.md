@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pic/octog-dark.svg">
-    <img src="docs/assets/pic/octog-light.svg" alt="octog" width="340">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pic/octog-github-horizontal-dark.svg">
+    <img src="docs/assets/pic/octog-github-horizontal.svg" alt="octog" width="340">
   </picture>
 </p>
 
