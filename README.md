@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pic/octog-dark.svg">
+    <img src="docs/assets/pic/octog-light.svg" alt="octog" width="340">
+  </picture>
+</p>
+
 <div align="center">
 
 # octog
