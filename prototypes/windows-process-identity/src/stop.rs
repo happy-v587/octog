@@ -165,6 +165,9 @@ pub struct StopDetail {
     pub root_exited_before_enumeration: bool,
     pub root_state_before_enumeration: String,
     pub elapsed_ms: u128,
+    /// Diagnostic lines, one per process the parent-chain walk found that is not in the
+    /// job list. They record what the process is; they change no decision.
+    pub outside_job: Vec<String>,
 }
 
 /// Processes whose parent chain reaches `root`, from one snapshot of the process table.
@@ -174,8 +177,9 @@ pub fn descendants(root_pid: u32) -> Result<BTreeSet<u32>, u32> {
     let mut changed = true;
     while changed {
         changed = false;
-        for (pid, parent) in &table {
-            if found.contains(parent) && found.insert(*pid) {
+        for process in &table {
+            let (pid, parent) = (process.pid, process.parent_pid);
+            if found.contains(&parent) && found.insert(pid) {
                 changed = true;
             }
         }
@@ -232,6 +236,31 @@ pub fn stop_tree(input: &StopInput<'_>) -> (StopOutcome, StopDetail) {
         }
     }
     detail.enumerated = enumerated.unwrap_or_default();
+    if let Some(Ok(_)) = &input.job {
+        let table = win::process_table().unwrap_or_default();
+        let root_creation = input.creation.get(&input.root_pid).copied();
+        let mut seen = BTreeSet::new();
+        for pid in detail.enumerated.iter().chain(input.expected.iter()) {
+            if job_list.contains(pid) || !seen.insert(*pid) {
+                continue;
+            }
+            let image = table
+                .iter()
+                .find(|p| p.pid == *pid)
+                .map_or("?".to_string(), |p| p.image.clone());
+            let created = win::open_process(*pid, win::PROCESS_QUERY_LIMITED_INFORMATION)
+                .ok()
+                .and_then(|process| win::creation_time(process.raw()).ok());
+            let before_root = match (created, root_creation) {
+                (Some(created), Some(root)) => Some(created < root),
+                _ => None,
+            };
+            detail.outside_job.push(format!(
+                "pid={pid} image={image} creation={created:?} root-creation={root_creation:?} created-before-root={before_root:?} state={}",
+                crate::identity::process_state(*pid).label()
+            ));
+        }
+    }
 
     let issue = || -> Result<(), StopReason> {
         match input.mechanism {

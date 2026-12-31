@@ -358,8 +358,15 @@ pub mod windows {
             .ok_or_else(last_error)
     }
 
-    /// Every visible process as `(pid, parent pid)`.
-    pub fn process_table() -> Result<Vec<(u32, u32)>, u32> {
+    /// One process of the toolhelp snapshot.
+    pub struct ProcessInfo {
+        pub pid: u32,
+        pub parent_pid: u32,
+        pub image: String,
+    }
+
+    /// Every visible process with its parent pid and image name.
+    pub fn process_table() -> Result<Vec<ProcessInfo>, u32> {
         let snapshot =
             unsafe { OwnedHandle::from_raw(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)) }
                 .ok_or_else(last_error)?;
@@ -367,7 +374,16 @@ pub mod windows {
         let mut entry = ProcessEntry32W::new();
         let mut more = unsafe { Process32FirstW(snapshot.raw(), &mut entry) };
         while more != 0 {
-            table.push((entry.pid, entry.parent_pid));
+            let len = entry
+                .exe
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.exe.len());
+            table.push(ProcessInfo {
+                pid: entry.pid,
+                parent_pid: entry.parent_pid,
+                image: String::from_utf16_lossy(&entry.exe[..len]),
+            });
             entry.size = size_of::<ProcessEntry32W>() as u32;
             more = unsafe { Process32NextW(snapshot.raw(), &mut entry) };
         }

@@ -170,6 +170,9 @@ fn a01_tree_stop(h: &mut Harness, ev: &mut Evidence) {
             "job-list",
             &detail.job_list.len().to_string(),
         );
+        for line in &detail.outside_job {
+            ev.note("A-01", &scenario, "outside-job", line);
+        }
         ev.assert(
             &scenario,
             "stop.proven",
@@ -230,6 +233,9 @@ fn a02_child_exits_first(h: &mut Harness, ev: &mut Evidence) {
             "job-list",
             &detail.job_list.len().to_string(),
         );
+        for line in &detail.outside_job {
+            ev.note("A-01", &scenario, "outside-job", line);
+        }
         if mechanism == Mechanism::Job {
             ev.assert(
                 &scenario,
@@ -668,6 +674,9 @@ fn a04_breakaway_allowed(h: &mut Harness, ev: &mut Evidence) {
         "job-list",
         &format!("{:?}", detail.job_list),
     );
+    for line in &detail.outside_job {
+        ev.note("A-04", scenario, "outside-job", line);
+    }
     ev.assert(
         scenario,
         "stop.unknown-when-descendant-escaped",
@@ -1479,6 +1488,9 @@ fn a10_deep_tree(h: &mut Harness, ev: &mut Evidence) {
             "handles-or-pids-touched",
             &detail.enumerated.len().to_string(),
         );
+        for line in &detail.outside_job {
+            ev.note("A-10", &scenario, "outside-job", line);
+        }
         ev.assert(
             &scenario,
             "stop.proven",
