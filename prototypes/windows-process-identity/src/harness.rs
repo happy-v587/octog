@@ -109,7 +109,24 @@ impl Harness {
 
     /// Starts a worker tree without waiting for it. Call `wait_tree_ready` afterwards; a
     /// tree started with `wait_for_assign` first needs `assigned.flag` from the supervisor.
+    /// Removes the per-tree files of an earlier tree so that a new tree is never
+    // observed through the ready files or stop flags of the one before it.
+    pub fn reset_tree_files(&self) {
+        for name in ["worker.ready", "child.pid", "grandchild.pid"] {
+            let _ = std::fs::remove_file(self.path(name));
+        }
+        for tag in ["worker", "child", "grandchild", "node"] {
+            let _ = std::fs::remove_file(self.path(&format!("stop.{tag}.flag")));
+        }
+        if let Ok(entries) = std::fs::read_dir(self.path("pids")) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     pub fn spawn_tree(&mut self, options: &TreeOptions) -> Result<Tree, String> {
+        self.reset_tree_files();
         let dir = self.dir.to_str().unwrap_or_default().to_string();
         let lifetime = |value: Option<u64>| {
             value.map_or(roles::DEFAULT_LIFETIME_MS.to_string(), |v| v.to_string())

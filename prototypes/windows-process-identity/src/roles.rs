@@ -266,7 +266,9 @@ pub fn node(dir: &Path, exe: &Path, args: &[String]) -> i32 {
 /// Opens a named job and holds the handle so that the job outlives its creator.
 pub fn job_holder(dir: &Path, args: &[String]) -> i32 {
     let nonce = opt(args, "--nonce").unwrap_or("").to_string();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // The holder waits a bounded time for the job to appear; the budget is recorded.
+    let wait_ms = number(args, "--wait-ms", 10_000);
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
     let job = loop {
         if let Ok(job) = win::open_job(
             &job_name(&nonce),
@@ -281,7 +283,7 @@ pub fn job_holder(dir: &Path, args: &[String]) -> i32 {
     };
     write(
         &dir.join("holder.ready"),
-        &format!("opened={}\n", job.is_some() as u8),
+        &format!("opened={}\nwaited-ms={wait_ms}\n", job.is_some() as u8),
     );
     let stop = dir.join("holder.stop");
     let deadline = Instant::now() + Duration::from_secs(DEFAULT_LIFETIME_MS);

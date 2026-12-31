@@ -870,7 +870,7 @@ fn a07_pid_reuse(h: &mut Harness, ev: &mut Evidence) {
     let reused = IdentityRecord {
         pid: decoy_pid,
         creation: record.creation,
-        event: None,
+        event: record.event.clone(),
     };
     let by_creation = identity::check_creation_time(&reused);
     let by_pid = identity::check_pid_only(&reused);
@@ -1069,13 +1069,8 @@ fn a09_crash_with_holder(h: &mut Harness, ev: &mut Evidence) {
 fn crash_scenario(h: &mut Harness, ev: &mut Evidence, scenario: &str, with_holder: bool) {
     let dir = h.dir.to_str().unwrap_or_default().to_string();
     let nonce = h.nonce.clone();
-    let mut holder = None;
-    if with_holder {
-        holder = h.spawn(&["job-holder", &dir, "--nonce", &nonce]).ok();
-        let opened = h.wait_for("holder.ready", Duration::from_secs(15))
-            && h.kv("holder.ready").get("opened").is_some_and(|v| v == "1");
-        ev.assert(scenario, "holder.opened-job", opened, "");
-    }
+    // The subject creates the job, so it starts first; a holder can only open the job
+    // after the subject exists. The holder's own wait for the job is bounded and recorded.
     let mut subject = match h.spawn(&["crash-subject", &dir, "--nonce", &nonce]) {
         Ok(subject) => subject,
         Err(_) => {
@@ -1085,6 +1080,50 @@ fn crash_scenario(h: &mut Harness, ev: &mut Evidence, scenario: &str, with_holde
     };
     let ready = h.wait_for("subject.ready", Duration::from_secs(45));
     ev.assert(scenario, "subject.ready", ready, "");
+    let mut holder = None;
+    if with_holder {
+        const HOLDER_WAIT_MS: u64 = 10_000;
+        holder = h
+            .spawn(&[
+                "job-holder",
+                &dir,
+                "--nonce",
+                &nonce,
+                "--wait-ms",
+                &HOLDER_WAIT_MS.to_string(),
+            ])
+            .ok();
+        h.wait_for(
+            "holder.ready",
+            Duration::from_millis(HOLDER_WAIT_MS + 5_000),
+        );
+        let status = h.kv("holder.ready");
+        let opened = status.get("opened").is_some_and(|v| v == "1");
+        ev.note(
+            "A-09",
+            scenario,
+            "holder-wait-ms",
+            &HOLDER_WAIT_MS.to_string(),
+        );
+        ev.note(
+            "A-09",
+            scenario,
+            "holder-status",
+            &format!(
+                "opened={:?} waited-ms={:?}",
+                status.get("opened"),
+                status.get("waited-ms")
+            ),
+        );
+        ev.assert(
+            scenario,
+            "holder.opened-job",
+            opened,
+            status
+                .get("opened")
+                .map_or("no holder.ready", String::as_str),
+        );
+    }
     let info = h.kv("subject.ready");
     let number = |key: &str| info.get(key).and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut expected = BTreeSet::new();
@@ -1379,6 +1418,9 @@ fn a10_deep_tree(h: &mut Harness, ev: &mut Evidence) {
     const COUNT: usize = 40;
     for mechanism in [Mechanism::Job, Mechanism::Enumerate, Mechanism::Taskkill] {
         let scenario = format!("a10-deep-tree-{}", mechanism.name());
+        // Each measurement gets its own tree; the previous tree's pid files must not
+        // be counted as part of it.
+        h.reset_tree_files();
         let dir = h.dir.to_str().unwrap_or_default().to_string();
         let mut args = vec![
             "node".to_string(),
