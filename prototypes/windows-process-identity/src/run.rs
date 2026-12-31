@@ -746,9 +746,11 @@ fn failed_job_scenario(
 
 fn a04_job_create_failed(h: &mut Harness, ev: &mut Evidence) {
     let scenario = "a04-job-create-failed";
-    // An event with the job's name makes CreateJobObjectW fail for a real reason. The
-    // call fails before any assignment, so the current process is never put in a job.
-    let job = h.create_job(0, Some(&h.job_name()), win::current_process());
+    // A name whose parent directory does not exist makes CreateJobObjectW fail for a
+    // real reason. The process handle is null, so even if the call unexpectedly
+    // succeeded nothing could be assigned, least of all this process.
+    let missing = format!("Local\\octog-poc-missing-{}\\job", h.nonce);
+    let job = h.create_job(0, Some(&missing), std::ptr::null_mut());
     failed_job_scenario(h, ev, scenario, job);
 }
 
@@ -1481,7 +1483,7 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("unknown scenario(s): {}", unknown.join(", "));
         return 2;
     }
-    let mut ev = Evidence::default();
+    let mut ev = Evidence::open(evidence_path.as_deref());
     for key in ["RUNNER_OS", "RUNNER_NAME", "OS"] {
         if let Ok(value) = std::env::var(key) {
             ev.header(key, &value);
@@ -1496,6 +1498,6 @@ pub fn run(args: &[String]) -> i32 {
         scenario(&mut harness, &mut ev);
         drop(harness);
     }
-    ev.print(evidence_path.as_deref());
+    ev.finish();
     if ev.failed == 0 { 0 } else { 1 }
 }
