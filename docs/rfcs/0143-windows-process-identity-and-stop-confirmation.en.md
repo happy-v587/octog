@@ -46,7 +46,7 @@ Stop mechanisms for sub-clause two, each measured on its own:
 | Mechanism | Action | Enumeration source | Known boundary |
 | --- | --- | --- | --- |
 | Job Object with `KILL_ON_JOB_CLOSE` | `TerminateJobObject`, or closing the last handle | `QueryInformationJobObject(JobObjectBasicProcessIdList)` | A child created with `CREATE_BREAKAWAY_FROM_JOB` is not in the job; the job exists only while the process that created it still holds a handle |
-| Enumerate by parent relationship, terminate one by one | One process-table snapshot, closure over parent PIDs from the root PID, then `OpenProcess` and `TerminateProcess` for each PID | Process-table snapshot | The snapshot is one point in time; processes spawned afterwards are not in it. PID reuse pulls unrelated processes into the closure |
+| Enumerate by parent relationship, terminate one by one | Walk one process snapshot, prune branches predating the root, then terminate recorded processes through identity-checked handles | Process-table snapshot | Later spawns are absent. Unreadable creation times can leave unrelated processes in the walk |
 | The existing `taskkill /T /F` | Starts `taskkill.exe /PID <pid> /T /F` | Walked by `taskkill` itself | When the root has already exited, `taskkill` cannot find the PID and does not touch orphaned descendants |
 
 The prototype also has a `request-only` control that issues no termination at all. It exists to trigger grace expiry and cancellation deterministically. It is not a candidate mechanism.
@@ -109,6 +109,36 @@ The grace boundary convention: within one observation, liveness is evaluated bef
 
 # Measured results
 
+## After the creation-time filter
+
+The [Windows run on `f6c262e`](https://github.com/octog/octog/actions/runs/53140796069/job/164557873048)
+on Windows Server 2025 (build 26100) passed 126/126 assertions. Both A-07 red controls
+passed 3/3, including the checks for removal of the disposable copies. A-10 confirmed
+40 processes in 15 ms with the Job, 17 ms with enumeration and 399 ms with `taskkill`.
+All three walks touched 40 PIDs and retained 40. The run observed no stale branch.
+A-04 still reported the escaping child as `unknown(breakaway)`.
+
+Three portable tests (`cargo test --locked` in the prototype directory) passed on macOS.
+They cover an older branch with a younger child, missing and equal timestamps, and
+`OpenProcess` errors. These are deterministic inputs. The Windows run measured real
+processes. See the [PR body](https://github.com/octog/octog/pull/143) for the three
+Windows attempts on the final documentation commit, their job links and the A-01 to
+A-12 matrix.
+
+## Windows runs before the creation-time filter
+
+The documentation commit [`9bbf495`](https://github.com/octog/octog/actions/runs/52947881675/job/163929913213)
+passed 126/126 and both red controls (3/3 each). Commit `124854d` added the raw `walked`
+diagnostics. Its Windows attempts [1](https://github.com/octog/octog/actions/runs/52949905411/job/163936707336),
+[2](https://github.com/octog/octog/actions/runs/52949905411/job/163941964970) and
+[4](https://github.com/octog/octog/actions/runs/52949905411/job/163978755748) passed 126/126
+and both controls. [Attempt 3](https://github.com/octog/octog/actions/runs/52949905411/job/163943974489)
+passed 124/126. A-10 enumeration waited 30,000 ms for four unrecorded PIDs (5956, 6688,
+7268, 7380). Both stop assertions failed and the red step did not run. That log did not
+record creation times for those four PIDs.
+
+### Earlier measurements on `af12df3` and `64eb37a`
+
 Environment: GitHub-hosted Windows runner (`windows-latest`), toolchain 1.95.0, the PR's `windows-process-identity` job. The results come from five runs of the frozen prototype code: head `af12df3`, and the documentation-only commit `64eb37a` on top of it, which changes no prototype code. Three of the five runs passed every assertion and two did not. All five are listed here and none is left out.
 
 | Run | Head | Job log | Assertions | Red baselines | `a10-deep-tree`, three mechanisms |
@@ -123,7 +153,7 @@ Runs 1 to 3 agree on the outcome of all 66 `RESULT` lines; their evidence files 
 
 Each evidence file starts with `ENV` lines that bind it to its run. The five runs record the same `CI=true`, `OS_PRODUCT=Microsoft Windows Server 2025 Datacenter`, `OS_VERSION=10.0.26100`, `OS_BUILD=26100` and `POWERSHELL_VERSION=5.1.26100.34029`. `BINARY_SHA256` is `12dec6e5dac1a49448e1694c93d70834412320c685bdf8d0baf921332109d9f4` in run 1, `5251883be2474750cef4fd8630e8551fc53d3379230c14282657d11a620bbdf8` in run 2, `3baead94c3776522d8528ee661dc816e71c6b27031e25c73b1f53b58d4fbfc61` in run 3, `2a1660e25a4799337c083972f7a52e2675a9f240b2e211c7efff072d6d8cd9a4` in run 4 and `cc4044b8ee989cbd49b285b43c0bf67768987bf68d94aca8b54813d8c926d2ff` in run 5. Each run builds its own binary on a fresh runner, so the hash identifies the binary of that run and is not expected to repeat. The timings in the table below are those of run 1; runs 2 and 3 give the same outcomes, and their timings differ by less than 100 ms, with one exception that follows from the varying label: `a02-exited-handle-open-enumerate` takes about 3 s when the result is unknown(terminate-failed) and 13 ms when it is unknown(root-exited-before-enumeration).
 
-Earlier runs are history, not results of the frozen code. The fourth run (head `14fa269`, [job log](https://github.com/octog/octog/actions/runs/52934636357/job/163885624505), 124 of 126, both failures in `a10-deep-tree-job`) and the fifth run (head `ebece1c`, [job log](https://github.com/octog/octog/actions/runs/52936093395/job/163890512829), 126 of 126) were measured before the safety fix `7014d76`, which changed `run.rs` and `stop.rs` so that the prototype terminates only processes it started and recorded (see "Observations"). The fourth run is kept only because it is the only record of a parent-chain walk reaching processes outside the tree. The run on `7014d76` ([job log](https://github.com/octog/octog/actions/runs/52939656809/job/163902391733), 126 of 126, both red baselines passed) was the first on the fixed code; `af12df3` adds only the `ENV` lines to that code and leaves every judgment rule and assertion unchanged. Because the first three runs on that code passed and the next two did not, the five are reported together above and the three passing runs are not presented as the result on their own. The first three runs are not used as results: the driver ended early in the first, and the second and third were affected by prototype harness defects and were measured again after the harness was fixed.
+Earlier runs are history, not results of the frozen code. The fourth run (head `14fa269`, [job log](https://github.com/octog/octog/actions/runs/52934636357/job/163885624505), 124 of 126, both failures in `a10-deep-tree-job`) and the fifth run (head `ebece1c`, [job log](https://github.com/octog/octog/actions/runs/52936093395/job/163890512829), 126 of 126) were measured before the safety fix `7014d76`, which changed `run.rs` and `stop.rs` so that the prototype terminates only processes it started and recorded (see "Observations"). The fourth run records the first observed parent walk reaching processes outside the tree. The run on `7014d76` ([job log](https://github.com/octog/octog/actions/runs/52939656809/job/163902391733), 126 of 126, both red baselines passed) was the first on the fixed code; `af12df3` adds only the `ENV` lines to that code and leaves every judgment rule and assertion unchanged. Because the first three runs on that code passed and the next two did not, the five are reported together above and the three passing runs are not presented as the result on their own. The first three runs are not used as results: the driver ended early in the first, and the second and third were affected by prototype harness defects and were measured again after the harness was fixed.
 
 | Matrix row | Status | Cases, commands and assertions | Evidence location |
 | --- | --- | --- | --- |
@@ -143,13 +173,21 @@ Earlier runs are history, not results of the frozen code. The fourth run (head `
 
 ## Observations
 
-**A parent-chain walk mistakes processes outside the tree for descendants.** In `a10-deep-tree-job` the closure over parent PIDs for a 40-process tree returned 169 processes. The diagnostic record (image name, creation time and state of every process outside the job list, plus the root's creation time) shows that all 132 recorded processes outside the job are not prototype processes; their image names include `svchost.exe`, `csrss.exe`, `cargo.exe`, `pwsh.exe`, `Runner.Worker.exe` and the driver itself, and all were created before the root of this tree. The root's PID happened to equal the PID of a process that had exited long before, and a child that process left behind still records that number as its parent PID. From that one process the closure pulled in its real descendants as well. The job list itself is not affected: in the second run the same measurement confirmed 40 processes within 17 ms. The prototype records the result as unknown(breakaway) under the existing rules, because from the job's point of view a process whose parent chain reaches the root but which is not in the job cannot be told apart from a real breakaway.
+**A parent-chain walk mistakes processes outside the tree for descendants.** In `a10-deep-tree-job` the closure over parent PIDs for a 40-process tree returned 169 processes. The diagnostic record (image name, creation time and state of every process outside the job list, plus the root's creation time) shows that all 129 [A-10 processes recorded outside the job](https://github.com/octog/octog/actions/runs/52934636357/job/163885624505) are not prototype processes; their image names include `svchost.exe`, `csrss.exe`, `cargo.exe`, `pwsh.exe`, `Runner.Worker.exe` and the driver itself, and all were created before the root of this tree. The root's PID happened to equal the PID of a process that had exited long before, and a child that process left behind still records that number as its parent PID. From that one process the closure pulled in its real descendants as well. The job list itself is not affected: in the [second historical run](https://github.com/octog/octog/actions/runs/52931172364/job/163874100932) the same measurement confirmed 40 processes in 17 ms. That version recorded unknown(breakaway), because from the job's point of view a process whose parent chain reaches the root but which is not in the job cannot be told apart from a real breakaway.
 
 In the historical fifth run the same measurement touched 40 pids and confirmed the stop within 30 ms, and in runs 1 to 3 on the frozen code within 18 ms, 16 ms and 16 ms, so the boundary is hit only when the root of the tree happens to reuse a PID that was used before, not on every run.
 
 **The same boundary appeared in two of the five runs on the frozen code, once through `taskkill`.** Run 5 repeats the historical fourth run on the fixed code: the job mechanism's walk touched 41 pids and the process outside the job is `vctip.exe`, created before the root; the result is unknown(breakaway) under the existing rules. Run 4 is new: the `taskkill` mechanism's walk touched 41 pids, and after `taskkill /T /F` one process that is not among the 40 recorded processes was still alive when the grace period ended, so the prototype's confirmation returned unknown(grace-expired). The evidence does not say which process that was: the `taskkill` path records no image name or creation time for the processes its walk touches, and what `taskkill /T /F` itself ended in that run is not recorded. The earlier statement that this RFC did not measure `taskkill` in that situation therefore holds only for the command's own behaviour; the behaviour of the prototype's confirmation after `taskkill` is now measured and is `unknown`. Run 4 has no direct evidence because the `taskkill` path of that binary records nothing about the processes its walk touches. The prototype therefore now writes one `walked` NOTE line per PID the walk touches, before `taskkill` is started: the image name, the creation time, whether the process was created before the root of the tree (`created-before-root`) and whether the prototype started and recorded it (`recorded`). This is diagnostic output only; it changes no judgment rule and no assertion.
 
-This is a boundary of deciding a process tree by parent chain, and it is exactly what sub-clause one (process identity) is about: a numeric PID does not say which tree a process belongs to. `taskkill /T` uses the same parent relationship and therefore has the same boundary; this RFC does not record what the command itself ends when the boundary is hit, only the prototype's confirmation after it (see below). A follow-up improvement, not implemented here: read each process's creation time during the walk and exclude processes created before the root.
+A parent PID alone cannot establish membership in the current tree. These observations describe the prototype’s confirmation after `taskkill /T`. They do not establish which processes the command itself terminated.
+
+**Which processes count towards stop confirmation.** Since `f6c262e`, the prototype reads creation times with `GetProcessTimes` during the parent walk. A process created strictly before the recorded root cannot belong to this incarnation of the tree. Its whole branch stays in the raw walk for diagnostics, including children born after the root. Equal or unreadable times alone exclude nothing. The filtered walk feeds all three mechanisms. The root, expected PIDs and Job members still enter confirmation independently, so a real breakaway or missing descendant can still block proof.
+
+A-10 reports the raw count in `handles-or-pids-touched` and the filtered count in `enumerated`. The `outside-job`, `not-owned` and `walked` lines retain evidence of excluded branches. The filter cannot constrain the separate walk performed by `taskkill /T /F`. A-10 still requires a proven stop in under 30 seconds for each mechanism.
+
+**When a process cannot be opened.** For a nonzero worker PID with fixed access flags, the prototype treats `OpenProcess` error 87 (`ERROR_INVALID_PARAMETER`) as `Gone`. PID zero is special. It and all other open failures, including error 5 (`ERROR_ACCESS_DENIED`), give `Unopenable` and count as potentially alive. An unreadable creation time cannot prove that a PID has changed hands. These rules apply to stop confirmation. The identity check still returns `unknown` when it cannot open the process.
+
+The Win32 references for [OpenProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess) and [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes) were checked on 2027-01-01. The missing-PID interpretation of error 87 is specific to this probe. The A-09 crash case without a second holder observed `gone(87)` after the tree stopped.
 
 **`TerminateJobObject` returns before the processes have necessarily exited.** In `a02-grace-boundary-exited` the worker was still alive at the first observation on the boundary, and the result is unknown(grace-expired). The contract asks for a defined result in that scenario, and the observed result is defined; whether a separate confirmation observation is needed is left for a later decision.
 

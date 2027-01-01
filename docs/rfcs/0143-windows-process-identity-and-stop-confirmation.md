@@ -46,7 +46,7 @@ octog 在 Windows 上尚无一处能确认一个存活 worker 已停止：AGENTS
 | 机制 | 动作 | 枚举来源 | 已知边界 |
 | --- | --- | --- | --- |
 | Job Object 加 `KILL_ON_JOB_CLOSE` | `TerminateJobObject`，或关闭最后一个句柄 | `QueryInformationJobObject(JobObjectBasicProcessIdList)` | 以 `CREATE_BREAKAWAY_FROM_JOB` 创建的子进程不在 Job 内；Job 只在创建它的进程仍持有句柄时存在 |
-| 按父子关系枚举后逐个结束 | 进程表快照，从根 PID 出发按父 PID 求闭包，再对每个 PID `OpenProcess` 后 `TerminateProcess` | 进程表快照 | 快照是一个时间点，之后派生的进程不在其中；PID 复用会把无关进程并入闭包 |
+| 按父子关系枚举后逐个结束 | 遍历一次进程表快照，排除早于根进程的分支，再通过核对身份的句柄结束已记录的进程 | 进程表快照 | 之后派生的进程不在快照中。读不到创建时间时，无关进程仍可能留在遍历结果中 |
 | 现有的 `taskkill /T /F` | 启动 `taskkill.exe /PID <pid> /T /F` | 由 `taskkill` 自己遍历 | 根进程已退出时 `taskkill` 找不到 PID，不会处理孤儿后代 |
 
 原型另有一个 `request-only` 控制：它不发出任何结束动作，只用来确定性地触发宽限期到期和取消。它不是候选机制。
@@ -109,6 +109,18 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 
 # 实测结果
 
+## 引入创建时间过滤之后
+
+[`f6c262e` 的 Windows 作业](https://github.com/octog/octog/actions/runs/53140796069/job/164557873048)在 Windows Server 2025（内部版本 26100）上通过 126/126 条断言。A-07 的两组反证各通过 3/3 条，包括删除临时副本的检查。A-10 确认 40 个进程停止，Job、枚举、`taskkill` 分别耗时 15、17、399 ms。三次遍历均触及 40 个 PID，过滤后均保留 40 个。此次未观察到早于根进程的分支。A-04 对逃离 Job 的子进程仍报告 `unknown(breakaway)`。
+
+在原型目录中执行 `cargo test --locked`，3 个跨平台测试在 macOS 上全部通过。测试使用确定的输入，覆盖旧分支下晚于根进程创建的子进程、创建时间缺失或相等以及 `OpenProcess` 出错。Windows 作业测量真实进程。[PR 正文](https://github.com/octog/octog/pull/143)单独记录最终文档提交的 3 次 Windows 运行、作业链接和 A-01 到 A-12 逐行结果。
+
+## 引入创建时间过滤之前的 Windows 运行
+
+仅更新文档的提交 [`9bbf495`](https://github.com/octog/octog/actions/runs/52947881675/job/163929913213) 通过 126/126 条断言，两组反证均通过（各 3/3）。`124854d` 增加了原始遍历的 `walked` 诊断。该提交的 Windows 作业[第 1 次](https://github.com/octog/octog/actions/runs/52949905411/job/163936707336)、[第 2 次](https://github.com/octog/octog/actions/runs/52949905411/job/163941964970)和[第 4 次](https://github.com/octog/octog/actions/runs/52949905411/job/163978755748)均通过 126/126 条断言和两组反证。[第 3 次](https://github.com/octog/octog/actions/runs/52949905411/job/163943974489)通过 124/126 条。A-10 的枚举机制等待 4 个未记录的 PID（5956、6688、7268、7380）达 30,000 ms，两条停止断言失败，反证步骤未执行。该日志没有记录这 4 个 PID 的创建时间。
+
+### 更早的 `af12df3` 与 `64eb37a` 测量
+
 环境：GitHub 托管的 Windows runner（`windows-latest`），工具链 1.95.0，PR 的 `windows-process-identity` 作业。结果取自冻结的原型代码的 5 次运行：head `af12df3`，以及其上只改文档、不改原型代码的提交 `64eb37a`。5 次运行中 3 次全部断言通过，2 次未全部通过。5 次全部列出，不作取舍。
 
 | 运行 | Head | 作业日志 | 断言 | 红色基线 | `a10-deep-tree` 的三种机制 |
@@ -123,7 +135,7 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 
 每个证据文件以 `ENV` 行开头，把它绑定到所在的那次运行。5 次运行记录的 `CI=true`、`OS_PRODUCT=Microsoft Windows Server 2025 Datacenter`、`OS_VERSION=10.0.26100`、`OS_BUILD=26100` 和 `POWERSHELL_VERSION=5.1.26100.34029` 相同。`BINARY_SHA256` 在第 1 次运行为 `12dec6e5dac1a49448e1694c93d70834412320c685bdf8d0baf921332109d9f4`，第 2 次为 `5251883be2474750cef4fd8630e8551fc53d3379230c14282657d11a620bbdf8`，第 3 次为 `3baead94c3776522d8528ee661dc816e71c6b27031e25c73b1f53b58d4fbfc61`，第 4 次为 `2a1660e25a4799337c083972f7a52e2675a9f240b2e211c7efff072d6d8cd9a4`，第 5 次为 `cc4044b8ee989cbd49b285b43c0bf67768987bf68d94aca8b54813d8c926d2ff`。每次运行都在新的 runner 上构建自己的二进制，所以这个哈希标识的是该次运行的二进制，不应期望它重复出现。下表中的耗时取自第 1 次运行；第 2、3 次运行结果相同，耗时相差不到 100 ms，唯一例外由上述变化的标签造成：`a02-exited-handle-open-enumerate` 在结果为 unknown(terminate-failed) 时约 3 秒，在结果为 unknown(root-exited-before-enumeration) 时为 13 ms。
 
-更早的运行只是历史记录，不是冻结代码的结果。第 4 次运行（head `14fa269`，[作业日志](https://github.com/octog/octog/actions/runs/52934636357/job/163885624505)，126 条中 124 条通过，两条失败都在 `a10-deep-tree-job`）和第 5 次运行（head `ebece1c`，[作业日志](https://github.com/octog/octog/actions/runs/52936093395/job/163890512829)，126 条全部通过）的测量早于安全修复 `7014d76`；该修复修改了 `run.rs` 和 `stop.rs`，使原型只结束自己启动并记录的进程，见“观察结果”。保留第 4 次运行，只是因为它是唯一一次记录到父子链遍历触及树外进程的运行。`7014d76` 上的运行（[作业日志](https://github.com/octog/octog/actions/runs/52939656809/job/163902391733)，126 条全部通过，两条红色基线通过）是修复后代码的第一次运行；`af12df3` 只在这份代码上增加了 `ENV` 行，没有改动任何判定规则和断言。由于这份代码上的前 3 次运行通过、后 2 次未通过，上面把 5 次运行一并报告，不单独把 3 次通过的运行当作结果。前三次运行的数据不作为结果：第 1 次驱动进程提前结束，第 2 次和第 3 次受到原型脚手架缺陷影响，脚手架修正后重新测量。
+更早的运行只是历史记录，不是冻结代码的结果。第 4 次运行（head `14fa269`，[作业日志](https://github.com/octog/octog/actions/runs/52934636357/job/163885624505)，126 条中 124 条通过，两条失败都在 `a10-deep-tree-job`）和第 5 次运行（head `ebece1c`，[作业日志](https://github.com/octog/octog/actions/runs/52936093395/job/163890512829)，126 条全部通过）的测量早于安全修复 `7014d76`；该修复修改了 `run.rs` 和 `stop.rs`，使原型只结束自己启动并记录的进程，见“观察结果”。第 4 次运行首次记录到父子链遍历触及树外进程。`7014d76` 上的运行（[作业日志](https://github.com/octog/octog/actions/runs/52939656809/job/163902391733)，126 条全部通过，两条红色基线通过）是修复后代码的第一次运行；`af12df3` 只在这份代码上增加了 `ENV` 行，没有改动任何判定规则和断言。由于这份代码上的前 3 次运行通过、后 2 次未通过，上面把 5 次运行一并报告，不单独把 3 次通过的运行当作结果。前三次运行的数据不作为结果：第 1 次驱动进程提前结束，第 2 次和第 3 次受到原型脚手架缺陷影响，脚手架修正后重新测量。
 
 | 矩阵行 | 结果 | 用例、命令与断言 | 证据位置 |
 | --- | --- | --- | --- |
@@ -143,13 +155,21 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 
 ## 观察结果
 
-**按父子关系遍历会把树外进程误认为后代。** 在 `a10-deep-tree-job` 里，40 个进程的树按父 PID 求闭包时得到 169 个进程。诊断记录（每个 Job 外进程的映像名、创建时间、状态，以及树根的创建时间）显示：记录到的 132 个 Job 外进程全部不是原型进程，映像名包括 `svchost.exe`、`csrss.exe`、`cargo.exe`、`pwsh.exe`、`Runner.Worker.exe` 和驱动进程自身；它们的创建时间都早于这棵树的根进程。原因是根进程的 PID 恰好与某个早已退出的进程的 PID 相同，而那个进程留下的子进程仍把这个数字记作父 PID；闭包从这一个进程出发，又把它真正的后代全部拉了进来。Job 成员列表本身不受影响：第 2 次运行里同一测量在 17 秒内确认 40 个进程。原型按现有规则把这个结果记为 unknown(breakaway)，因为从 Job 的角度看，一个父链能到达根进程却不在 Job 里的进程，与真正 breakaway 出去的进程无法区分。
+**按父子关系遍历会把树外进程误认为后代。** 在 `a10-deep-tree-job` 里，40 个进程的树按父 PID 求闭包时得到 169 个进程。诊断记录（每个 Job 外进程的映像名、创建时间、状态，以及树根的创建时间）显示：[A-10 记录到的 129 个 Job 外进程](https://github.com/octog/octog/actions/runs/52934636357/job/163885624505)全部不是原型进程，映像名包括 `svchost.exe`、`csrss.exe`、`cargo.exe`、`pwsh.exe`、`Runner.Worker.exe` 和驱动进程自身；它们的创建时间都早于这棵树的根进程。原因是根进程的 PID 恰好与某个早已退出的进程的 PID 相同，而那个进程留下的子进程仍把这个数字记作父 PID；闭包从这一个进程出发，又把它真正的后代全部拉了进来。Job 成员列表本身不受影响：[历史上的第 2 次运行](https://github.com/octog/octog/actions/runs/52931172364/job/163874100932)里同一测量用 17 ms 确认了 40 个进程。当时的原型把这个结果记为 unknown(breakaway)，因为从 Job 的角度看，一个父链能到达根进程却不在 Job 里的进程，与真正 breakaway 出去的进程无法区分。
 
 同一测量在历史上的第 5 次运行里触及 40 个 pid 并在 30 ms 内确认停止，在冻结代码上的第 1 至 3 次运行里分别为 18 ms、16 ms 和 16 ms，所以这个边界只在树根恰好复用了一个旧 PID 时触发，并不是每次都会出现。
 
 **冻结代码上的 5 次运行中有 2 次出现同一边界，其中 1 次经由 `taskkill`。** 第 5 次运行在修复后的代码上重复了历史上的第 4 次运行：Job 机制的遍历触及 41 个 pid，Job 之外的进程是 `vctip.exe`，创建时间早于树根；按现有规则结果为 unknown(breakaway)。第 4 次运行是新情况：`taskkill` 机制的遍历触及 41 个 pid，`taskkill /T /F` 执行后，有一个不在记录的 40 个进程之内的进程在宽限期结束时仍然存活，因此原型的确认返回 unknown(grace-expired)。证据没有说明那是哪个进程：`taskkill` 路径不记录其遍历触及的进程的映像名和创建时间，`taskkill /T /F` 在该次运行中实际结束了什么也没有记录。因此，本文前面说没有测量 `taskkill` 在这种情况下的行为，只对该命令自身成立；原型在 `taskkill` 之后的确认行为现已测得，结果为 `unknown`。第 4 次运行没有直接证据，因为该二进制的 `taskkill` 路径不记录其遍历触及的进程。因此原型现在在启动 `taskkill` 之前，为遍历触及的每个 pid 写一行 `walked` NOTE：映像名、创建时间、该进程是否早于树根创建（`created-before-root`），以及它是否是原型自己启动并记录的进程（`recorded`）。这只是诊断输出，不改变任何判定规则和断言。
 
-这是按父子链判定进程树的一个边界，正是子句一（进程身份）要解决的问题：一个数字 PID 不能说明进程属于哪棵树。`taskkill /T` 使用同一种父子关系，因此有同样的边界；本 RFC 不记录该命令在碰到这个边界时自身结束了什么，只记录原型在此之后的确认结果（见下文）。后续改进（本 RFC 不实现）：遍历时读取每个进程的创建时间，排除创建时间早于根进程的进程。
+仅凭父 PID 无法确定进程属于当前这棵树。上述观察记录了原型在 `taskkill /T` 执行后如何确认停止。它们无法证明该命令本身结束了哪些进程。
+
+**哪些进程需要确认停止。** 从 `f6c262e` 起，原型在遍历父链时用 `GetProcessTimes` 读取创建时间。若进程的创建时间严格早于记录的根进程，它就不属于这棵树。其整条分支仅保留在原始遍历记录中，包括根进程创建后才启动的子进程。时间相等或读不到时间本身都不足以排除进程。三种机制均用过滤后的父链判断停止。根进程、预期 PID 和 Job 成员仍独立纳入确认范围，因此真正逃离 Job 或漏枚举的后代仍可阻止停止确认。
+
+A-10 用 `handles-or-pids-touched` 记录原始遍历数量，用 `enumerated` 记录过滤后的数量。`outside-job`、`not-owned` 和 `walked` 行保留被排除分支的证据。过滤无法约束 `taskkill /T /F` 自己的遍历。A-10 仍要求三种机制各自确认停止，耗时严格小于 30 秒。
+
+**进程无法打开时如何判断。** 对于非零 worker PID，在访问参数固定的前提下，原型将 `OpenProcess` 错误 87（`ERROR_INVALID_PARAMETER`）视为 `Gone`。PID 为零时的这项错误和其他所有打开失败，包括错误 5（`ERROR_ACCESS_DENIED`），均返回 `Unopenable`，按可能仍存活处理。创建时间读取失败也不能证明 PID 已复用。此规则用于停止确认。身份检查在无法打开进程时仍返回 `unknown`。
+
+2027-01-01 核对了 Win32 的 [OpenProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess) 和 [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes) 文档。把错误 87 解释为 PID 不存在只适用于本原型的这项检查。A-09 在没有第二个句柄持有者的崩溃场景中，确认进程树停止后观察到 `gone(87)`。
 
 **`TerminateJobObject` 返回时进程不一定已经退出。** `a02-grace-boundary-exited` 在边界上的首次观测里 worker 仍然存活，结果为 unknown(grace-expired)。合同要求该场景结果确定，实测结果是确定的；是否需要单独一次确认观测留给后续决定。
 

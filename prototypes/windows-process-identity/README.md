@@ -89,6 +89,24 @@ image name, the creation time, whether the process was created before the root o
 (`created-before-root`), and whether the prototype started and recorded it (`recorded`). It
 is diagnostic output only: it changes no decision and no assertion.
 
+## Stop confirmation after PID reuse
+
+The prototype reads creation times during the parent walk. If a process predates the
+recorded root, its entire branch stays in diagnostics only, even if a child was born later.
+Equal or unavailable times alone exclude nothing. The root, expected PIDs and Job members
+are checked independently. A-10 still requires each mechanism to prove a stop in less than
+30 seconds. Compare `handles-or-pids-touched` (raw walk) with `enumerated` (filtered walk)
+and inspect `outside-job`, `not-owned` or `walked` for excluded branches. The filter applies
+to the prototype's confirmation. It cannot restrict the separate `taskkill /T /F` command.
+
+With fixed access flags, only `OpenProcess` error 87 on a nonzero worker PID maps to
+`Gone`. All other open failures, including access denied (5), map to `Unopenable` and count
+as potentially alive. PID zero is special. Failure to read a creation time cannot prove
+PID reuse.
+
+Run `cargo test --locked` here on any host to check the filter and open-error rules with
+deterministic inputs. Real process lifecycle measurements require Windows.
+
 ## How `a07-pid-reuse` constructs PID reuse
 
 The scenario does not wait for Windows to hand a freed PID number to a new process; that
@@ -126,7 +144,35 @@ A green run shows the recorded behaviour on the machine that ran it. It does not
 that any mechanism is safe for production, and it does not justify a change to invariant 8,
 the dependency allowlist or the phase value.
 
-## Results and known limitations
+## Results after the creation-time filter
+
+The [Windows run on `f6c262e`](https://github.com/octog/octog/actions/runs/53140796069/job/164557873048)
+on Windows Server 2025 (build 26100) passed 126/126 assertions. Both A-07 red controls
+passed 3/3, including the checks for removal of the disposable copies. A-10 confirmed
+40 processes in 15 ms with the Job, 17 ms with enumeration and 399 ms with `taskkill`.
+All three walks touched 40 PIDs and retained 40. The run observed no stale branch.
+A-04 still reported the escaping child as `unknown(breakaway)`.
+
+Three portable tests (`cargo test --locked` in the prototype directory) passed on macOS.
+They cover an older branch with a younger child, missing and equal timestamps, and
+`OpenProcess` errors. These are deterministic inputs. The Windows run measured real
+processes. See the [PR body](https://github.com/octog/octog/pull/143) for the three
+Windows attempts on the final documentation commit, their job links and the A-01 to
+A-12 matrix.
+
+## Windows runs before the creation-time filter
+
+The documentation commit [`9bbf495`](https://github.com/octog/octog/actions/runs/52947881675/job/163929913213)
+passed 126/126 and both red controls (3/3 each). Commit `124854d` added the raw `walked`
+diagnostics. Its Windows attempts [1](https://github.com/octog/octog/actions/runs/52949905411/job/163936707336),
+[2](https://github.com/octog/octog/actions/runs/52949905411/job/163941964970) and
+[4](https://github.com/octog/octog/actions/runs/52949905411/job/163978755748) passed 126/126
+and both controls. [Attempt 3](https://github.com/octog/octog/actions/runs/52949905411/job/163943974489)
+passed 124/126. A-10 enumeration waited 30,000 ms for four unrecorded PIDs (5956, 6688,
+7268, 7380). Both stop assertions failed and the red step did not run. That log did not
+record creation times for those four PIDs.
+
+### Earlier measurements on `af12df3` and `64eb37a`
 
 The measured results are recorded in the RFC. On the frozen prototype code (head `af12df3`
 and the documentation-only commit `64eb37a`) the `windows process identity prototype` job
@@ -141,8 +187,8 @@ of `a10-deep-tree` fails each, through a different mechanism: in run 4 the `task
 mechanism's parent-chain walk touches 41 pids and one process outside the 40 recorded ones
 is still alive when the grace period ends; in run 5 the job mechanism's walk touches 41
 pids and the process outside the job is `vctip.exe`, created before the root. The red
-baselines do not execute in a run whose `run` step exits non-zero. The `A-10` row is
-therefore not stable: it depends on which PID numbers the runner used before the run. One
+baselines do not execute in a run whose `run` step exits non-zero. On that code, A-10 depended
+on which PID numbers the runner had used before the run. One
 reason label also varies without changing the outcome (`a02-exited-handle-open-enumerate`).
 Each evidence file starts with the `ENV` lines described above, so a reader can tell which
 operating system, PowerShell version and binary produced it.
@@ -155,7 +201,7 @@ is kept as a historical record. Two limitations of the prototype follow from it:
 - A parent-chain walk from a root whose PID was used before by another process pulls in
   processes outside the tree (`a10-deep-tree-job`: 169 pids for a 40-process tree). The
   `outside-job` diagnostic lines record their image names and creation times. The stop
-  result stays `unknown(breakaway)` under the existing rules.
+  result was `unknown(breakaway)` before the creation-time filter.
 - Earlier runs let the emergency reclaim and the enumeration mechanism terminate every
   PID the walk found. They now terminate recorded processes only (creation time checked);
   the `taskkill /T /F` mechanism cannot be limited in the same way, see "Safety rule".
