@@ -12,6 +12,8 @@
 mod harness;
 #[cfg(windows)]
 mod identity;
+#[cfg(any(windows, test))]
+mod observation;
 #[cfg(windows)]
 mod red;
 #[cfg(windows)]

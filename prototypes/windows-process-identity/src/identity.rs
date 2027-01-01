@@ -9,6 +9,7 @@
 
 use std::fmt;
 
+use crate::observation::ProcessState;
 use crate::win::{self, Handle, PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,35 +135,10 @@ pub fn check_named_object(record: &IdentityRecord) -> Witness {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProcessState {
-    Running,
-    Exited(u32),
-    Gone(u32),
-    Unopenable(u32),
-}
-
-impl ProcessState {
-    pub fn label(&self) -> String {
-        match self {
-            Self::Running => "running".to_string(),
-            Self::Exited(code) => format!("exited({code})"),
-            Self::Gone(code) => format!("gone({code})"),
-            Self::Unopenable(code) => format!("unopenable({code})"),
-        }
-    }
-
-    /// A process that cannot be opened for a reason other than "no such process" may still
-    /// be alive, so it counts as running.
-    pub fn is_running(&self) -> bool {
-        matches!(self, Self::Running | Self::Unopenable(_))
-    }
-}
-
 pub fn process_state(pid: u32) -> ProcessState {
     let process = match win::open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) {
         Ok(process) => process,
-        Err(code) => return ProcessState::Gone(code),
+        Err(code) => return ProcessState::open_failed(pid, code),
     };
     match win::is_signaled(process.raw(), 0) {
         Ok(true) => ProcessState::Exited(win::exit_code(process.raw()).unwrap_or(u32::MAX)),

@@ -111,6 +111,7 @@ pub fn run(args: &[String]) -> i32 {
         "src/main.rs",
         "src/win.rs",
         "src/identity.rs",
+        "src/observation.rs",
         "src/stop.rs",
         "src/roles.rs",
         "src/harness.rs",

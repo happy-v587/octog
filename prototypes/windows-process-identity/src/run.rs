@@ -1510,6 +1510,12 @@ fn a10_deep_tree(h: &mut Harness, ev: &mut Evidence) {
             "A-10",
             &scenario,
             "handles-or-pids-touched",
+            &detail.touched.to_string(),
+        );
+        ev.note(
+            "A-10",
+            &scenario,
+            "enumerated",
             &detail.enumerated.len().to_string(),
         );
         for line in &detail.outside_job {

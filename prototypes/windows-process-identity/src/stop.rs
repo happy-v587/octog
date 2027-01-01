@@ -15,6 +15,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::identity::process_state;
+use crate::observation::descendants;
 use crate::win::{self, Handle, OwnedHandle, PROCESS_TERMINATE, SYNCHRONIZE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,6 +165,8 @@ pub struct StopInput<'a> {
 #[derive(Debug, Default)]
 pub struct StopDetail {
     pub enumerated: BTreeSet<u32>,
+    /// Raw walk size, including any branches excluded from stop confirmation.
+    pub touched: usize,
     pub job_list: Vec<u32>,
     pub root_exited_before_enumeration: bool,
     pub root_state_before_enumeration: String,
@@ -182,21 +185,9 @@ pub struct StopDetail {
     pub walked: Vec<String>,
 }
 
-/// Processes whose parent chain reaches `root`, from one snapshot of the process table.
-pub fn descendants(root_pid: u32) -> Result<BTreeSet<u32>, u32> {
-    let table = win::process_table()?;
-    let mut found = BTreeSet::from([root_pid]);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for process in &table {
-            let (pid, parent) = (process.pid, process.parent_pid);
-            if found.contains(&parent) && found.insert(pid) {
-                changed = true;
-            }
-        }
-    }
-    Ok(found)
+fn creation_time(pid: u32) -> Option<u64> {
+    let process = win::open_process(pid, win::PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    win::creation_time(process.raw()).ok()
 }
 
 /// Processes of `candidates` that are still the same processes as before the stop and run.
@@ -208,16 +199,10 @@ pub fn survivors(candidates: &BTreeSet<u32>, creation: &BTreeMap<u32, u64>) -> B
             if !process_state(pid).is_running() {
                 return false;
             }
-            match (
-                creation.get(&pid),
-                win::open_process(pid, win::PROCESS_QUERY_LIMITED_INFORMATION).ok(),
-            ) {
-                // A different creation time means the number now belongs to another process.
-                (Some(before), Some(handle)) => {
-                    win::creation_time(handle.raw()).is_ok_and(|now| now == *before)
-                }
-                _ => true,
-            }
+            // Only a successful read of a different time proves PID reuse.
+            creation
+                .get(&pid)
+                .is_none_or(|before| creation_time(pid).is_none_or(|now| now == *before))
         })
         .collect()
 }
@@ -234,73 +219,70 @@ pub fn stop_tree(input: &StopInput<'_>) -> (StopOutcome, StopDetail) {
         _ => Vec::new(),
     };
     detail.job_list = job_list.clone();
-    let enumerated = descendants(input.root_pid);
-    let enumeration_failed = enumerated.is_err() && input.mechanism != Mechanism::Job;
-    if let Err(code) = enumerated {
-        // The job list is a complete enumeration on its own; the other mechanisms have
-        // nothing to fall back on when the process table cannot be read.
-        if enumeration_failed {
+    let table = match win::process_table() {
+        Ok(table) => table,
+        // A job has an independent enumeration. Other mechanisms need the snapshot.
+        Err(_) if input.mechanism == Mechanism::Job => Vec::new(),
+        Err(code) => {
             detail.elapsed_ms = input.clock.elapsed_ms();
             return (
                 StopOutcome::Unknown(StopReason::EnumerationFailed(code)),
                 detail,
             );
         }
-    }
-    detail.enumerated = enumerated.unwrap_or_default();
-    if let Some(Ok(_)) = &input.job {
-        let table = win::process_table().unwrap_or_default();
-        let root_creation = input.creation.get(&input.root_pid).copied();
-        let mut seen = BTreeSet::new();
-        for pid in detail.enumerated.iter().chain(input.expected.iter()) {
-            if job_list.contains(pid) || !seen.insert(*pid) {
-                continue;
-            }
-            let image = table
-                .iter()
-                .find(|p| p.pid == *pid)
-                .map_or("?".to_string(), |p| p.image.clone());
-            let created = win::open_process(*pid, win::PROCESS_QUERY_LIMITED_INFORMATION)
-                .ok()
-                .and_then(|process| win::creation_time(process.raw()).ok());
-            let before_root = match (created, root_creation) {
-                (Some(created), Some(root)) => Some(created < root),
-                _ => None,
-            };
-            detail.outside_job.push(format!(
-                "pid={pid} image={image} creation={created:?} root-creation={root_creation:?} created-before-root={before_root:?} state={}",
-                crate::identity::process_state(*pid).label()
-            ));
+    };
+    let root_creation = input
+        .owned
+        .get(&input.root_pid)
+        .or_else(|| input.creation.get(&input.root_pid))
+        .copied();
+    let walk = descendants(
+        input.root_pid,
+        root_creation,
+        table.iter().map(|p| (p.pid, p.parent_pid)),
+        creation_time,
+    );
+    detail.touched = walk.touched.len();
+    detail.enumerated = walk.members;
+
+    // Keep the raw walk for diagnostics, including branches pruned from confirmation.
+    if matches!(input.job, Some(Ok(_))) || input.mechanism == Mechanism::Taskkill {
+        let mut observations = walk.touched;
+        for &pid in input.expected {
+            observations
+                .entry(pid)
+                .or_insert_with(|| creation_time(pid));
         }
-    }
-    if input.mechanism == Mechanism::Taskkill {
-        let table = win::process_table().unwrap_or_default();
-        let root_creation = input
-            .creation
-            .get(&input.root_pid)
-            .or_else(|| input.owned.get(&input.root_pid))
-            .copied();
-        let mut seen = BTreeSet::new();
-        for pid in detail.enumerated.iter().chain(input.expected.iter()) {
-            if !seen.insert(*pid) {
+        for (pid, created) in observations {
+            if input.mechanism == Mechanism::Job && job_list.contains(&pid) {
                 continue;
             }
             let image = table
                 .iter()
-                .find(|p| p.pid == *pid)
-                .map_or("?".to_string(), |p| p.image.clone());
-            let created = win::open_process(*pid, win::PROCESS_QUERY_LIMITED_INFORMATION)
-                .ok()
-                .and_then(|process| win::creation_time(process.raw()).ok());
-            let before_root = match (created, root_creation) {
-                (Some(created), Some(root)) => Some(created < root),
-                _ => None,
-            };
-            detail.walked.push(format!(
-                "pid={pid} image={image} creation={created:?} root-creation={root_creation:?} created-before-root={before_root:?} recorded={} state={}",
-                input.owned.contains_key(pid),
-                crate::identity::process_state(*pid).label()
-            ));
+                .find(|p| p.pid == pid)
+                .map_or("?", |p| &p.image);
+            let before_root = created.zip(root_creation).map(|(time, start)| time < start);
+            let info = format!(
+                "pid={pid} image={image} creation={created:?} root-creation={root_creation:?} created-before-root={before_root:?}"
+            );
+            let state = process_state(pid).label();
+            if input.mechanism == Mechanism::Taskkill {
+                detail.walked.push(format!(
+                    "{info} recorded={} state={state}",
+                    input.owned.contains_key(&pid),
+                ));
+            } else {
+                detail.outside_job.push(format!("{info} state={state}"));
+            }
+        }
+    } else if input.mechanism == Mechanism::Enumerate {
+        for (pid, created) in walk.touched {
+            if !detail.enumerated.contains(&pid) {
+                let recorded = input.owned.contains_key(&pid);
+                detail.not_owned.push(format!(
+                    "pid={pid} not-owned(pre-root-branch) creation={created:?} root-creation={root_creation:?} recorded={recorded}"
+                ));
+            }
         }
     }
 
