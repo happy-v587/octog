@@ -16,7 +16,7 @@ fn run(dir: &Path) -> Command {
         .env("HOME", dir)
         .env("USERPROFILE", dir)
         .env("OCTOG_DATA_DIR", dir.join("data"))
-        .env("OCTOG_SERVICE_BIND", "not-a-socket")
+        .env("OCTOG_SERVICE_BIND", "203.0.113.1:0")
         .current_dir(dir)
         .arg("run")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/polly"));
