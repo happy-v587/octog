@@ -266,7 +266,7 @@ fn answer(
                     "sessionId": params.get("sessionId").cloned().unwrap_or(Value::Null),
                     "update": {
                         "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": "done"}
+                        "content": {"type": "text", "text": prompt_reply(control)}
                     }
                 }
             }),
@@ -279,6 +279,14 @@ fn answer(
         })],
     };
     Some(responses)
+}
+
+/// The text of a prompt answer: `<control>/reply.txt` when the control directory provides
+/// one (a scripted verdict for the review acceptance rows, octog/octog#165), else `done`.
+fn prompt_reply(control: &Path) -> String {
+    std::fs::read_to_string(control.join("reply.txt"))
+        .map(|text| text.trim().to_string())
+        .unwrap_or_else(|_| "done".to_string())
 }
 
 /// Starts every stdio server of the `mcpServers` array of `session/new` and performs the
@@ -294,13 +302,16 @@ fn start_servers(control: &Path, servers: Option<&Value>) {
     let Some(servers) = servers.and_then(Value::as_array) else {
         return;
     };
-    for server in servers {
+    for (index, server) in servers.iter().enumerate() {
         let spec = ServerSpec::parse(server);
         let name = server.get("name").and_then(Value::as_str).unwrap_or("");
         let Some(spec) = spec else {
             relay_log(control, &format!("{name}: not a stdio server entry"));
             continue;
         };
+        // Only the first mounted server may make the scripted tool call (octog/octog#165
+        // T6-01): a session with several servers otherwise races for the script.
+        let scripted = index == 0;
         let mut command = Command::new(&spec.command);
         command
             .args(&spec.args)
@@ -314,7 +325,7 @@ fn start_servers(control: &Path, servers: Option<&Value>) {
                 record_pid(control, child.id());
                 let control = control.to_path_buf();
                 let name = name.to_owned();
-                std::thread::spawn(move || handshake(control, name, child));
+                std::thread::spawn(move || handshake(control, name, scripted, child));
             }
             Err(error) => relay_log(control, &format!("{name}: not started: {error}")),
         }
@@ -366,7 +377,7 @@ impl ServerSpec {
 ///
 /// The server's stdin stays open for the life of this process: a real bridge keeps its
 /// mounted servers running for the whole session. The thread ends when this process does.
-fn handshake(control: PathBuf, name: String, mut child: Child) {
+fn handshake(control: PathBuf, name: String, scripted: bool, mut child: Child) {
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return;
     };
@@ -412,10 +423,45 @@ fn handshake(control: PathBuf, name: String, mut child: Child) {
         (_, None) => format!("{name}: tools/list was not answered"),
     };
     relay_log(&control, &line);
+    // A scripted tool call (octog/octog#165 T6-01): when the control directory names one,
+    // this bridge calls it on the mounted server as a real bridge would, and records the
+    // answer. Only the first mounted server is allowed to make it.
+    if scripted
+        && let Some(call) = scripted_tool_call(&control)
+        && let Some(answer) = exchange(&mut stdin, &mut stdout, 3, "tools/call", call)
+    {
+        let _ = std::fs::write(control.join("tool-answer.json"), answer.to_string());
+    }
     // Hold the pipes open; the session ends with this process.
     loop {
         std::thread::sleep(Duration::from_secs(3600));
     }
+}
+
+/// The scripted tool call of a session: `<control>/tool-call.json` holds `{name, arguments}`.
+/// The script is claimed by an atomic rename, so exactly one reader ever consumes it: a
+/// second session (a child) or a concurrent handshake never repeats the call.
+fn scripted_tool_call(control: &Path) -> Option<Value> {
+    let path = control.join("tool-call.json");
+    let claimed = control.join("tool-call.consumed");
+    std::fs::rename(&path, &claimed).ok()?;
+    let path = claimed;
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let call: Value = match serde_json::from_str(&raw) {
+        Ok(call) => call,
+        Err(error) => {
+            relay_log(
+                control,
+                &format!("tool-call.json is not valid JSON: {error}"),
+            );
+            return None;
+        }
+    };
+    Some(json!({
+        "name": call.get("name")?.as_str()?,
+        "arguments": call.get("arguments").cloned().unwrap_or_else(|| json!({})),
+    }))
 }
 
 /// Sends one JSON-RPC request to the server and waits for the response with the same id.

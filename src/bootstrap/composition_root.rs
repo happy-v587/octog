@@ -1183,7 +1183,7 @@ pub async fn build_persistent_with_governance(
     ),
     crate::contracts::errors::StorageError,
 > {
-    build_persistent_with_registry(config, None, governance, None, None, None, None).await
+    build_persistent_with_registry(config, None, governance, None, None, None, None, None).await
 }
 
 /// Supplies a trusted per-request authorization and evidence policy for operation review only.
@@ -1195,7 +1195,8 @@ pub async fn build_persistent_with_review_host(
     governance: ToolGovernance,
     host: Arc<dyn ReviewHost>,
 ) -> Result<(Composition, Arc<OutboxPublisher>), StorageError> {
-    build_persistent_with_registry(config, None, governance, None, Some(host), None, None).await
+    build_persistent_with_registry(config, None, governance, None, Some(host), None, None, None)
+        .await
 }
 
 /// Builds the persistent runtime with an explicit Core source checkout.
@@ -1220,6 +1221,7 @@ pub async fn build_persistent_with_core_source(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1234,6 +1236,24 @@ pub async fn build_persistent_for_run(
     config: &Config,
     harnesses: crate::runtime::orchestration::Harnesses,
     launcher: Option<Arc<dyn WorkerLauncher>>,
+) -> Result<
+    (
+        Composition,
+        std::sync::Arc<crate::runtime::outbox_publisher::OutboxPublisher>,
+    ),
+    crate::contracts::errors::StorageError,
+> {
+    build_persistent_for_run_with_release(config, harnesses, launcher, None).await
+}
+
+/// [`build_persistent_for_run`] with the operator's release of one same-vendor review
+/// result (octog/octog#165 D4). `None` releases nothing: a same-vendor review is refused.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_persistent_for_run_with_release(
+    config: &Config,
+    harnesses: crate::runtime::orchestration::Harnesses,
+    launcher: Option<Arc<dyn WorkerLauncher>>,
+    release: Option<crate::runtime::review::VendorRelease>,
 ) -> Result<
     (
         Composition,
@@ -1260,6 +1280,7 @@ pub async fn build_persistent_for_run(
         None,
         Some(harnesses),
         launcher,
+        release,
     )
     .await
 }
@@ -1353,6 +1374,9 @@ pub async fn run_root(
             // The mount is torn down inside `run_turn` before it returns: an unsettled denial
             // audit parks the root even when the turn itself failed (octog/octog#107 v1.2 §5.5).
             mount.end_attempt(&root.attempt_id);
+            // A reviewer the failed turn had already launched is closed, never abandoned
+            // as a `Running` child with no session behind it.
+            abandon_reviewers(&orchestration).await;
             if let Some(parked) = park_if_audit_unsettled(&orchestration, &mount, &root).await? {
                 return Ok(parked);
             }
@@ -1367,13 +1391,23 @@ pub async fn run_root(
         }
     };
     mount.end_attempt(&root.attempt_id);
+    // Reviewers `sys_request_review` launched inside the turn run their governed turns
+    // detached, like every other session child (octog/octog#165); they are already
+    // `Running`, so the launch loop below must not touch them. They start before the
+    // audit park so a parked root still has the reviewer's completion to wake it.
+    let reviewing = launch_reviewers(&orchestration, &orchestrator, &options).await;
     if let Some(parked) = park_if_audit_unsettled(&orchestration, &mount, &root).await? {
         return Ok(parked);
     }
-    let dispatched = first
-        .tool_calls
-        .iter()
-        .any(|call| call.normalized_name == tool_names::SESSION_SEND);
+    // A reviewer counts as a dispatched descendant: its governed turn is detached and
+    // writes the verdict and the brain's inbox entry, so a turn that only launched
+    // reviewers must still go through the wait loop. Completing the root here would end
+    // `block_on` and drop the runtime under the running reviewer.
+    let dispatched = !reviewing.is_empty()
+        || first
+            .tool_calls
+            .iter()
+            .any(|call| call.normalized_name == tool_names::SESSION_SEND);
     if !dispatched {
         orchestration
             .complete_root(&root.task_id, &first_output)
@@ -1387,7 +1421,12 @@ pub async fn run_root(
     // requires a `Running` parent, and a child that never launches would leave the root
     // parked until `ask_timeout`. A launch that cannot start fails that child only.
     let mut workers = Vec::new();
-    for child in orchestration.pending_children(&root.task_id).await? {
+    for child in orchestration
+        .pending_children(&root.task_id)
+        .await?
+        .into_iter()
+        .filter(|child| !reviewing.contains(&child.task_id))
+    {
         match orchestration
             .spawn_worker_with_session(&child.task_id, None)
             .await
@@ -1426,10 +1465,13 @@ pub async fn run_root(
     // A child that could not launch was cancelled and already delivered its failed inbox
     // entry to the still-`Running` root. With no live child left there is nothing to wait
     // for, so the run proceeds to the summary turn instead of parking until `ask_timeout`.
+    // A reviewer launched by the turn is `Running`, not pending, and is waited for like
+    // any other live descendant.
     if orchestration
         .pending_children(&root.task_id)
         .await?
         .is_empty()
+        && !orchestration.has_pending_descendants(&root.task_id).await?
     {
         let resumed = orchestration
             .open_root_attempt(&root.task_id, &snapshot_hash)
@@ -1530,10 +1572,12 @@ pub async fn run_root(
         .await?
         {
             TurnOutcome::Finished(outcome) => {
+                launch_reviewers(&orchestration, &orchestrator, &options).await;
                 drop(observers);
                 return Ok(outcome);
             }
             TurnOutcome::StillWaiting(resumed) => {
+                launch_reviewers(&orchestration, &orchestrator, &options).await;
                 // Descendants are still live: re-park with the persisted deadline, never
                 // `now + ask_timeout` (A-09). `ParkOutcome::Parked` is the only accepted
                 // result; anything else falls to the next iteration's not-parked branch.
@@ -1541,6 +1585,50 @@ pub async fn run_root(
             }
         }
     }
+}
+
+/// Closes every reviewer the brain launched in a turn that then failed: its process is
+/// stopped and its child ends as failed only on a confirmed stop (C-18), through the same
+/// pre-prompt path as a failed session attach.
+async fn abandon_reviewers(orchestration: &Arc<RunOrchestration>) {
+    for reviewer in orchestration.take_reviewers() {
+        let task_id = reviewer.spawned.lineage.task_id.clone();
+        let outcome =
+            crate::runtime::child_session::stop_and_fail(Arc::clone(orchestration), &task_id).await;
+        tracing::info!(child = %task_id, ?outcome, "reviewer abandoned by a failed brain turn");
+    }
+}
+
+/// Runs every reviewer the brain's turn launched; returns their Task ids.
+///
+/// One terminal writer per child: the reviewer session task is the only writer of its
+/// completion, exactly like [`crate::runtime::child_session::run_child_session`].
+async fn launch_reviewers(
+    orchestration: &Arc<RunOrchestration>,
+    orchestrator: &Arc<Orchestrator>,
+    brain: &SessionOptions,
+) -> std::collections::BTreeSet<crate::contracts::models::TaskId> {
+    let reviewers = orchestration.take_reviewers();
+    let ids = reviewers
+        .iter()
+        .map(|reviewer| reviewer.spawned.lineage.task_id.clone())
+        .collect();
+    for reviewer in reviewers {
+        let orchestration = Arc::clone(orchestration);
+        let orchestrator = Arc::clone(orchestrator);
+        let brain = brain.clone();
+        tokio::spawn(async move {
+            let outcome = crate::runtime::child_session::run_review_session(
+                orchestration,
+                orchestrator,
+                brain,
+                reviewer,
+            )
+            .await;
+            tracing::info!(?outcome, "reviewer session ended");
+        });
+    }
+    ids
 }
 
 /// What a resumed brain turn leaves behind.
@@ -1847,6 +1935,7 @@ fn checkout_error() -> crate::contracts::errors::StorageError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_persistent_with_registry(
     config: &Config,
     registry: Option<EngineCatalog>,
@@ -1855,6 +1944,7 @@ async fn build_persistent_with_registry(
     review_host: Option<Arc<dyn ReviewHost>>,
     run_admission: Option<crate::runtime::orchestration::Harnesses>,
     launcher: Option<Arc<dyn WorkerLauncher>>,
+    vendor_release: Option<crate::runtime::review::VendorRelease>,
 ) -> Result<
     (
         Composition,
@@ -1926,11 +2016,6 @@ async fn build_persistent_with_registry(
     let operation_ledger = SqliteOperationLedger::new(pool.clone());
     // Use the same validated declaration and launcher descriptors for D7 and dispatch.
     let launch = harness_launch(config);
-    // The root agent may name its harness by an alias (RFC 0006 §1.4); the vendor D7
-    // compares is the one of the descriptor that name resolves to (octog/octog#149).
-    let root_vendor = directory
-        .as_ref()
-        .and_then(|agent| launch.root_vendor(&agent.spec.executor.config.harness));
     // The `sys_*` orchestration tools sit upstream of the governed executor (RFC 0006 §2.5
     // item 5): every call still passes the PermissionHandler and gets its `Executing` row
     // before the orchestrator runs. The router forwards every other tool to the MCP proxy.
@@ -1951,6 +2036,7 @@ async fn build_persistent_with_registry(
             Arc::clone(&permission_handler) as Arc<dyn PermissionHandler>,
             Arc::new(operation_ledger.clone()) as Arc<dyn ToolOperationLedger>,
         ),
+        vendor_release,
     )
     .with_declared_package_harnesses(unverified_harnesses())
     .with_ask_timeout_millis(timeouts.parent_millis);
@@ -2291,9 +2377,6 @@ async fn build_persistent_with_registry(
             Arc::new(GitReviewSnapshots::new(
                 inputs.source.clone(),
                 inputs.worktree_root.join("reviews"),
-                // The implementer vendor is the vendor of the harness the root agent runs on;
-                // it is recorded per snapshot so D7 compares what actually ran.
-                root_vendor,
             )),
             Arc::new(SqliteReviewSnapshotRepository::new(
                 pool.clone(),
@@ -2333,6 +2416,7 @@ fn agent_wait_timeouts(seconds: Option<u64>) -> Result<AgentWaitTimeouts, Storag
 /// cannot be loaded, startup fails rather than silently offering no spawnable peer. The
 /// process-stop probe is the local one (C-18); on Windows it conservatively keeps a live PID
 /// alive, so a cancel of a live worker is reported unconfirmed there.
+#[allow(clippy::too_many_arguments)]
 fn build_orchestration(
     config: &Config,
     pool: &crate::adapters::storage::sqlite::Pool,
@@ -2341,6 +2425,7 @@ fn build_orchestration(
     launch: HarnessLaunch,
     launcher_override: Option<Arc<dyn WorkerLauncher>>,
     engines: &[(String, Arc<AcpEngine>)],
+    vendor_release: Option<crate::runtime::review::VendorRelease>,
 ) -> SubTaskOrchestrator<
     SqliteSubTaskRepository,
     SqliteAgentInbox,
@@ -2405,7 +2490,31 @@ fn build_orchestration(
             ttl_millis: grant.settings.ttl_secs.saturating_mul(1000),
         });
     }
+    // Mechanised review (octog/octog#165): only inside a checkout, where a snapshot can be
+    // taken. The release credential is scoped to the run by `bind_review_verdict`, which
+    // compares its `run_id` with the root Task id of the tree.
+    if let Some(inputs) = core_inputs {
+        orchestrator = orchestrator.with_review(crate::runtime::orchestration::ReviewPort {
+            snapshots: Arc::new(GitReviewSnapshots::new(
+                inputs.source.clone(),
+                inputs.worktree_root.join("reviews"),
+            )),
+            results: Arc::new(SqliteReviewSnapshotRepository::new(
+                pool.clone(),
+                Arc::new(system_epoch_millis),
+            )),
+            release: vendor_release,
+            operator: whoami(),
+        });
+    }
     orchestrator
+}
+
+/// The operator identity recorded in `vendor_release_by`: the OS user running octog.
+fn whoami() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "operator".to_string())
 }
 
 /// The ACP engines the worker launcher opens child sessions on, one per built-in preset,
@@ -2449,20 +2558,6 @@ fn child_engines(
 struct HarnessLaunch {
     commands: Vec<(String, LaunchCommand)>,
     plugins: Vec<crate::contracts::harness::HarnessDescriptor>,
-}
-
-impl HarnessLaunch {
-    /// The vendor of the harness the root agent runs on, named by id or by an alias.
-    /// An unresolvable name has no vendor, so D7 treats it as undeclared.
-    fn root_vendor(&self, harness: &str) -> Option<String> {
-        let Resolution::Resolved(found) = descriptor::resolve(harness, &self.plugins) else {
-            return None;
-        };
-        self.commands
-            .iter()
-            .find(|(key, _)| key == &found.id)
-            .and_then(|(_, command)| command.vendor.clone())
-    }
 }
 
 /// The launcher command of every resolvable harness (built-in presets and enabled plugins).
@@ -2978,52 +3073,6 @@ mod monitoring_tests {
 }
 
 #[cfg(test)]
-mod harness_vendor_tests {
-    use super::{HarnessLaunch, descriptor};
-    use crate::adapters::engines::acp::preset::CODEX;
-
-    fn launch() -> HarnessLaunch {
-        let commands = descriptor::builtins()
-            .into_iter()
-            .map(|found| {
-                (
-                    found.id,
-                    crate::contracts::orchestration::LaunchCommand {
-                        executable: found.command,
-                        arguments: found.args,
-                        env_allowlist: found.env_allowlist,
-                        vendor: found.vendor,
-                    },
-                )
-            })
-            .collect();
-        HarnessLaunch {
-            commands,
-            plugins: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn root_vendor_is_found_by_alias_and_by_canonical_id() {
-        let launch = launch();
-        let by_alias = launch.root_vendor("codex-native");
-        let by_id = launch.root_vendor(CODEX.engine_id);
-        assert_eq!(by_alias, by_id);
-        assert!(
-            by_alias.is_some(),
-            "the built-in codex descriptor declares a vendor"
-        );
-    }
-
-    #[test]
-    fn root_vendor_of_an_unknown_harness_is_undeclared() {
-        let launch = launch();
-        assert_eq!(launch.root_vendor("no-such-harness"), None);
-        assert_eq!(launch.root_vendor(""), None);
-    }
-}
-
-#[cfg(test)]
 mod agent_wait_tests {
     use super::{DEFAULT_ASK_TIMEOUT_MILLIS, StorageError, agent_wait_timeouts};
 
@@ -3184,6 +3233,7 @@ mod tests {
             &config,
             Some(registry),
             ToolGovernance::default(),
+            None,
             None,
             None,
             None,
@@ -3915,6 +3965,7 @@ mod preflight_tests {
             },
             None,
             &[],
+            None,
         )
         .with_harnesses(snapshot);
         assert_eq!(service.session_get_info(), expected);
