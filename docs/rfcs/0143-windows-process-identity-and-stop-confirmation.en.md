@@ -78,7 +78,7 @@ The prototype has no authority to release locks, tickets, worktrees or dispatch 
 
 The prototype lives in `prototypes/windows-process-identity/`. It is written in Rust, has no dependencies, and carries its own `Cargo.toml` with an empty `[workspace]` table. It is not placed in a product crate or under the root `tests/` directory: test targets under `tests/` belong to the root product package octog, while the prototype has to call Win32 APIs that the product does not expose (`CreateJobObjectW`, `AssignProcessToJobObject`, `QueryInformationJobObject`, `CreateToolhelp32Snapshot`, `GetProcessTimes`), which is only possible through hand-written `unsafe extern "system"` declarations. The product crates declare `#![forbid(unsafe_code)]`, and invariant 8 says "this repository forbids unsafe". Keeping the prototype outside the product and the workspace leaves the mainline, the dependency allowlist, the phase value and the root `Cargo.lock` untouched. The prototype does not add `windows-sys` or any other crate. Invariant 8 reads "this repository forbids unsafe", which conflicts with the contract's reading that covers product crates; the owner's follow-up decision on octog/octog#67 (comment 8248475018) authorizes minimal, hand-written Win32 `unsafe` declarations inside this dev-only directory, while product crates, `#![forbid(unsafe_code)]`, invariant 8 and the dependency allowlist stay unchanged.
 
-The prototype binary runs each of its roles as a subcommand of itself: `worker`, `child`, `grandchild`, `node` for a deep tree, `job-holder` which holds a job handle, `crash-subject` which exits without cleanup, and `resume` which starts from a record file alone. Roles communicate through files in one scenario directory, receive a cleared environment, and live for at most sixty seconds each. The supervisor terminates only processes it started and recorded, and it opens a handle and checks the creation time before terminating. The parent-chain enumeration is used for judgment only. It never terminates a process by name.
+The prototype runs `worker`, `child`, `grandchild`, deep-tree `node`, `job-holder`, `crash-subject` and `resume` as subcommands of the same binary. Roles receive a cleared environment and communicate through files in a scenario directory. The harness records process identities for the worker tree and deep-tree nodes. The crash helpers exit on their own. A-07 stops its decoy through the existing `Child` handle. The cleanup paths are described under Observations.
 
 Every scenario prints three kinds of lines: `RESULT` (matrix row, scenario, clause, outcome, reason), `NOTE` (a measured value) and `ASSERT` (PASS or FAIL, one per assertion). Before the first scenario, `ENV` lines record what produced the evidence: the runner variables (`RUNNER_OS`, `RUNNER_NAME`, `OS`), `CI` (`true` only when `GITHUB_ACTIONS` is `true`), the operating system product name, version and build number (`OS_PRODUCT`, `OS_VERSION`, `OS_BUILD`), the `POWERSHELL_VERSION` and the `BINARY_SHA256` of the prototype binary that ran, computed with `Get-FileHash` over the running executable. These facts come from one Windows PowerShell call; a fact that cannot be read is written as `unavailable` and never omitted. Results use only PASS / FAIL / BLOCKED / NOT_RUN.
 
@@ -92,7 +92,14 @@ The prototype cannot prove: that any candidate mechanism is fit for production; 
 
 # Scenarios and the acceptance matrix
 
-`cargo run --locked --quiet -- run` runs every scenario; `run --scenario <name>` runs the named ones.
+Use `cargo run --locked --quiet -- run` for all scenarios or `run --scenario <name>` to select scenarios.
+
+To check the four A-04 failure reasons in a fresh process, run
+`cargo run --locked --quiet -- run --scenario a04-reasons-distinct --evidence evidence-a04.txt`.
+The selector includes `a04-breakaway-allowed`, `a04-job-create-failed`,
+`a04-job-assign-failed` and `a04-kill-failed` before the aggregate check.
+The scenario table runs each probe once, even if explicitly requested as well.
+The full suite already runs those probes in order. Its assertion count is unchanged.
 
 | Matrix row | Scenario | Clause | Observable assertions |
 | --- | --- | --- | --- |
@@ -111,6 +118,28 @@ The grace boundary convention: within one observation, liveness is evaluated bef
 
 ## After the creation-time filter
 
+### Standalone A-04 and portable tests
+
+The [Windows job on `3b2fe61`](https://github.com/octog/octog/actions/runs/53284873634/job/165015835621)
+passed all three unit tests and 126/126 full-suite assertions. In a fresh process
+`a04-reasons-distinct` passed 19/19, including `errors.four-recorded` and
+`errors.four-distinct`. Those 19 checks are separate from the full suite. Both red
+controls passed 3/3. See the [PR verification record](https://github.com/octog/octog/pull/143#how-was-this-change-tested)
+for the final head, the individual Windows jobs and the A-01 to A-12 matrix.
+
+### Earlier Windows measurements on `bea61c7`
+
+Before the standalone check and CI unit test step, five full runs on `bea61c7`
+([1](https://github.com/octog/octog/actions/runs/53242606836/job/164881160269),
+[2](https://github.com/octog/octog/actions/runs/53242606836/job/164887519244),
+[3](https://github.com/octog/octog/actions/runs/53242606836/job/164888794555),
+[4](https://github.com/octog/octog/actions/runs/53242606836/job/164890207882),
+[5](https://github.com/octog/octog/actions/runs/53242606836/job/164891701178))
+each passed 126/126 and both controls (3/3 each). The second run’s A-10 `taskkill`
+walk retained 40 of 41 PIDs. The prototype excluded PID 6040 (`vctip.exe`), which
+predated the root. This observation cannot establish what the external command did
+to that PID. These and the earlier results below are historical.
+
 ### A-02 diagnostic labels
 
 The [Windows job on `9e9083a`](https://github.com/octog/octog/actions/runs/53241159585/job/164876527742)
@@ -119,10 +148,6 @@ scenarios now use A-02 for `outside-job`, `not-owned` and `walked` notes. The jo
 one `outside-job` and three `walked` notes for these scenarios, all labelled A-02.
 No `not-owned` note occurred in these scenarios. A-10 retained all 40 PIDs in each walk.
 Job, enumeration and `taskkill` took 25, 20 and 488 ms respectively.
-
-The [PR verification record](https://github.com/octog/octog/pull/143#how-was-this-change-tested)
-tracks the final head separately, including each Windows job, the A-01 to A-12 results
-and the two additional checks below. Use those jobs for the final evidence.
 
 ### Before the label and wording corrections
 
@@ -150,9 +175,10 @@ A-04 still reported the escaping child as `unknown(breakaway)`.
 Three portable tests (`cargo test --locked` in the prototype directory) passed on macOS.
 They cover an older branch with a younger child, missing and equal timestamps, and
 `OpenProcess` errors. The deterministic test `reused_parent_pid_keeps_the_old_branch_only_in_diagnostics`
-exercises the exclusion. Windows CI runs Clippy on the test targets but does not execute
-these unit tests. The filter affects only the prototype’s stop confirmation. It cannot
-limit the independent `taskkill /T /F` command or establish production safety.
+exercises the exclusion. Through `bea61c7`, Windows CI linted the test targets without running
+them. The job now runs `cargo test --locked` in the prototype directory. The filter affects
+only the prototype’s stop confirmation. It cannot limit the independent `taskkill /T /F`
+command or establish production safety.
 
 ## Windows runs before the creation-time filter
 
@@ -220,11 +246,32 @@ The Win32 references for [OpenProcess](https://learn.microsoft.com/en-us/windows
 
 **`TerminateJobObject` returns before the processes have necessarily exited.** In `a02-grace-boundary-exited` the worker was still alive at the first observation on the boundary, and the result is unknown(grace-expired). The contract asks for a defined result in that scenario, and the observed result is defined; whether a separate confirmation observation is needed is left for a later decision.
 
-**The prototype terminates only processes it started and recorded.** In the fourth run the emergency reclaim and the enumeration mechanism terminated every PID the parent-chain walk found, not only recorded PIDs, so they tried to open and terminate the processes outside the tree described above; that run took place only on a disposable hosted runner. This was fixed before merging: both paths now terminate only processes the prototype started and recorded (worker, child, grandchild, deep-tree nodes, job holder, crash subject, decoy), and before each termination they open a handle, read the creation time through it and compare it with the value recorded at start; a PID whose creation time differs was reused and is left alone. The result of a parent-chain walk is used only to decide whether a stop is proven or unknown, never to terminate a process; a process the walk attributes to the tree but which the prototype did not start is recorded on a `not-owned` line and left running. The fix changes no judgment rule and no assertion. One exception cannot be avoided: `taskkill /T /F` is the product's own command and walks the parent chain itself, so the prototype cannot limit what it ends. It is measured to record the behaviour of the mechanism the product uses today, which is one reason to run the prototype only in a disposable environment.
+**Which processes can be terminated.** Before `7014d76`, the historical fourth run on a disposable hosted runner attempted to terminate processes outside the tree because enumeration and emergency reclaim trusted the parent walk. The fix kept the judgment rules and assertions intact.
+
+Enumeration and emergency reclaim can terminate a recorded worker, child, grandchild
+or deep-tree node. Each path checks the creation time against the harness record and
+uses the same open handle for termination. A missing record, a failed check or a
+different creation time prevents that termination. A parent PID alone is insufficient.
+
+The harness does not track the PIDs of `crash-subject` or `job-holder`. They exit on
+`crash.now` and `holder.stop` respectively, or when their own waits expire. The holder
+currently waits up to 60,000 seconds for `holder.stop` because `job_holder` passes
+`DEFAULT_LIFETIME_MS` to `Duration::from_secs`.
+
+A-07 calls `track` for the decoy but leaves it out of the worker tree’s reclaim set.
+It calls `kill` and `wait` on the existing `Child` handle. As a fallback, `Harness::drop`
+checks the creation time of any surviving recorded process, including a tracked decoy,
+before attempting termination.
+
+Job termination acts on job members. The external `taskkill /T /F` command walks the
+parent chain independently. The prototype cannot restrict that command to recorded
+processes. Run it only on a disposable machine.
 
 # The Windows job
 
-The contract authorizes one new Windows job under `.github/workflows`. The job `windows-process-identity` is appended at the end of the existing `ci.yml`, uses `runs-on: windows-latest`, and runs automatically on `pull_request` without manual dispatch. It reuses the checkout, pinned toolchain and cache steps of the existing jobs. Its steps are: check out; verify that the prototype directory exists (a missing directory fails the job); install 1.95.0 with rustfmt and clippy; restore the cache; run `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings` in the prototype directory; run `cargo run --locked --quiet -- run --evidence evidence-run.txt`; run the two `red --mutant` commands; print the evidence files to the log and upload them as the artifact `windows-process-identity-evidence`. It changes no existing job.
+The `windows-process-identity` job in `.github/workflows/ci.yml` runs on `windows-latest` for pull requests. It checks out the repository, fails if the prototype is missing, and installs Rust 1.95.0 with rustfmt and Clippy. The prototype has no dependencies, so this job skips Cargo caching. Other jobs are unchanged.
+
+In `prototypes/windows-process-identity/` the job runs `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked`. The root workspace excludes this crate. The job then runs the full suite, the standalone A-04 check and both red controls. It prints and uploads the four evidence files as `windows-process-identity-evidence`. The unit test results appear in the job log.
 
 `.github/workflows/AGENTS.md` says that CI automates only commands recorded in AGENTS.md, and the v1 contract forbade changing AGENTS.md. In the same follow-up decision the owner authorized one registration in the "Acceptance commands" section of the root `AGENTS.md` that names the prototype's commands and the `windows-process-identity` job, the same way #66 registered `real-binary-e2e`. Apart from that registration AGENTS.md is unchanged, and `.github/workflows/AGENTS.md` needs no synchronized edit.
 

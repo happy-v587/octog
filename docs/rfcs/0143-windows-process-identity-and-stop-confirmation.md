@@ -78,7 +78,7 @@ A-09 验证了两种情况。supervisor 崩溃时，如果它持有唯一的句�
 
 原型位于 `prototypes/windows-process-identity/`，用 Rust 写成，没有依赖，自带 `Cargo.toml`（含空的 `[workspace]` 表）。它不放在产品 crate 里，也不放在根目录 `tests/` 下：`tests/` 下的测试目标属于根产品包 octog，而原型需要调用 `CreateJobObjectW`、`AssignProcessToJobObject`、`QueryInformationJobObject`、`CreateToolhelp32Snapshot`、`GetProcessTimes` 等产品不暴露的 Win32 接口，只能通过手写的 `unsafe extern "system"` 声明完成。产品 crate 声明 `#![forbid(unsafe_code)]`，invariant 8 也写着“this repository forbids unsafe”。把原型放在产品和 workspace 之外，主线、依赖允许表、phase 值与根 `Cargo.lock` 都不受影响。原型不引入 `windows-sys` 或任何其他 crate。invariant 8 的原文是“this repository forbids unsafe”，与合同对产品 crate 的读法有冲突；负责人在 octog/octog#67 的补充决定（评论 8248475018）中授权在这个开发专用目录内使用最小的手写 Win32 `unsafe` 声明，产品 crate、`#![forbid(unsafe_code)]`、invariant 8 和依赖允许表保持不变。
 
-原型二进制以子命令方式运行自己的各个角色：`worker`、`child`、`grandchild`、深层树的 `node`、持有 Job 句柄的 `job-holder`、不做清理直接退出的 `crash-subject`，以及只凭记录文件启动的 `resume`。角色之间通过一个场景目录中的文件通信，环境变量清空，每个角色最多存活六十秒。supervisor 只结束自己启动并记录过的进程，结束时先打开句柄核对创建时间与记录一致，不按名称结束任何进程；父链枚举的结果只用于判定。
+原型用同一个二进制的子命令运行 `worker`、`child`、`grandchild`、深层树的 `node`、`job-holder`、`crash-subject` 和 `resume`。各角色在清空环境变量后启动，通过场景目录中的文件通信。测试驱动记录 worker 进程树和深层树节点的身份。崩溃场景的辅助进程自行退出。A-07 用已持有的 `Child` 句柄结束诱饵。各条回收路径见“观察结果”。
 
 每个场景输出三类行：`RESULT`（矩阵行、场景、子句、结果、原因）、`NOTE`（测量值）和 `ASSERT`（逐条 PASS 或 FAIL）。第一个场景之前，`ENV` 行记录证据的产生环境：runner 变量（`RUNNER_OS`、`RUNNER_NAME`、`OS`）、`CI`（仅当 `GITHUB_ACTIONS` 为 `true` 时为 `true`）、操作系统的产品名、版本号和构建号（`OS_PRODUCT`、`OS_VERSION`、`OS_BUILD`）、`POWERSHELL_VERSION`，以及对运行的原型二进制用 `Get-FileHash` 计算的 `BINARY_SHA256`。这些信息来自一次 Windows PowerShell 调用；读不到的项写为 `unavailable`，不会省略。结果只使用 PASS / FAIL / BLOCKED / NOT_RUN。
 
@@ -92,7 +92,9 @@ A-09 验证了两种情况。supervisor 崩溃时，如果它持有唯一的句�
 
 # 场景与验收矩阵对照
 
-`cargo run --locked --quiet -- run` 运行全部场景；`run --scenario <name>` 运行指定场景。
+用 `cargo run --locked --quiet -- run` 运行全部场景，用 `run --scenario <name>` 选择场景。
+
+单独检查 A-04 的四种失败原因时，运行 `cargo run --locked --quiet -- run --scenario a04-reasons-distinct --evidence evidence-a04.txt`。这个新进程会先执行 `a04-breakaway-allowed`、`a04-job-create-failed`、`a04-job-assign-failed` 和 `a04-kill-failed`，再汇总检查。即使同时点名某个前置场景，场景表也只执行它一次。全量运行本来就按此顺序执行，断言数不变。
 
 | 矩阵行 | 场景 | 子句 | 可观察断言 |
 | --- | --- | --- | --- |
@@ -111,11 +113,17 @@ A-09 验证了两种情况。supervisor 崩溃时，如果它持有唯一的句�
 
 ## 引入创建时间过滤之后
 
+### 独立的 A-04 检查和跨平台单测
+
+[`3b2fe61` 的 Windows 作业](https://github.com/octog/octog/actions/runs/53284873634/job/165015835621)执行并通过 3 个单测和 126/126 条全量断言。新进程单独运行 `a04-reasons-distinct`，通过 19/19 条断言，包括 `errors.four-recorded` 和 `errors.four-distinct`。这 19 条不计入全量运行。两组反证各通过 3/3。最终提交的各次 Windows 作业和 A-01 到 A-12 逐行结果见 [PR 验证记录](https://github.com/octog/octog/pull/143#how-was-this-change-tested)。
+
+### `bea61c7` 的历史 Windows 测量
+
+在新增独立检查和 CI 单测步骤之前，`bea61c7` 的 5 次全量运行（[第 1 次](https://github.com/octog/octog/actions/runs/53242606836/job/164881160269)、[第 2 次](https://github.com/octog/octog/actions/runs/53242606836/job/164887519244)、[第 3 次](https://github.com/octog/octog/actions/runs/53242606836/job/164888794555)、[第 4 次](https://github.com/octog/octog/actions/runs/53242606836/job/164890207882)、[第 5 次](https://github.com/octog/octog/actions/runs/53242606836/job/164891701178)）均通过 126/126 条断言和两组反证（各 3/3）。第 2 次的 A-10 `taskkill` 遍历从 41 个 PID 中保留了 40 个。原型排除了早于根进程创建的 PID 6040（`vctip.exe`）。这条观测无法证明外部命令对该 PID 做了什么。这些运行以及下文更早的结果仅作历史记录。
+
 ### A-02 诊断标签
 
 [`9e9083a` 的 Windows 作业](https://github.com/octog/octog/actions/runs/53241159585/job/164876527742)通过 126/126 条断言和两组反证（各 3/3）。`a02-child-exits-first` 场景中的 `outside-job`、`not-owned` 和 `walked` 诊断现在统一使用 A-02。此次这些场景输出了 1 条 `outside-job` 和 3 条 `walked`，均标为 A-02，未输出 `not-owned`。A-10 每次遍历的 40 个 PID 均全部保留，Job、枚举和 `taskkill` 分别耗时 25、20、488 ms。
-
-[PR 验证记录](https://github.com/octog/octog/pull/143#how-was-this-change-tested)单独列出最终提交的各次 Windows 作业、A-01 到 A-12 逐行结果以及下述两项附加检查的状态。最终证据以这些作业为准。
 
 ### 标签和措辞修正前的历史记录
 
@@ -125,7 +133,7 @@ A-09 验证了两种情况。supervisor 崩溃时，如果它持有唯一的句�
 
 [`f6c262e` 的 Windows 作业](https://github.com/octog/octog/actions/runs/53140796069/job/164557873048)在 Windows Server 2025（内部版本 26100）上通过 126/126 条断言。A-07 的两组反证各通过 3/3 条，包括删除临时副本的检查。A-10 确认 40 个进程停止，Job、枚举、`taskkill` 分别耗时 15、17、399 ms。三次遍历均触及 40 个 PID，过滤后均保留 40 个。此次未观察到早于根进程的分支。A-04 对逃离 Job 的子进程仍报告 `unknown(breakaway)`。
 
-在原型目录中执行 `cargo test --locked`，3 个跨平台测试在 macOS 上全部通过。测试使用确定的输入，覆盖旧分支下晚于根进程创建的子进程、创建时间缺失或相等以及 `OpenProcess` 出错。排除旧分支的证据来自确定性单测 `reused_parent_pid_keeps_the_old_branch_only_in_diagnostics`。Windows CI 用 Clippy 检查测试目标，未执行这些单测。过滤只影响原型的停止确认，无法限制独立执行的 `taskkill /T /F`，也无法证明生产环境安全。
+在原型目录中执行 `cargo test --locked`，3 个跨平台测试在 macOS 上全部通过。测试使用确定的输入，覆盖旧分支下晚于根进程创建的子进程、创建时间缺失或相等以及 `OpenProcess` 出错。确定性单测 `reused_parent_pid_keeps_the_old_branch_only_in_diagnostics` 覆盖排除旧分支的行为。截至 `bea61c7`，Windows CI 仅用 Clippy 检查测试目标。当前作业已在原型目录执行 `cargo test --locked`。过滤只影响原型的停止确认，无法限制独立执行的 `taskkill /T /F`，也无法证明生产环境安全。
 
 ## 引入创建时间过滤之前的 Windows 运行
 
@@ -185,11 +193,21 @@ A-10 用 `handles-or-pids-touched` 记录原始遍历数量，用 `enumerated` �
 
 **`TerminateJobObject` 返回时进程不一定已经退出。** `a02-grace-boundary-exited` 在边界上的首次观测里 worker 仍然存活，结果为 unknown(grace-expired)。合同要求该场景结果确定，实测结果是确定的；是否需要单独一次确认观测留给后续决定。
 
-**原型只结束自己记录的进程。** 第 4 次运行时，原型的应急回收和“枚举后逐个结束”机制会结束父子遍历找到的每一个 PID，而不只是记录过的 PID，因此它们尝试打开并结束了上述树外进程；这次运行只发生在一次性的托管 runner 上。合并前已修正：两种路径现在只结束原型自己启动并记录的进程（worker、child、grandchild、深层树节点、持有者、崩溃主体、诱饵进程），结束前先打开句柄、读取创建时间并与记录时的值比较，不一致的 PID 视为已被复用而不去结束。按父子链遍历的结果只用于判定停止是否成立，不用于结束进程；遍历归入树中但原型没有启动过的进程记录在 `not-owned` 行里，不结束。这一修正不改变任何场景的判定规则和断言。一个例外无法避免：`taskkill /T /F` 是产品自己的命令，由它自己遍历父子链，原型无法限制它结束什么；测量它是为了记录产品现有机制的行为，因此原型只应在一次性环境里运行。
+**哪些进程会被结束。** 在 `7014d76` 之前，历史第 4 次运行的枚举和应急回收都直接采信父链遍历结果，曾在一次性托管 runner 上尝试结束树外进程。修复保留了判定规则和断言。
+
+枚举和应急回收可以结束已记录的 worker、child、grandchild 和深层树节点。两条路径都通过打开的句柄读取创建时间，与记录核对后再用同一句柄结束进程。缺少记录、核对失败或创建时间不同都会阻止这次终止操作。仅凭父 PID 不足以结束进程。
+
+测试驱动不记录 `crash-subject` 和 `job-holder` 自身的 PID。它们分别在收到 `crash.now` 和 `holder.stop` 文件信号或各自等待超时后自行退出。`job_holder` 目前把 `DEFAULT_LIFETIME_MS` 传给 `Duration::from_secs`，因此等待 `holder.stop` 的上限是 60,000 秒。
+
+A-07 对诱饵调用 `track`，但不把它加入 worker 树的应急回收集合。该场景通过已持有的 `Child` 句柄调用 `kill` 和 `wait`。作为兜底，`Harness::drop` 会对仍在运行的已记录进程（包括记录成功的诱饵）核对创建时间，再尝试结束它们。
+
+终止 Job 会作用于 Job 成员。外部命令 `taskkill /T /F` 独立遍历父链，原型无法将它限制在已记录的进程内。只应在一次性环境中运行。
 
 # Windows 运行作业
 
-合同授权在 `.github/workflows` 下新增一个 Windows 作业。作业 `windows-process-identity` 追加在现有 `ci.yml` 末尾，`runs-on: windows-latest`，在 `pull_request` 上自动运行，不依赖手动触发。它沿用现有作业的检出、固定工具链和缓存写法，步骤依次为：检出；确认原型目录存在（缺失即失败）；安装 1.95.0 与 rustfmt、clippy；恢复缓存；在原型目录运行 `cargo fmt --check` 和 `cargo clippy --locked --all-targets -- -D warnings`；运行 `cargo run --locked --quiet -- run --evidence evidence-run.txt`；运行两条 `red --mutant`；把证据文件打印到日志并上传为名为 `windows-process-identity-evidence` 的构建产物。它不修改任何现有作业。
+`.github/workflows/ci.yml` 中的 `windows-process-identity` 作业在 PR 上自动运行，使用 `windows-latest`。作业检出仓库，确认原型目录存在（缺失即失败），安装 Rust 1.95.0、rustfmt 和 Clippy。原型没有依赖，因此该作业不使用 Cargo 缓存。其他作业保持不变。
+
+原型不在根工作区内。作业在 `prototypes/windows-process-identity/` 中依次运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 和 `cargo test --locked`。随后执行全量场景、独立的 A-04 检查和两组反证。作业打印四份证据文件并上传为 `windows-process-identity-evidence`。单测结果见作业日志。
 
 `.github/workflows/AGENTS.md` 规定 CI 只自动化 AGENTS.md 已登记的命令，而 v1 合同禁止修改 AGENTS.md。负责人在同一补充决定中授权在根 `AGENTS.md` 的验收命令部分增加一条登记，写明原型的命令和 `windows-process-identity` 作业，做法与 #66 登记 `real-binary-e2e` 相同；除这一条登记外 AGENTS.md 不变，`.github/workflows/AGENTS.md` 无需同步修改。
 

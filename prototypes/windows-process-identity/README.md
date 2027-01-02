@@ -34,18 +34,26 @@ toolchain because rustup walks up from the working directory.
 ```
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 cargo run --locked --quiet -- run [--scenario <name>]... [--evidence <file>]
 cargo run --locked --quiet -- red --mutant pid-only-identity [--evidence <file>]
 cargo run --locked --quiet -- red --mutant assume-stopped [--evidence <file>]
 ```
 
-On other platforms the binary prints `NOT_RUN` and exits.
+The unit tests also run on macOS and Linux. The Win32 commands print `NOT_RUN` there.
 
 `run` executes every scenario, or the named ones, and prints one `RESULT`, `NOTE`, `ASSERT`
 or `ENV` line per observation, followed by `SUMMARY passed=<n> failed=<n>`. The exit code
 is `0` only when every assertion passed. `red` copies the prototype into a disposable
 directory, changes one statement, builds the copy, and requires the named assertion to fail
 in the copy and to pass in the unmodified binary. The copy is deleted afterwards.
+
+To check the four A-04 failure reasons in a fresh process, run
+`cargo run --locked --quiet -- run --scenario a04-reasons-distinct --evidence evidence-a04.txt`.
+The selector includes `a04-breakaway-allowed`, `a04-job-create-failed`,
+`a04-job-assign-failed` and `a04-kill-failed` before the aggregate check.
+The scenario table runs each probe once, even if explicitly requested as well.
+The full suite already runs those probes in order. Its assertion count is unchanged.
 
 The `ENV` lines come first in every evidence file and say what produced it: `RUNNER_OS`,
 `RUNNER_NAME` and `OS` when they are set; `CI`, which is `true` only when `GITHUB_ACTIONS`
@@ -64,27 +72,31 @@ The binary runs every role itself through subcommands: `worker`, `child`, `grand
 `node` (a node of a deep tree), `job-holder` (keeps a second handle on a named job),
 `crash-subject` (a supervisor that exits without cleanup) and `resume` (a supervisor that
 starts from a record file). Roles receive a cleared environment and communicate through
-files in one scenario directory under the temp directory. Every role exits by itself after
-at most sixty seconds.
+files in one scenario directory under the temp directory.
 
 ## Safety rule
 
-The prototype terminates only processes it started and recorded itself: the worker, child,
-grandchild, deep-tree nodes, job holder, crash subject and decoy. Before every termination
-it opens a handle, reads the creation time through that handle and compares it with the
-time recorded when the process was started, so a PID that has been reused is left alone.
-It never terminates processes by name.
+Enumeration and emergency reclaim can terminate a recorded worker, child, grandchild
+or deep-tree node. Each path checks the creation time against the harness record and
+uses the same open handle for termination. A missing record, a failed check or a
+different creation time prevents that termination. A parent PID alone is insufficient.
 
-The result of a parent-chain walk is used only to decide whether a stop counts as proven
-or unknown. A process the walk attributes to the tree but which the prototype did not
-start is recorded in a `not-owned` line and is never terminated, by the emergency reclaim
-or by the enumeration mechanism. One exception is unavoidable: the `taskkill /T /F`
-mechanism is the product's own command and walks the parent chain itself, so the prototype
-cannot limit what it ends. That mechanism is measured because the product uses it; run the
-prototype on a disposable machine.
+The harness does not track the PIDs of `crash-subject` or `job-holder`. They exit on
+`crash.now` and `holder.stop` respectively, or when their own waits expire. The holder
+currently waits up to 60,000 seconds for `holder.stop` because `job_holder` passes
+`DEFAULT_LIFETIME_MS` to `Duration::from_secs`.
 
-For that mechanism the `taskkill` scenarios add one `walked` NOTE line for every PID the
-parent-chain walk touched. The line is written before `taskkill` is started and records the
+A-07 calls `track` for the decoy but leaves it out of the worker tree’s reclaim set.
+It calls `kill` and `wait` on the existing `Child` handle. As a fallback, `Harness::drop`
+checks the creation time of any surviving recorded process, including a tracked decoy,
+before attempting termination.
+
+Job termination acts on job members. The external `taskkill /T /F` command walks the
+parent chain independently. The prototype cannot restrict that command to recorded
+processes. Run it only on a disposable machine.
+
+The `taskkill` scenarios add a `walked` NOTE for each PID in the raw walk. The prototype
+collects the observations before starting `taskkill`. Each line records the
 image name, the creation time, whether the process was created before the root of the tree
 (`created-before-root`), and whether the prototype started and recorded it (`recorded`). It
 is diagnostic output only: it changes no decision and no assertion.
@@ -146,6 +158,28 @@ the dependency allowlist or the phase value.
 
 ## Results after the creation-time filter
 
+### Standalone A-04 and portable tests
+
+The [Windows job on `3b2fe61`](https://github.com/octog/octog/actions/runs/53284873634/job/165015835621)
+passed all three unit tests and 126/126 full-suite assertions. In a fresh process
+`a04-reasons-distinct` passed 19/19, including `errors.four-recorded` and
+`errors.four-distinct`. Those 19 checks are separate from the full suite. Both red
+controls passed 3/3. See the [PR verification record](https://github.com/octog/octog/pull/143#how-was-this-change-tested)
+for the final head, the individual Windows jobs and the A-01 to A-12 matrix.
+
+### Earlier Windows measurements on `bea61c7`
+
+Before the standalone check and CI unit test step, five full runs on `bea61c7`
+([1](https://github.com/octog/octog/actions/runs/53242606836/job/164881160269),
+[2](https://github.com/octog/octog/actions/runs/53242606836/job/164887519244),
+[3](https://github.com/octog/octog/actions/runs/53242606836/job/164888794555),
+[4](https://github.com/octog/octog/actions/runs/53242606836/job/164890207882),
+[5](https://github.com/octog/octog/actions/runs/53242606836/job/164891701178))
+each passed 126/126 and both controls (3/3 each). The second run’s A-10 `taskkill`
+walk retained 40 of 41 PIDs. The prototype excluded PID 6040 (`vctip.exe`), which
+predated the root. This observation cannot establish what the external command did
+to that PID. These and the earlier results below are historical.
+
 ### A-02 diagnostic labels
 
 The [Windows job on `9e9083a`](https://github.com/octog/octog/actions/runs/53241159585/job/164876527742)
@@ -154,10 +188,6 @@ scenarios now use A-02 for `outside-job`, `not-owned` and `walked` notes. The jo
 one `outside-job` and three `walked` notes for these scenarios, all labelled A-02.
 No `not-owned` note occurred in these scenarios. A-10 retained all 40 PIDs in each walk.
 Job, enumeration and `taskkill` took 25, 20 and 488 ms respectively.
-
-The [PR verification record](https://github.com/octog/octog/pull/143#how-was-this-change-tested)
-tracks the final head separately, including each Windows job, the A-01 to A-12 results
-and the two additional checks below. Use those jobs for the final evidence.
 
 ### Before the label and wording corrections
 
@@ -185,9 +215,10 @@ A-04 still reported the escaping child as `unknown(breakaway)`.
 Three portable tests (`cargo test --locked` in the prototype directory) passed on macOS.
 They cover an older branch with a younger child, missing and equal timestamps, and
 `OpenProcess` errors. The deterministic test `reused_parent_pid_keeps_the_old_branch_only_in_diagnostics`
-exercises the exclusion. Windows CI runs Clippy on the test targets but does not execute
-these unit tests. The filter affects only the prototype’s stop confirmation. It cannot
-limit the independent `taskkill /T /F` command or establish production safety.
+exercises the exclusion. Through `bea61c7`, Windows CI linted the test targets without running
+them. The job now runs `cargo test --locked` in the prototype directory. The filter affects
+only the prototype’s stop confirmation. It cannot limit the independent `taskkill /T /F`
+command or establish production safety.
 
 ## Windows runs before the creation-time filter
 
