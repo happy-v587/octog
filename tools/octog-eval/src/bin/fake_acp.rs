@@ -11,6 +11,8 @@
 //! control directory:
 //!
 //! - `complete`: answers the handshake and every prompt, exits on stdin EOF;
+//! - `garbage`: answers every request with a non-JSON line (a transport that does not speak
+//!   JSON-RPC; octog/octog#168 T7-07);
 //! - `exit-on-start`: exits with status 7 before answering anything;
 //! - `hang`: never answers the handshake, exits on stdin EOF;
 //! - `hang-prompt`: answers the handshake, never answers a prompt, exits on stdin EOF;
@@ -149,6 +151,39 @@ fn spawn_pipe_holder(control: &std::path::Path) {
 
 /// Serves the ACP subset until stdin EOF or a signal.
 fn serve(control: &std::path::Path, scenario: &str, hold: bool) -> ExitCode {
+    // Environment observation for the plugin isolation rows (octog/octog#168 T7-08): when
+    // the control directory holds `dump-env`, the sorted `NAME=VALUE` lines of this
+    // process's environment are appended to `env.txt` (one block per process).
+    if control.join("dump-env").exists() {
+        let mut names: Vec<(String, String)> = std::env::vars_os()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        names.sort();
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(control.join("env.txt"))
+        {
+            for (name, value) in names {
+                // Never record a credential value: a provider-family variable is written
+                // by name only, so the dump can be read as evidence without redaction.
+                let lower = name.to_ascii_lowercase();
+                let secret = ["anthropic_", "openai_", "codex_", "claude_code_"]
+                    .iter()
+                    .any(|prefix| lower.starts_with(prefix))
+                    || lower.contains("api_key")
+                    || lower.contains("token");
+                let value = if secret { "[redacted]" } else { &value };
+                let _ = writeln!(file, "{name}={value}");
+            }
+            let _ = writeln!(file, "--");
+        }
+    }
     let artifact_digest = std::fs::read_to_string(control.join("artifact_digest"))
         .map(|value| value.trim().to_string())
         .ok();
@@ -161,11 +196,16 @@ fn serve(control: &std::path::Path, scenario: &str, hold: bool) -> ExitCode {
     let stdin = std::io::stdin();
     let hanging = scenario == "hang";
     let hang_prompt = scenario == "hang-prompt";
+    // `garbage` (octog/octog#168 T7-07): every request is answered with a line that is not
+    // JSON, so the client sees a transport that does not speak JSON-RPC.
+    let garbage = scenario == "garbage";
     let mut sessions = 0u32;
     // The launch digest octog binds the manifest to. It arrives on `session/new`; the
     // `session/set_mode` request of this SDK version carries no `_meta`, so the echo on the
     // mode answer reuses the digest of the session it belongs to.
     let mut launch_digest = String::new();
+    // The `session/prompt` request waiting for octog's permission answer (#168 T7-09).
+    let mut pending_permission_prompt: Option<Value> = None;
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
             break;
@@ -176,11 +216,106 @@ fn serve(control: &std::path::Path, scenario: &str, hold: bool) -> ExitCode {
         if hanging {
             continue;
         }
+        if garbage {
+            let _ = writeln!(stdout, "not json-rpc: {line}");
+            let _ = stdout.flush();
+            continue;
+        }
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if hang_prompt && message.get("method").and_then(Value::as_str) == Some("session/prompt") {
-            // The turn never ends: the binary's own budget or the runner's deadline must.
+        if message.get("method").and_then(Value::as_str) == Some("session/prompt") {
+            if hang_prompt {
+                // The turn never ends: the binary's own budget or the runner's deadline must.
+                continue;
+            }
+            if scenario == "permission-call" {
+                // One high-risk tool call on the ACP connection (octog/octog#168 T7-09): the
+                // bridge reports the call, asks for permission, waits for octog's answer and
+                // records it, then ends the turn. The permission handler under test decides.
+                let session = message
+                    .pointer("/params/sessionId")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session,
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "call-t7",
+                                "title": "sys_session_send",
+                                "kind": "other",
+                                "status": "pending",
+                                "rawInput": {"agent": "x", "message": "y"}
+                            }
+                        }
+                    })
+                );
+                let _ = stdout.flush();
+                let request = json!({
+                    "jsonrpc": "2.0",
+                    "id": 9001,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session,
+                        "toolCall": {
+                            "toolCallId": "call-t7",
+                            "title": "sys_session_send",
+                            "kind": "other",
+                            "status": "pending",
+                            "rawInput": {"agent": "x", "message": "y"}
+                        },
+                        "options": [
+                            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                            {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+                        ]
+                    }
+                });
+                let _ = writeln!(stdout, "{request}");
+                let _ = stdout.flush();
+                // The bridge waits for the answer before it ends the turn: the prompt is
+                // not answered here. The answer arrives on the main loop (`stdin.lock()` is
+                // already held by its iterator; a nested lock would deadlock this process).
+                pending_permission_prompt = Some(message.clone());
+                continue;
+            }
+        }
+        if message.get("id").and_then(Value::as_u64) == Some(9001) {
+            relay_log(control, &format!("permission answer: {message}"));
+            // octog answered: end the pending turn like a bridge that was refused the call.
+            if let Some(prompt) = pending_permission_prompt.take() {
+                let session = prompt
+                    .pointer("/params/sessionId")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let id = prompt.get("id").cloned().unwrap_or(Value::Null);
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": prompt_reply(control)}
+                            }
+                        }
+                    })
+                );
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}})
+                );
+                let _ = stdout.flush();
+            }
             continue;
         }
         if let Some(digest) = message

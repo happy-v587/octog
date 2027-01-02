@@ -403,10 +403,25 @@ fn manifest_surface_digest(
     readiness::tool_surface_digest(&internal_tool_registry(), &surface)
 }
 
+/// Which worker rows a preflight probes: every declared one, or only the plugin rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerProbes {
+    All,
+    PluginsOnly,
+}
+
 /// Each alias has one result even when multiple peers share the same bridge.
 /// This function can also be exercised independently on the acceptance host.
+///
+/// A harness key that is not a built-in is a plugin (octog/octog#168 D1 (b')): the row is
+/// keyed by the declared string (the same key `check_dispatch` uses) and is `Ready` only when
+/// the resolved launcher command exists and the plugin answers the ACP `initialize`
+/// handshake (#168 D2). A key no enabled plugin resolves to gets no row.
 async fn probe_workers(
     directory: &AgentDirectory,
+    plugins: &[crate::contracts::harness::HarnessDescriptor],
+    data_dir: &Path,
+    builtins: WorkerProbes,
     probe: impl AsyncFn(&RunSession) -> Result<bool, ProbeFailure>,
 ) -> (Harnesses, Vec<&'static str>) {
     let mut rows = unverified_harnesses();
@@ -415,9 +430,24 @@ async fn probe_workers(
     for peer in directory.peers.values() {
         let key = &peer.executor.config.harness;
         let Some(worker) = RunSession::compile(peer, SessionRole::Worker) else {
+            if !rows.contains_key(key) && tested.insert(key.clone()) {
+                // Only a key an enabled plugin resolves to gets a row (octog/octog#168
+                // T7-05/06: a bad-manifest or unenabled plugin has no row); a key that
+                // resolves to nothing keeps no row and `check_dispatch` refuses it with
+                // `binary-missing` exactly as before this slice.
+                if let Some(status) = probe_plugin(key, plugins, data_dir).await {
+                    rows.insert(key.clone(), status);
+                }
+            }
             continue;
         };
-        if !rows.contains_key(key) || !tested.insert(key) {
+        if !rows.contains_key(key) || !tested.insert(key.clone()) {
+            continue;
+        }
+        if builtins == WorkerProbes::PluginsOnly {
+            // A refused brain must not open a bridge (#66 A-04: the binary does not talk
+            // to the bridge when admission fails); the built-in rows keep their declared
+            // values, and only the plugin rows are read-only handshakes.
             continue;
         }
         let status = match probe(&worker).await {
@@ -434,6 +464,50 @@ async fn probe_workers(
         rows.insert(key.clone(), status);
     }
     (Harnesses::Run(rows), unavailable)
+}
+
+/// The readiness of a plugin harness key, or `None` when no enabled plugin resolves to it
+/// (no row: the key is unknown, unenabled or quarantined). `Some(binary-missing)` when the
+/// plugin's command does not resolve, `Some(acp-init-failed)` when the handshake does not
+/// complete within the engine's budget (#168 D2). The probe process runs under the same
+/// `env_clear` + allowlist and throwaway profile as a dispatched child, with no prompt.
+async fn probe_plugin(
+    key: &str,
+    plugins: &[crate::contracts::harness::HarnessDescriptor],
+    data_dir: &Path,
+) -> Option<ReadinessStatus> {
+    use crate::adapters::engines::acp::descriptor::{self, Resolution};
+    let Resolution::Resolved(found) = descriptor::resolve(key, plugins) else {
+        return None;
+    };
+    if !plugins.iter().any(|plugin| plugin.id == found.id) {
+        // A built-in id or alias: its row comes from the preset path above, never here.
+        return None;
+    }
+    // The same data directory the run composition builds the plugin engine with
+    // (`child_engines`), so the row predicts what a dispatch of that plugin gets.
+    let Ok(engine) = AcpEngine::from_plugin_descriptor(
+        &found,
+        data_dir,
+        Arc::new(DenyAllTools) as Arc<dyn PermissionHandler>,
+    ) else {
+        return Some(ReadinessStatus::NotReady(
+            ReadinessReason::IsolationUnsupported,
+        ));
+    };
+    let Ok(workdir) = RunDirectory::create() else {
+        return Some(ReadinessStatus::NotReady(
+            ReadinessReason::IsolationUnsupported,
+        ));
+    };
+    let probed = engine
+        .handshake_only()
+        .probe_handshake(workdir.path())
+        .await;
+    Some(match probed {
+        Ok(()) => ReadinessStatus::Ready,
+        Err(reason) => ReadinessStatus::NotReady(reason),
+    })
 }
 
 pub(super) enum RunFailure {
@@ -457,6 +531,8 @@ pub(super) struct RunReport {
 /// A bridge acknowledgement never substitutes for version-bound evidence.
 async fn check_run(
     directory: &AgentDirectory,
+    plugins: &[crate::contracts::harness::HarnessDescriptor],
+    data_dir: &Path,
 ) -> Result<(Harnesses, Vec<&'static str>, RunSession), RunFailure> {
     let brain = RunSession::compile(&directory.spec, SessionRole::Brain).ok_or(
         RunFailure::Brain("unresolved", ReadinessReason::BinaryMissing),
@@ -469,25 +545,43 @@ async fn check_run(
     if !authenticated {
         return Err(RunFailure::Brain(id, ReadinessReason::NeedsAuth));
     }
-    let (harnesses, unavailable) = probe_workers(directory, probe_session).await;
+    let (harnesses, unavailable) = probe_workers(
+        directory,
+        plugins,
+        data_dir,
+        WorkerProbes::All,
+        probe_session,
+    )
+    .await;
     Ok((harnesses, unavailable, brain))
 }
 
-pub(super) fn run_preflight(root: &Path) -> Option<RunReport> {
+pub(super) fn run_preflight(root: &Path, config: &Config) -> Option<RunReport> {
     let directory = AgentDirectory::load(root).ok()?;
+    // The same enabled-plugin set the run composition uses (`harness_launch`), so a row
+    // exists for exactly the plugins a child could be dispatched with (#168 D1).
+    let plugins = harness_launch(config).plugins;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .ok()?;
-    let (harnesses, unavailable, failure, brain) = match runtime.block_on(check_run(&directory)) {
-        Ok((harnesses, unavailable, brain)) => (harnesses, unavailable, None, Some(brain)),
-        Err(reason) => (
-            Harnesses::Run(unverified_harnesses()),
-            Vec::new(),
-            Some(reason),
-            None,
-        ),
-    };
+    let (harnesses, unavailable, failure, brain) =
+        match runtime.block_on(check_run(&directory, &plugins, config.data_dir())) {
+            Ok((harnesses, unavailable, brain)) => (harnesses, unavailable, None, Some(brain)),
+            Err(reason) => {
+                // A brain refusal still reports the worker rows truthfully (#168 T7-01):
+                // the plugin probes are read-only handshakes with no prompt, so an operator
+                // sees the whole table before the run is refused.
+                let (rows, unavailable) = runtime.block_on(probe_workers(
+                    &directory,
+                    &plugins,
+                    config.data_dir(),
+                    WorkerProbes::PluginsOnly,
+                    probe_session,
+                ));
+                (rows, unavailable, Some(reason), None)
+            }
+        };
     let info = harnesses.session_info(&directory);
     let info = SessionInfo {
         brain_readiness: failure.is_none(),
@@ -2024,7 +2118,7 @@ async fn build_persistent_with_registry(
         &pool,
         core_inputs.as_ref(),
         directory,
-        launch,
+        launch.clone(),
         launcher,
         // The worker launcher opens a child session on an ACP engine that carries the same
         // permission handler and denial ledger as the brain engines (octog/octog#141 v2
@@ -2035,6 +2129,7 @@ async fn build_persistent_with_registry(
             config,
             Arc::clone(&permission_handler) as Arc<dyn PermissionHandler>,
             Arc::new(operation_ledger.clone()) as Arc<dyn ToolOperationLedger>,
+            &launch.plugins,
         ),
         vendor_release,
     )
@@ -2527,7 +2622,33 @@ fn child_engines(
     config: &Config,
     permission: Arc<dyn PermissionHandler>,
     ledger: Arc<dyn ToolOperationLedger>,
+    plugins: &[crate::contracts::harness::HarnessDescriptor],
 ) -> Vec<(String, Arc<AcpEngine>)> {
+    // Every enabled plugin descriptor gets an engine (octog/octog#168 D3), so a plugin
+    // child runs on the governed session path like a built-in and never on the bare path.
+    // A plugin engine carries no provider binding (none is configured for it).
+    let plugin_engines = plugins.iter().filter_map(|descriptor| {
+        match AcpEngine::from_plugin_descriptor(
+            descriptor,
+            config.data_dir(),
+            Arc::clone(&permission),
+        ) {
+            Ok(engine) => Some((
+                descriptor.id.clone(),
+                Arc::new(engine.with_denial_ledger(Arc::clone(&ledger))),
+            )),
+            // Fail closed: a plugin without an engine has no session path and its
+            // dispatch is refused (`launch_for_session` errors); never the bare path.
+            Err(error) => {
+                tracing::warn!(
+                    plugin = %descriptor.id,
+                    %error,
+                    "harness plugin engine not built; its children are refused"
+                );
+                None
+            }
+        }
+    });
     preset::PRESETS
         .iter()
         .filter_map(|preset| {
@@ -2549,12 +2670,14 @@ fn child_engines(
             }
             Some((preset.engine_id.to_string(), Arc::new(engine.for_service())))
         })
+        .chain(plugin_engines)
         .collect()
 }
 /// The harness launch surface of the composition: the bare command of every resolvable
 /// harness keyed by canonical id, and the enabled plugin descriptors an AgentSpec alias may
 /// resolve to (octog/octog#149). Built-ins are always consulted by `descriptor::resolve`
 /// and are not part of `plugins`.
+#[derive(Clone)]
 struct HarnessLaunch {
     commands: Vec<(String, LaunchCommand)>,
     plugins: Vec<crate::contracts::harness::HarnessDescriptor>,
@@ -3362,6 +3485,7 @@ mod preflight_tests {
             &config,
             Arc::new(DenyAllTools) as Arc<dyn PermissionHandler>,
             Arc::new(NoLedger) as Arc<dyn ToolOperationLedger>,
+            &[],
         );
         assert_eq!(engines.len(), preset::PRESETS.len());
         for (id, engine) in &engines {
@@ -3379,6 +3503,7 @@ mod preflight_tests {
             &Config::new(dir.path()),
             Arc::new(DenyAllTools) as Arc<dyn PermissionHandler>,
             Arc::new(NoLedger) as Arc<dyn ToolOperationLedger>,
+            &[],
         );
         assert!(
             engines
@@ -3900,7 +4025,14 @@ mod preflight_tests {
         let directory =
             AgentDirectory::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/polly"))
                 .unwrap();
-        let (snapshot, unavailable) = probe_workers(&directory, probe_session).await;
+        let (snapshot, unavailable) = probe_workers(
+            &directory,
+            &[],
+            &std::env::temp_dir(),
+            WorkerProbes::All,
+            probe_session,
+        )
+        .await;
         assert!(unavailable.is_empty());
         let info = snapshot.session_info(&directory);
         assert!(info.declared_package_harnesses.is_empty());
@@ -3927,27 +4059,46 @@ mod preflight_tests {
             AgentDirectory::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/polly"))
                 .unwrap();
         for failed in [preset::CLAUDE_CODE, preset::CODEX] {
-            let (snapshot, errors) = probe_workers(&directory, async |worker| {
-                assert_eq!(worker.options.role, SessionRole::Worker);
-                if worker.preset.engine_id == failed.engine_id {
-                    Err(ProbeFailure::Transport)
-                } else {
-                    Ok(true)
-                }
-            })
+            let (snapshot, errors) = probe_workers(
+                &directory,
+                &[],
+                &std::env::temp_dir(),
+                WorkerProbes::All,
+                async |worker| {
+                    assert_eq!(worker.options.role, SessionRole::Worker);
+                    if worker.preset.engine_id == failed.engine_id {
+                        Err(ProbeFailure::Transport)
+                    } else {
+                        Ok(true)
+                    }
+                },
+            )
             .await;
             assert_eq!(errors, [failed.engine_id]);
             assert_eq!(snapshot.session_info(&directory).spawnable_agents.len(), 1);
         }
-        let (none, _) = probe_workers(&directory, async |_| Ok(false)).await;
+        let (none, _) = probe_workers(
+            &directory,
+            &[],
+            &std::env::temp_dir(),
+            WorkerProbes::All,
+            async |_| Ok(false),
+        )
+        .await;
         assert!(none.session_info(&directory).spawnable_agents.is_empty());
-        let (snapshot, _) = probe_workers(&directory, async |worker| {
-            if worker.preset.engine_id == preset::CODEX.engine_id {
-                Err(ProbeFailure::Rejected(ReadinessReason::ModeUnsupported))
-            } else {
-                Ok(true)
-            }
-        })
+        let (snapshot, _) = probe_workers(
+            &directory,
+            &[],
+            &std::env::temp_dir(),
+            WorkerProbes::All,
+            async |worker| {
+                if worker.preset.engine_id == preset::CODEX.engine_id {
+                    Err(ProbeFailure::Rejected(ReadinessReason::ModeUnsupported))
+                } else {
+                    Ok(true)
+                }
+            },
+        )
         .await;
         let expected = snapshot.session_info(&directory);
         assert_eq!(expected.spawnable_agents, ["claude_code"]);

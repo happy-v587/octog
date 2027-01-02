@@ -470,6 +470,45 @@ impl Drop for RunDirectory {
 /// does not exist. Nothing else is inherited: in particular no API key, proxy or SSH agent socket.
 const HOST_ENV_ALLOWLIST: &[&str] = &["PATH", "LANG", "LC_ALL", "TERM"];
 
+/// Child environment names a harness plugin manifest may not set (octog/octog#168): the
+/// isolation profile, the host allowlist the engine forwards itself, the Node options, and
+/// (by prefix below) every npm, bridge-setting and provider family of the built-ins.
+fn reserved_plugin_env(name: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "PATH",
+        "PATHEXT",
+        "SystemRoot",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+    ];
+    // Windows environment names are case-insensitive; compare the way the OS would.
+    // Every `npm_config_*` read by npm / the npm-launched bridges is reserved as a family:
+    // the isolated launch sets the four it needs, and any other would redirect the package
+    // cache, the registry or the user config of a built-in launch.
+    let lower = name.to_ascii_lowercase();
+    RESERVED
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(name))
+        // The whole built-in namespace is octog's: every npm / bridge-setting family and
+        // every provider family, whatever suffix a release of the bridge reads next.
+        || ["npm_config_", "claude_code_", "anthropic_", "openai_", "codex_"]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+}
+
 /// Default handshake budget (spec §5 item 5).
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -492,6 +531,10 @@ pub struct AcpEngineConfig {
     profile_dir: Option<PathBuf>,
     isolated: bool,
     service: bool,
+    /// Set by `AcpEngine::from_plugin_descriptor`: the launch is a harness plugin's and
+    /// isolates like a built-in (octog/octog#168 D3). A non-preset id without it is the
+    /// bare launch of the engine tests and stays bare.
+    plugin: bool,
     service_cache: Option<PathBuf>,
     handshake_timeout: Duration,
     shutdown_grace: Duration,
@@ -526,6 +569,7 @@ impl AcpEngineConfig {
             profile_dir: None,
             isolated: false,
             service: false,
+            plugin: false,
             service_cache: None,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
@@ -537,6 +581,12 @@ impl AcpEngineConfig {
     /// Declares the model vendor this harness serves (RFC 0006 D7).
     pub fn vendor(mut self, vendor: Option<String>) -> Self {
         self.vendor = vendor;
+        self
+    }
+
+    /// Marks the configuration as a harness plugin launch (octog/octog#168 D3).
+    pub(crate) fn plugin(mut self) -> Self {
+        self.plugin = true;
         self
     }
 
@@ -704,12 +754,28 @@ impl AcpEngineConfig {
     ) -> Result<Option<RunDirectory>, AgentError> {
         let unsupported = || EngineError::Admission(ReadinessReason::ModeUnsupported);
         let Some(preset) = preset::PRESETS.iter().find(|p| p.engine_id == engine) else {
-            if options.role != SessionRole::Worker
-                || options.permission_mode != PermissionMode::Default
-            {
+            if !self.plugin {
+                // The bare launch of a non-preset engine (the engine tests, a raw
+                // descriptor without a plugin), exactly as before this slice: a default-mode
+                // worker only, no profile.
+                if options.role != SessionRole::Worker
+                    || options.permission_mode != PermissionMode::Default
+                {
+                    return Err(unsupported().into());
+                }
+                return Ok(None);
+            }
+            // A harness plugin engine (octog/octog#168 D3): every admissible worker
+            // `PermissionMode` is accepted (the RFC 0057 amendment rule of the built-ins);
+            // the bridge runs in the one ACP `default` mode and octog's Permission Handler
+            // scopes the session from the admitted domain mode. A plugin is never a brain.
+            if options.role != SessionRole::Worker {
                 return Err(unsupported().into());
             }
-            return Ok(None);
+            // The same throwaway profile as a built-in, with the manifest's env allowlist
+            // as the only host variables the child sees. No octog-resolved credential is
+            // ever placed in a plugin launch.
+            return self.isolate_plugin().map(Some);
         };
         if self.service && options.role == SessionRole::Worker {
             if options.permission_mode == PermissionMode::Default {
@@ -735,6 +801,24 @@ impl AcpEngineConfig {
             .mode_id(options.permission_mode)
             .ok_or_else(unsupported)?;
         self.isolate(engine).map(Some)
+    }
+
+    /// A plugin launch never reuses a profile and never carries a built-in credential.
+    ///
+    /// The manifest's env allowlist is applied after the isolation variables, so a plugin
+    /// may only name host variables that are not one of them: the profile directories, the
+    /// package cache, a built-in's bridge settings and the provider keys are octog's to set
+    /// (a manifest is not a security boundary, AGENTS.md invariant 9), and `PATH` / `PATH`-
+    /// like names are the host allowlist the engine forwards itself.
+    pub(super) fn isolate_plugin(&mut self) -> Result<RunDirectory, AgentError> {
+        if self.env.keys().any(|key| reserved_plugin_env(key)) {
+            return Err(isolation_error());
+        }
+        let dir = RunDirectory::create()?;
+        prepare_profile(&dir.0).map_err(|_| isolation_error())?;
+        self.profile_dir = Some(dir.0.clone());
+        self.isolated = true;
+        Ok(dir)
     }
 
     /// A run session never reuses a profile. Keep the guard until the process tree exits.
@@ -1560,12 +1644,36 @@ mod tests {
                 .is_err()
         );
         let mut ordinary = SessionOptions::default();
+        // A non-preset id without the plugin mark is the bare launch (no profile), as the
+        // engine tests of the raw adapter use it.
         assert!(
             config
                 .clone()
                 .prepare_session("acp:other", &mut ordinary)
                 .unwrap()
                 .is_none()
+        );
+        // A harness plugin engine (octog/octog#168 D3) gets the same throwaway profile as
+        // a built-in, never a bare launch.
+        assert!(
+            config
+                .clone()
+                .plugin()
+                .prepare_session("acp:other", &mut ordinary)
+                .unwrap()
+                .is_some()
+        );
+        // ... and a plugin is never a brain.
+        let mut plugin_brain = SessionOptions {
+            role: SessionRole::Brain,
+            ..SessionOptions::default()
+        };
+        assert!(
+            config
+                .clone()
+                .plugin()
+                .prepare_session("acp:other", &mut plugin_brain)
+                .is_err()
         );
         assert!(
             config
@@ -1579,6 +1687,51 @@ mod tests {
         AcpEngineConfig::new(SHELL, dir)
             .build_command("acp:test", dir)
             .expect("the shell resolves")
+    }
+
+    /// A harness plugin manifest may release only host variables the isolated launch does
+    /// not set itself (octog/octog#168): the profile, the host allowlist, the package cache,
+    /// the bridge settings and the provider keys are refused, so a manifest cannot undo the
+    /// isolation (AGENTS.md invariant 9: a manifest is not a security boundary).
+    #[test]
+    fn a_plugin_manifest_cannot_override_the_isolation_variables() {
+        let mut ordinary = SessionOptions::default();
+        for reserved in [
+            "HOME",
+            "USERPROFILE",
+            "PATH",
+            "npm_config_cache",
+            "npm_config_registry",
+            "NODE_OPTIONS",
+            "CODEX_HOME",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "openai_api_key",
+            "OPENAI_BASE_URL",
+        ] {
+            let config = AcpEngineConfig::new("fake-acp", "data")
+                .plugin()
+                .env(reserved);
+            assert!(
+                config
+                    .clone()
+                    .prepare_session("acp:other", &mut ordinary)
+                    .is_err(),
+                "`{reserved}` must be refused on a plugin launch"
+            );
+        }
+        let allowed = AcpEngineConfig::new("fake-acp", "data")
+            .plugin()
+            .env("OCTOG_T7_ALLOW_ME");
+        assert!(
+            allowed
+                .clone()
+                .prepare_session("acp:other", &mut ordinary)
+                .unwrap()
+                .is_some(),
+            "an unrelated host variable is still released"
+        );
     }
 
     fn env_of(command: &Command, name: &str) -> Option<PathBuf> {
