@@ -45,7 +45,7 @@ octog 在 Windows 上尚无一处能确认一个存活 worker 已停止：AGENTS
 
 | 机制 | 动作 | 枚举来源 | 已知边界 |
 | --- | --- | --- | --- |
-| Job Object 加 `KILL_ON_JOB_CLOSE` | `TerminateJobObject`，或关闭最后一个句柄 | `QueryInformationJobObject(JobObjectBasicProcessIdList)` | 以 `CREATE_BREAKAWAY_FROM_JOB` 创建的子进程不在 Job 内；Job 只在创建它的进程仍持有句柄时存在 |
+| Job Object 加 `KILL_ON_JOB_CLOSE` | `TerminateJobObject`，或关闭最后一个句柄 | `QueryInformationJobObject(JobObjectBasicProcessIdList)` | 使用 `CREATE_BREAKAWAY_FROM_JOB` 成功逃逸的子进程不在 Job 内。只有关闭最后一个句柄才会触发 `KILL_ON_JOB_CLOSE`。创建者崩溃后，其他进程仍可持有句柄让 Job 存活（A-09） |
 | 按父子关系枚举后逐个结束 | 遍历一次进程表快照，排除早于根进程的分支，再通过核对身份的句柄结束已记录的进程 | 进程表快照 | 之后派生的进程不在快照中。读不到创建时间时，无关进程仍可能留在遍历结果中 |
 | 现有的 `taskkill /T /F` | 启动 `taskkill.exe /PID <pid> /T /F` | 由 `taskkill` 自己遍历 | 根进程已退出时 `taskkill` 找不到 PID，不会处理孤儿后代 |
 
@@ -53,9 +53,9 @@ octog 在 Windows 上尚无一处能确认一个存活 worker 已停止：AGENTS
 
 # Job Object 解决什么，不解决什么
 
-Job Object 解决的是子句二。Job 成员列表是一份与父子关系无关的完整枚举：worker 退出后，它的后代仍在列表里，所以“根进程先死”不再让树失去可达性。`KILL_ON_JOB_CLOSE` 把“supervisor 意外消失”变成内核动作：最后一个句柄关闭时，Job 内的全部进程被结束。
+Job Object 支持子句二。worker 退出后，仍可通过 Job 成员列表找到其余成员，无需依赖父进程的 PID。启用 `KILL_ON_JOB_CLOSE` 后，Windows 会在[最后一个 Job 句柄关闭](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects#managing-job-objects)时结束所有成员进程。
 
-Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只是记录里的 PID；Job 对象本身在创建它的进程消失、且没有其他句柄持有者时已经不存在，`OpenJobObject` 失败。原型用两个场景度量这一点：没有第二个持有者时，Job 随 supervisor 一起消失；有另一个进程持有句柄时，Job 存活，重启后的 supervisor 可以按名字打开并结束它。后一种情况需要有一个进程在 supervisor 之外持续存活，这与“supervisor 重启”的前提相冲突，原型只记录行为，不提出方案。
+A-09 验证了两种情况。supervisor 崩溃时，如果它持有唯一的句柄，进程树就会停止，重启后的 supervisor 无法重新打开 Job。如果另一个进程仍持有句柄，命名 Job 就会存活。重启后的 supervisor 核对 worker 的创建时间以确认身份（子句一），再重新打开并结束 Job。原型不决定是否引入第二个持有者。
 
 典型漂移例子：由“Job Object 能证明整棵树已停止”推出“它也解决了重启后的身份问题”。原型把这两件事放在不同的 RESULT 行里。
 
@@ -86,7 +86,7 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 
 **`a07-pid-reuse` 如何构造 PID 复用。** 场景不会等待 Windows 把一个已释放的 PID 号分配给新进程：这件事无法从用户态请求，等待也没有上界。它分四步构造出这种复用发生之后的状态。（1）supervisor 启动 worker 进程树，记录 worker 的 PID 和创建时间。（2）让 worker 退出，supervisor 等到 worker 的句柄变为已触发；这个句柄一直由 supervisor 持有，所以 worker 的进程对象和它的 PID 号仍然存在。（3）supervisor 启动一个诱饵进程（生存期为二十秒的 `grandchild` 角色），并从场景目录读出诱饵的 PID。（4）复制一份记录，把其中的 PID 换成诱饵的 PID，创建时间和事件名仍是 worker 的。随后各身份来源对这份记录做判定：创建时间比较在记录中的 PID（也就是诱饵）上打开句柄，读到的创建时间与记录值不同，返回 `mismatch`；仅用 PID 的判定在这个号下找到一个存活进程，返回 `proven`；worker 的命名事件已不存在。接着 `resume` 角色在新进程里从磁盘读入改写后的记录，同样报告 `mismatch`。
 
-这是一种模拟，不是系统层面真实发生的复用：诱饵的 PID 号不是 Windows 为此分配的，诱饵也不是树中任何进程的后代。它能证明的是：对“记录里的 PID 现在指向另一个创建得更晚的进程”这一状态，各身份来源给出预期答案，并且去掉创建时间比较后红色基线会失败。它不能证明：Windows 复用 PID 号的频率、一个释放的号多久不被使用，以及复用的号被分给创建时间早于记录值的进程时各机制的表现。场景的任何一步都不依赖诱饵拿到哪个号；断言 `identity.decoy-is-not-the-recorded-process` 只检查诱饵的 PID 已设置且与 worker 的不同。
+场景通过改写记录模拟 PID 复用。Windows 没有把原 worker 的 PID 重新分配给诱饵。诱饵在 worker 进程树之外运行。它能证明的是：对“记录里的 PID 现在指向另一个创建得更晚的进程”这一状态，各身份来源给出预期答案，并且去掉创建时间比较后红色基线会失败。它不能证明：Windows 复用 PID 号的频率、一个释放的号多久不被使用，以及复用的号被分给创建时间早于记录值的进程时各机制的表现。场景的任何一步都不依赖诱饵拿到哪个号；断言 `identity.decoy-is-not-the-recorded-process` 只检查诱饵的 PID 已设置且与 worker 的不同。
 
 原型不能证明：任何候选机制可以进入生产；invariant 8、依赖允许表或 phase 值应当修改；在未运行过的 Windows 版本上的行为。
 
@@ -111,13 +111,25 @@ Job Object 不解决子句一。supervisor 重启后，它能拿到的仍然只�
 
 ## 引入创建时间过滤之后
 
+### A-02 诊断标签
+
+[`9e9083a` 的 Windows 作业](https://github.com/octog/octog/actions/runs/53241159585/job/164876527742)通过 126/126 条断言和两组反证（各 3/3）。`a02-child-exits-first` 场景中的 `outside-job`、`not-owned` 和 `walked` 诊断现在统一使用 A-02。此次这些场景输出了 1 条 `outside-job` 和 3 条 `walked`，均标为 A-02，未输出 `not-owned`。A-10 每次遍历的 40 个 PID 均全部保留，Job、枚举和 `taskkill` 分别耗时 25、20、488 ms。
+
+[PR 验证记录](https://github.com/octog/octog/pull/143#how-was-this-change-tested)单独列出最终提交的各次 Windows 作业、A-01 到 A-12 逐行结果以及下述两项附加检查的状态。最终证据以这些作业为准。
+
+### 标签和措辞修正前的历史记录
+
+以下运行仅作历史记录。`e8ac2e8` 的 Windows 作业[第 1 次](https://github.com/octog/octog/actions/runs/53141866356/job/164561274056)、[第 2 次](https://github.com/octog/octog/actions/runs/53141866356/job/164564863846)和[第 3 次](https://github.com/octog/octog/actions/runs/53141866356/job/164565935128)均通过 126/126 条断言和两组反证（各 3/3）。每次均有 1 条 `outside-job` 和 3 条 `walked` 将 A-02 误标为 A-01。三次运行中，A-10 的三种机制每次都遍历了 40 个 PID，过滤后仍为 40 个，均未遇到早于根进程的分支。
+
+在 `e8ac2e8` 上，本地计划的两项附加检查均为 **BLOCKED**。A-02 在该提交上只运行了 3 次，未满 5 次。A-04 记录了原型报告的存活进程清单和回收结果，缺少 `Get-Process` 或 `tasklist` 的原始输出。[octog/octog#67 v1](https://github.com/octog/octog/issues/67) 不要求这两项附加证据。当前工作流仍未采集系统清单，A-04 附加检查仍为 **BLOCKED**。
+
 [`f6c262e` 的 Windows 作业](https://github.com/octog/octog/actions/runs/53140796069/job/164557873048)在 Windows Server 2025（内部版本 26100）上通过 126/126 条断言。A-07 的两组反证各通过 3/3 条，包括删除临时副本的检查。A-10 确认 40 个进程停止，Job、枚举、`taskkill` 分别耗时 15、17、399 ms。三次遍历均触及 40 个 PID，过滤后均保留 40 个。此次未观察到早于根进程的分支。A-04 对逃离 Job 的子进程仍报告 `unknown(breakaway)`。
 
-在原型目录中执行 `cargo test --locked`，3 个跨平台测试在 macOS 上全部通过。测试使用确定的输入，覆盖旧分支下晚于根进程创建的子进程、创建时间缺失或相等以及 `OpenProcess` 出错。Windows 作业测量真实进程。[PR 正文](https://github.com/octog/octog/pull/143)单独记录最终文档提交的 3 次 Windows 运行、作业链接和 A-01 到 A-12 逐行结果。
+在原型目录中执行 `cargo test --locked`，3 个跨平台测试在 macOS 上全部通过。测试使用确定的输入，覆盖旧分支下晚于根进程创建的子进程、创建时间缺失或相等以及 `OpenProcess` 出错。排除旧分支的证据来自确定性单测 `reused_parent_pid_keeps_the_old_branch_only_in_diagnostics`。Windows CI 用 Clippy 检查测试目标，未执行这些单测。过滤只影响原型的停止确认，无法限制独立执行的 `taskkill /T /F`，也无法证明生产环境安全。
 
 ## 引入创建时间过滤之前的 Windows 运行
 
-仅更新文档的提交 [`9bbf495`](https://github.com/octog/octog/actions/runs/52947881675/job/163929913213) 通过 126/126 条断言，两组反证均通过（各 3/3）。`124854d` 增加了原始遍历的 `walked` 诊断。该提交的 Windows 作业[第 1 次](https://github.com/octog/octog/actions/runs/52949905411/job/163936707336)、[第 2 次](https://github.com/octog/octog/actions/runs/52949905411/job/163941964970)和[第 4 次](https://github.com/octog/octog/actions/runs/52949905411/job/163978755748)均通过 126/126 条断言和两组反证。[第 3 次](https://github.com/octog/octog/actions/runs/52949905411/job/163943974489)通过 124/126 条。A-10 的枚举机制等待 4 个未记录的 PID（5956、6688、7268、7380）达 30,000 ms，两条停止断言失败，反证步骤未执行。该日志没有记录这 4 个 PID 的创建时间。
+仅更新文档的提交 [`9bbf495`](https://github.com/octog/octog/actions/runs/52947881675/job/163929913213) 通过 126/126 条断言，两组反证均通过（各 3/3）。`124854d` 增加了原始遍历的 `walked` 诊断。该提交的 Windows 作业[第 1 次](https://github.com/octog/octog/actions/runs/52949905411/job/163936707336)、[第 2 次](https://github.com/octog/octog/actions/runs/52949905411/job/163941964970)和[第 4 次](https://github.com/octog/octog/actions/runs/52949905411/job/163978755748)均通过 126/126 条断言和两组反证。[第 3 次](https://github.com/octog/octog/actions/runs/52949905411/job/163943974489)通过 124/126 条。A-10 的枚举机制等待 4 个未记录的 PID（5956、6688、7268、7380）达 30,000 ms，两条停止断言失败，反证步骤未执行。该日志没有记录这 4 个 PID 的创建时间，无法断言它们都早于根进程。
 
 ### 更早的 `af12df3` 与 `64eb37a` 测量
 
@@ -194,7 +206,7 @@ A-10 用 `handles-or-pids-touched` 记录原始遍历数量，用 `enumerated` �
 
 - **把原型放在根目录 `tests/` 下**：这些测试目标属于根产品包 octog，会让 `unsafe` 和 Win32 声明进入产品包，并要求改动根 manifest。没有采用。
 - **引入 `windows-sys` 之类的 crate**：可以省去手写声明，但任何新依赖都要求同步修改 phase 值、允许表和规格，合同明确排除。原型没有依赖。
-- **把 Job Object 当作身份来源**：Job 句柄只在创建它的进程存活时可用，重启后没有句柄，因此不能作为子句一的证据。原型把它放在子句二。
+- **把 Job Object 当作身份来源**。重启后能否重新打开命名 Job 取决于是否还有其他持有者。仅凭 Job 句柄无法确认记录的 PID 仍指向原 worker。原型把 Job 用于子句二。
 - **在运行时注入之外再做源码注入**：`red` 直接改一条语句，而不是通过运行期开关。这样副本与真实代码只差一处，断言面对的是被改过的行为本身。
 - **不做这件事的影响**：Windows 上的停止确认继续只有 `taskkill` 一条路径，根进程先死时的孤儿后代仍不可达，身份问题继续没有可比较的记录。
 

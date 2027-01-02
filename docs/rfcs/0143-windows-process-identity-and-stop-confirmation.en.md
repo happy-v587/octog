@@ -45,7 +45,7 @@ Stop mechanisms for sub-clause two, each measured on its own:
 
 | Mechanism | Action | Enumeration source | Known boundary |
 | --- | --- | --- | --- |
-| Job Object with `KILL_ON_JOB_CLOSE` | `TerminateJobObject`, or closing the last handle | `QueryInformationJobObject(JobObjectBasicProcessIdList)` | A child created with `CREATE_BREAKAWAY_FROM_JOB` is not in the job; the job exists only while the process that created it still holds a handle |
+| Job Object with `KILL_ON_JOB_CLOSE` | `TerminateJobObject`, or closing the last handle | `QueryInformationJobObject(JobObjectBasicProcessIdList)` | A child that successfully uses `CREATE_BREAKAWAY_FROM_JOB` escapes the job. `KILL_ON_JOB_CLOSE` triggers only when the last job handle closes. Another holder can keep the job alive after its creator crashes (A-09) |
 | Enumerate by parent relationship, terminate one by one | Walk one process snapshot, prune branches predating the root, then terminate recorded processes through identity-checked handles | Process-table snapshot | Later spawns are absent. Unreadable creation times can leave unrelated processes in the walk |
 | The existing `taskkill /T /F` | Starts `taskkill.exe /PID <pid> /T /F` | Walked by `taskkill` itself | When the root has already exited, `taskkill` cannot find the PID and does not touch orphaned descendants |
 
@@ -53,9 +53,9 @@ The prototype also has a `request-only` control that issues no termination at al
 
 # What a Job Object solves and what it does not
 
-A Job Object solves sub-clause two. The job member list is a complete enumeration that does not depend on parent relationships: after the worker exits, its descendants are still in the list, so "the root died first" no longer makes the tree unreachable. `KILL_ON_JOB_CLOSE` turns "the supervisor disappeared" into a kernel action: when the last handle closes, every process in the job is terminated.
+A Job Object supports sub-clause two. Its member list still identifies the remaining members after the worker exits, independently of parent PIDs. With `KILL_ON_JOB_CLOSE` set, Windows terminates all members when the [last job handle closes](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects#managing-job-objects).
 
-A Job Object does not solve sub-clause one. After a supervisor restart, all the supervisor has is still the PID in the record, and the job object itself no longer exists once its creating process is gone and no other holder remains, so `OpenJobObject` fails. The prototype measures this with two scenarios: without a second holder the job disappears with the supervisor; when another process holds a handle, the job survives and the restarted supervisor can open it by name and terminate it. The second case needs a process that keeps living outside the supervisor, which conflicts with the premise of "the supervisor restarted". The prototype records the behaviour and proposes no design.
+A-09 tests both cases. When the supervisor crashed with the only handle, the tree stopped and the restarted supervisor could not reopen the job. When a second process kept a handle open, the named job survived. The restarted supervisor checked the worker’s creation time to establish identity (sub-clause one), then reopened and terminated the job. The prototype leaves the choice of a second holder open.
 
 Typical drift example: from "a Job Object proves the whole tree stopped" to "it also solves identity after a restart". The prototype keeps the two on separate RESULT lines.
 
@@ -86,7 +86,7 @@ The red baseline (A-07) is `red --mutant`: it copies the prototype into a dispos
 
 **How `a07-pid-reuse` constructs PID reuse.** The scenario does not wait for Windows to hand a freed PID number to a new process: that cannot be requested from user mode and the wait has no upper bound. It builds the state that follows such a reuse in four steps. (1) The supervisor starts the worker tree and records the worker's PID and creation time. (2) The worker is told to exit, and the supervisor waits until the worker's handle is signaled; the supervisor keeps that handle open, so the worker's process object and its PID number still exist. (3) The supervisor starts a decoy, a `grandchild` role with a lifetime of twenty seconds, and reads the decoy's PID from the scenario directory. (4) It makes a copy of the record in which the PID is the decoy's, while the creation time and the event name are still the worker's. The identity sources then judge that record: the creation-time comparison opens a handle on the record's PID, which is the decoy, reads a creation time that differs from the recorded one and returns `mismatch`; the PID-only judgment finds a live process under that number and returns `proven`; the worker's named event no longer exists. The `resume` role then reads the rewritten record from disk in a new process and reports `mismatch` again.
 
-This is a simulation, not a reuse performed by the system: Windows did not assign the decoy's number, and the decoy is not a descendant of any process in the tree. It shows that each identity source gives the expected answer for the state "the PID in the record now names a different process that was created later", and that the red baseline fails when the creation-time comparison is removed. It does not show how often Windows reuses a PID number, how long a freed number stays unused, or how a mechanism behaves when the reused number was given to a process with an earlier creation time than the recorded one. No step of the scenario depends on which number the decoy receives; the assertion `identity.decoy-is-not-the-recorded-process` checks only that the decoy's PID is set and differs from the worker's.
+The scenario simulates PID reuse by editing the record. Windows did not reassign the original worker's PID to the decoy. The decoy runs outside the worker tree. It shows that each identity source gives the expected answer for the state "the PID in the record now names a different process that was created later", and that the red baseline fails when the creation-time comparison is removed. It does not show how often Windows reuses a PID number, how long a freed number stays unused, or how a mechanism behaves when the reused number was given to a process with an earlier creation time than the recorded one. No step of the scenario depends on which number the decoy receives; the assertion `identity.decoy-is-not-the-recorded-process` checks only that the decoy's PID is set and differs from the worker's.
 
 The prototype cannot prove: that any candidate mechanism is fit for production; that invariant 8, the dependency allowlist or the phase value should change; behaviour on a Windows version it has not run on.
 
@@ -111,6 +111,35 @@ The grace boundary convention: within one observation, liveness is evaluated bef
 
 ## After the creation-time filter
 
+### A-02 diagnostic labels
+
+The [Windows job on `9e9083a`](https://github.com/octog/octog/actions/runs/53241159585/job/164876527742)
+passed 126/126 assertions and both red controls (3/3 each). The `a02-child-exits-first`
+scenarios now use A-02 for `outside-job`, `not-owned` and `walked` notes. The job emitted
+one `outside-job` and three `walked` notes for these scenarios, all labelled A-02.
+No `not-owned` note occurred in these scenarios. A-10 retained all 40 PIDs in each walk.
+Job, enumeration and `taskkill` took 25, 20 and 488 ms respectively.
+
+The [PR verification record](https://github.com/octog/octog/pull/143#how-was-this-change-tested)
+tracks the final head separately, including each Windows job, the A-01 to A-12 results
+and the two additional checks below. Use those jobs for the final evidence.
+
+### Before the label and wording corrections
+
+The following runs are historical. On `e8ac2e8`, Windows attempts
+[1](https://github.com/octog/octog/actions/runs/53141866356/job/164561274056),
+[2](https://github.com/octog/octog/actions/runs/53141866356/job/164564863846) and
+[3](https://github.com/octog/octog/actions/runs/53141866356/job/164565935128)
+each passed 126/126 assertions and both red controls (3/3 each). Each run mislabelled
+one `outside-job` and three `walked` notes for A-02 as A-01. All three A-10 mechanisms
+touched and retained 40 PIDs in each run. None encountered a stale branch.
+
+Two extra checks in the local plan were **BLOCKED** at `e8ac2e8`. A-02 had three
+attempts on that head, short of five. A-04 recorded the prototype’s survivor list
+and cleanup, without raw `Get-Process` or `tasklist` output. Neither extra check is
+required by [octog/octog#67 v1](https://github.com/octog/octog/issues/67). The A-04
+extra check remains **BLOCKED** because the workflow still omits the system listing.
+
 The [Windows run on `f6c262e`](https://github.com/octog/octog/actions/runs/53140796069/job/164557873048)
 on Windows Server 2025 (build 26100) passed 126/126 assertions. Both A-07 red controls
 passed 3/3, including the checks for removal of the disposable copies. A-10 confirmed
@@ -120,10 +149,10 @@ A-04 still reported the escaping child as `unknown(breakaway)`.
 
 Three portable tests (`cargo test --locked` in the prototype directory) passed on macOS.
 They cover an older branch with a younger child, missing and equal timestamps, and
-`OpenProcess` errors. These are deterministic inputs. The Windows run measured real
-processes. See the [PR body](https://github.com/octog/octog/pull/143) for the three
-Windows attempts on the final documentation commit, their job links and the A-01 to
-A-12 matrix.
+`OpenProcess` errors. The deterministic test `reused_parent_pid_keeps_the_old_branch_only_in_diagnostics`
+exercises the exclusion. Windows CI runs Clippy on the test targets but does not execute
+these unit tests. The filter affects only the prototype’s stop confirmation. It cannot
+limit the independent `taskkill /T /F` command or establish production safety.
 
 ## Windows runs before the creation-time filter
 
@@ -135,7 +164,7 @@ diagnostics. Its Windows attempts [1](https://github.com/octog/octog/actions/run
 and both controls. [Attempt 3](https://github.com/octog/octog/actions/runs/52949905411/job/163943974489)
 passed 124/126. A-10 enumeration waited 30,000 ms for four unrecorded PIDs (5956, 6688,
 7268, 7380). Both stop assertions failed and the red step did not run. That log did not
-record creation times for those four PIDs.
+record their creation times, so it cannot establish that all four predated the root.
 
 ### Earlier measurements on `af12df3` and `64eb37a`
 
@@ -212,7 +241,7 @@ The environment is a GitHub-hosted Windows runner (Windows Server), not Windows 
 
 - **Placing the prototype under the root `tests/` directory**: those targets belong to the root product package octog, which would bring `unsafe` and Win32 declarations into the product package and require a change to the root manifest. Not adopted.
 - **Adding a crate such as `windows-sys`**: it would save the hand-written declarations, but any new dependency requires a synchronized change to the phase value, the allowlist and the spec, which the contract excludes. The prototype has no dependencies.
-- **Treating a Job Object as an identity source**: a job handle is available only while the process that created it lives; after a restart there is no handle, so it cannot serve as evidence for sub-clause one. The prototype keeps it in sub-clause two.
+- **Job Object as an identity source.** Reopening a named job after a restart depends on another holder. The job handle alone cannot establish that a stored PID still names the original worker. The prototype uses the job for sub-clause two.
 - **Source injection rather than a runtime switch**: `red` changes one statement instead of flipping a runtime flag, so the copy differs from the real code in exactly one place and the assertions face the changed behaviour itself.
 - **The cost of not doing this**: stop confirmation on Windows keeps a single path, `taskkill`; orphaned descendants stay unreachable when the root dies first, and identity keeps no comparable record.
 
