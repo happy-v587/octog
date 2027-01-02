@@ -243,13 +243,13 @@ fn a02_child_exits_first(h: &mut Harness, ev: &mut Evidence) {
             &detail.job_list.len().to_string(),
         );
         for line in &detail.outside_job {
-            ev.note("A-01", &scenario, "outside-job", line);
+            ev.note("A-02", &scenario, "outside-job", line);
         }
         for line in &detail.not_owned {
-            ev.note("A-01", &scenario, "not-owned", line);
+            ev.note("A-02", &scenario, "not-owned", line);
         }
         for line in &detail.walked {
-            ev.note("A-01", &scenario, "walked", line);
+            ev.note("A-02", &scenario, "walked", line);
         }
         if mechanism == Mechanism::Job {
             ev.assert(
@@ -871,7 +871,7 @@ fn a07_pid_reuse(h: &mut Harness, ev: &mut Evidence) {
         return;
     };
     let record = h.record_of(&tree);
-    // The worker exits while the supervisor keeps the handle; the number is then free.
+    // Keep the worker handle open after exit. The record below simulates PID reuse.
     h.write("stop.worker.flag", "stop\n");
     let exited = tree
         .worker
