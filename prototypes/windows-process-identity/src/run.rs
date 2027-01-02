@@ -1564,6 +1564,16 @@ pub fn run(args: &[String]) -> i32 {
             evidence_path = args.next().map(std::path::PathBuf::from);
         }
     }
+    // The aggregate needs all four observations in this process. The scenario table
+    // runs each probe once, in order, even when it was also selected explicitly.
+    if selected.contains(&"a04-reasons-distinct") {
+        selected.extend([
+            "a04-breakaway-allowed",
+            "a04-job-create-failed",
+            "a04-job-assign-failed",
+            "a04-kill-failed",
+        ]);
+    }
     let unknown: Vec<&str> = selected
         .iter()
         .copied()

@@ -307,18 +307,6 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
-      - name: Restore Cargo cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-windows-process-identity-cargo-${{ hashFiles('prototypes/windows-process-identity/Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-windows-process-identity-cargo-
-
       - name: Check the prototype formatting and lints
         working-directory: prototypes/windows-process-identity
         run: |
@@ -327,11 +315,19 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           exit $LASTEXITCODE
 
+      - name: Run the prototype unit tests
+        working-directory: prototypes/windows-process-identity
+        run: cargo test --locked
+
       # The prototype writes its own result, note and assertion lines to the evidence
       # files; the exit code alone is never the evidence.
       - name: Run the prototype scenarios
         working-directory: prototypes/windows-process-identity
         run: cargo run --locked --quiet -- run --evidence evidence-run.txt
+
+      - name: Run the A-04 reason check in a fresh process
+        working-directory: prototypes/windows-process-identity
+        run: cargo run --locked --quiet -- run --scenario a04-reasons-distinct --evidence evidence-a04.txt
 
       - name: Run the red baselines of the prototype
         working-directory: prototypes/windows-process-identity

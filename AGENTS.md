@@ -182,12 +182,14 @@ cargo run --locked --quiet -p octog-eval --bin octog-e2e -- red --mutant lease-d
 
 `octog-e2e` is a separate binary of the dev-only tool crate, not a `cargo test` target: it is independent of the offline `cargo test --locked --workspace` gate, which only compiles it. It builds the real `octog` binary from the workspace, runs it inside a temporary root with a cleared environment, and asserts the lifecycle stages of the #66 acceptance matrix (startup, configuration boundaries, storage initialization, the data-directory lease, abnormal exit, restart after a crash, one governed turn, and the reclaim of the agent process tree). The ACP backend is an independently built fake executable (`octog-e2e-fake-acp`); no real bridge, model provider or MCP server is involved, so a green run proves nothing about a real harness. `isolation-check` copies the target's sources below `tests/` of a disposable root and scans them with `octog-test-isolation` (positive and negative control). `red` breaks one lifecycle behaviour in a disposable Git worktree and requires the matching assertion to fail for that behaviour and pass after the restore. `run --case <id>` selects one case and `run --timeout <secs>` bounds each run of the binary. Every subcommand (`run`, `isolation-check`, `red`) prints the substitution statement (real `octog` binary, fake ACP executable, admission evidence staged as fixtures) at the head of its summary, and `run` repeats it in the evidence of every case, so no result is reported without it.
 
-Windows process identity prototype (Issue #67; run by the CI `windows-process-identity` job on `windows-latest`; macOS and Linux are `NOT_RUN`, the prototype calls Win32 APIs only). Run from `prototypes/windows-process-identity/`:
+Windows process identity prototype (Issue #67). The CI `windows-process-identity` job runs these commands on `windows-latest`. The unit tests are portable. The Win32 scenarios and red controls report `NOT_RUN` on macOS and Linux. Run from `prototypes/windows-process-identity/`:
 
 ```
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 cargo run --locked --quiet -- run --evidence evidence-run.txt
+cargo run --locked --quiet -- run --scenario a04-reasons-distinct --evidence evidence-a04.txt
 cargo run --locked --quiet -- red --mutant pid-only-identity --evidence evidence-red-pid-only-identity.txt
 cargo run --locked --quiet -- red --mutant assume-stopped --evidence evidence-red-assume-stopped.txt
 ```
